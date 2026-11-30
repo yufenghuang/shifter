@@ -34,12 +34,14 @@ DeviceBuffer shi4_three_prepare(const Weight &, cudaStream_t);
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <tuple>
@@ -129,9 +131,37 @@ struct EventPair {
             cudaEventDestroy(start);
     }
 };
+namespace {
+std::shared_ptr<const q::execution::ModelProfile>
+slice_profile(const q::execution::ModelProfile& full, std::uint32_t begin, std::uint32_t end) {
+    auto out   = std::make_shared<q::execution::ModelProfile>(full);
+    auto& text = out->config.text;
+    text.layer_types.assign(full.config.text.layer_types.begin() + begin,
+                            full.config.text.layer_types.begin() + end);
+    text.compact_layer_indices.clear();
+    text.full_attention_layers   = 0;
+    text.linear_attention_layers = 0;
+    for (const auto kind : text.layer_types)
+        text.compact_layer_indices.push_back(kind == q::MixerKind::FullAttention
+                                                 ? text.full_attention_layers++
+                                                 : text.linear_attention_layers++);
+    text.num_hidden_layers = end - begin;
+    out->text.layers.assign(full.text.layers.begin() + begin, full.text.layers.begin() + end);
+    return out;
+}
+} // namespace
+
 struct PreparedRecipe::Impl {
     DeviceContext device;
     ops::detail::PquantBlasContext blas;
+    std::optional<DeviceContext> tail_device;
+    DeviceContext* tail_ctx = nullptr;
+    void* tail_staging      = nullptr;
+    void* tail_head_staging = nullptr;
+    size_t tail_head_staging_bytes = 0;
+    bool tail_tables = false;
+    std::optional<ops::detail::PquantBlasContext> tail_blas;
+    std::uint32_t tail_first_layer = 0;
     q::execution::RegionBindings regions, static_a4_verifier_regions;
     int verifier_a4_min_columns = 0;
     bool signed_product_a4_prefill = false;
@@ -164,6 +194,7 @@ struct PreparedRecipe::Impl {
     std::unique_ptr<ops::library::Owner> library_plans;
     std::unique_ptr<q::detail::SequencePlanImpl> plan;
     std::unique_ptr<q::Resources> resources;
+    std::unique_ptr<q::Resources> tail_resources;
     DeviceBuffer logits_buffer, selected_buffer;
     DeviceBuffer previous_replay_storage;
     std::optional<GdnReplayRecords> previous_replay;
@@ -183,6 +214,9 @@ struct PreparedRecipe::Impl {
     std::vector<bool> leased;
     int context, chunk, slots, max_outputs, vocab, public_tokens, hidden;
     size_t image_bytes, page_bytes, slot_kv_bytes, kv_offset;
+    size_t tail_image_bytes = 0, tail_page_bytes = 0, tail_slot_kv_bytes = 0, tail_kv_offset = 0;
+    std::unique_ptr<q::detail::SequencePlanImpl> tail_plan;
+    std::uint32_t tail_attention_offset = 0, tail_gdn_offset = 0;
     bool closed = false, quarantined = false;
     bool sealed = false;
     double target_seconds = 0, draft_seconds = 0, commit_seconds = 0;
@@ -241,6 +275,27 @@ struct PreparedRecipe::Impl {
     }
     Tensor packed(const Tensor &t, std::initializer_list<int> shape) {
         return Tensor({t.data, t.bytes(), t.device}, t.dtype, shape);
+    }
+    void mirror_ingress(const q::FrameInputView& pinned, int count, int batch,
+                        const q::FrameIngress* ingress) {
+        if (!tail_resources) return;
+        CudaDeviceScope scope(tail_ctx->device());
+        auto& f    = tail_resources->frame;
+        auto input = f.input_view(count, batch);
+        for (auto tensors : {std::pair{input.ids, pinned.ids},
+                             std::pair{input.cache_positions, pinned.cache_positions},
+                             std::pair{input.rope_positions, pinned.rope_positions}})
+            CUDA_CHECK(cudaMemcpyAsync(tensors.first.data, tensors.second.data,
+                                       tensors.first.bytes(), cudaMemcpyHostToDevice,
+                                       tail_ctx->stream()));
+        *f.host_ingress = *ingress;
+        for (auto* field : {&f.host_ingress->state_source_offsets,
+                            &f.host_ingress->state_destination_offsets})
+            for (auto& value : *field)
+                value = value / int64_t(image_bytes) * int64_t(tail_image_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(f.ingress.data, f.host_ingress, sizeof(q::FrameIngress),
+                                   cudaMemcpyHostToDevice, tail_ctx->stream()));
+        CUDA_CHECK(cudaStreamSynchronize(tail_ctx->stream()));
     }
     q::execution::MtpExecutionView mtp_view() {
         return {*parameters,
@@ -367,9 +422,31 @@ struct PreparedRecipe::Impl {
         {
             const auto& bindings = verify_a4 && (shi4_verifier_a4_gate_up || shi4_verifier_a4_down)
                 ? static_a4_verifier_regions : regions;
+            std::optional<q::execution::TextTail> tail;
+            if (tail_resources) {
+                auto& tr = *tail_resources;
+                auto& tf = tr.frame;
+                tr.work.reset();
+                auto tail_input = tf.input_view(count, batch);
+                tail.emplace(q::execution::TextTail{
+                    tail_first_layer,
+                    {*parameters, tr.work, tail_ctx->execution_view(), tr.decoder.text_kv,
+                     tr.state_images.linear(), &bindings},
+                    {tail_input.ids, tail_input.cache_positions, tail_input.rope_positions,
+                     tf.valid_columns.slice(0, 0, batch), tf.main_table_rows.slice(0, 0, batch),
+                     tf.state_source_offsets.slice(0, 0, batch),
+                     tf.state_destination_offsets.slice(0, 0, batch), {}},
+                    &*tail_blas, tail_staging,
+                    (count == 1 || batch > 1)
+                        ? q::execution::TextStateUpdate{q::execution::StepUpdate{}}
+                        : q::execution::TextStateUpdate{q::execution::SequenceUpdate{
+                              int64_t(slot * tail_image_bytes), int64_t(slot * tail_image_bytes)}},
+                    tail_attention_offset, tail_gdn_offset, tail_tables});
+            }
             q::execution::TextRun run({*parameters, r.work, device.execution_view(),
                                        r.decoder.text_kv, r.state_images.linear(), &bindings},
-                                      inputs, update, attention_envelope(), input.hidden);
+                                      inputs, update, attention_envelope(), input.hidden, nullptr,
+                                      tail ? &*tail : nullptr);
             run.execute();
         }
         if (depth && !verifying) {
@@ -397,8 +474,41 @@ struct PreparedRecipe::Impl {
         }
         Tensor logits(logits_buffer.span(), DType::BF16, {vocab, int(outputs.size())});
         r.work.reset();
-        q::execution::project(selected, parameters->text.output_head, logits, r.work,
-                              device.execution_view());
+        if (tail_resources && tail_tables) {
+            const size_t rows      = outputs.size();
+            const size_t in_bytes  = rows * size_t(hidden) * 2;
+            const size_t out_bytes = rows * size_t(vocab) * 2;
+            if (tail_head_staging_bytes < out_bytes) {
+                if (tail_head_staging) CUDA_CHECK(cudaFreeHost(tail_head_staging));
+                tail_head_staging = nullptr;
+                CUDA_CHECK(cudaHostAlloc(&tail_head_staging, out_bytes, cudaHostAllocPortable));
+                tail_head_staging_bytes = out_bytes;
+            }
+            CUDA_CHECK(cudaMemcpy2DAsync(tail_head_staging, size_t(hidden) * 2, selected.data,
+                                         size_t(selected.nb[1]), size_t(hidden) * 2, rows,
+                                         cudaMemcpyDeviceToHost, device.stream()));
+            device.synchronize();
+            {
+                CudaDeviceScope scope(tail_ctx->device());
+                ops::detail::PquantBlasScope numerical(*tail_blas);
+                auto& tw = tail_resources->work;
+                tw.reset();
+                Tensor tail_in  = tw.alloc(DType::BF16, {hidden, int(rows)});
+                Tensor tail_out = tw.alloc(DType::BF16, {vocab, int(rows)});
+                CUDA_CHECK(cudaMemcpyAsync(tail_in.data, tail_head_staging, in_bytes,
+                                           cudaMemcpyHostToDevice, tail_ctx->stream()));
+                q::execution::project(tail_in, parameters->text.output_head, tail_out, tw,
+                                      tail_ctx->execution_view());
+                CUDA_CHECK(cudaMemcpyAsync(tail_head_staging, tail_out.data, out_bytes,
+                                           cudaMemcpyDeviceToHost, tail_ctx->stream()));
+                CUDA_CHECK(cudaStreamSynchronize(tail_ctx->stream()));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(logits.data, tail_head_staging, out_bytes,
+                                       cudaMemcpyHostToDevice, device.stream()));
+        } else {
+            q::execution::project(selected, parameters->text.output_head, logits, r.work,
+                                  device.execution_view());
+        }
     }
 
   public:
@@ -457,6 +567,24 @@ struct PreparedRecipe::Impl {
             throw std::invalid_argument(
                 "MTP requires depth 1..5 and adequate batch/output capacities");
         ops::detail::set_pquant_int8_outlier_protection(protect);
+        if (const char* value = std::getenv("SHIFTER_TAIL_DEVICE")) {
+            const int tail_ordinal = std::atoi(value);
+            const char* first      = std::getenv("SHIFTER_TAIL_FIRST_LAYER");
+            if (!first || depth)
+                throw std::invalid_argument(
+                    "a second device requires SHIFTER_TAIL_FIRST_LAYER and no MTP");
+            tail_first_layer = static_cast<std::uint32_t>(std::atoi(first));
+            if (tail_ordinal == ordinal) {
+                tail_ctx = &device;
+            } else {
+                tail_device.emplace(tail_ordinal);
+                tail_ctx = &*tail_device;
+            }
+            tail_blas.emplace(tail_ordinal);
+            device.bind_to_current_thread();
+            graphs = false;
+            tail_tables = std::getenv("SHIFTER_TAIL_TABLES") != nullptr;
+        }
         // 1. Describe topology and numerical profiles before allocating weights.
         models::LoadOptions features;
         if (depth) {
@@ -492,7 +620,10 @@ struct PreparedRecipe::Impl {
         const int output_rows = std::min(max_outputs,
             std::max(std::min(chunk, context), slots * (depth + 1)));
         // 2. Bind weights to prepared projection/region operands.
-        auto weights = q::resolve_load(reader, definition, device.device());
+        auto weights = q::resolve_load(
+            reader, definition, device.device(), {},
+            tail_device ? std::optional<Device>(tail_device->device()) : std::nullopt,
+            tail_first_layer);
         const auto initial_memory = device_memory_snapshot(device.device());
         const auto limit = runtime::device_budget(initial_memory.available_bytes());
         runtime::StartupMemoryBudget budget(initial_memory, limit,
@@ -506,7 +637,8 @@ struct PreparedRecipe::Impl {
         };
         check_budget(weights.materialization().device_capacity_bytes,
                      optimized_proposal ? "model weights and indexed MTP head" : "model weights");
-        model = q::materialize_model(std::move(weights), device, startup_observer, direct_sq);
+        model = q::materialize_model(std::move(weights), device, startup_observer, direct_sq,
+                                     tail_device ? &*tail_device : nullptr);
         const StartupObserver no_observer;
         StartupPhaseScope initialization(startup_observer ? *startup_observer : no_observer,
                                          StartupPhase::ProgramInitialize);
@@ -520,7 +652,26 @@ struct PreparedRecipe::Impl {
         const auto &head = parameters->text.output_head;
         const auto output_workspace = ops::linear_workspace_capacity_bytes(
             head.weight, head.policy, 1, output_rows);
-        auto planner = q::detail::make_sequence_planner_impl(profile, device, planning, output_workspace);
+        std::shared_ptr<const q::execution::ModelProfile> head_profile = profile;
+        if (tail_ctx) {
+            const auto total = static_cast<std::uint32_t>(profile->config.text.layer_types.size());
+            if (tail_first_layer == 0 || tail_first_layer >= total)
+                throw std::invalid_argument("SHIFTER_TAIL_FIRST_LAYER must split the layers");
+            head_profile           = slice_profile(*profile, 0, tail_first_layer);
+            const auto tail_profile = slice_profile(*profile, tail_first_layer, total);
+            tail_attention_offset  = head_profile->config.text.full_attention_layers;
+            tail_gdn_offset        = head_profile->config.text.linear_attention_layers;
+            CudaDeviceScope scope(tail_ctx->device());
+            auto tail_planner = q::detail::make_sequence_planner_impl(tail_profile, *tail_ctx,
+                                                                      planning, output_workspace);
+            tail_plan          = std::move(tail_planner->minimum);
+            tail_image_bytes   = tail_plan->persistent.state_images.images.image_bytes;
+            tail_page_bytes    = tail_plan->persistent.decoder.text_kv.pages.page_bytes;
+            tail_slot_kv_bytes = ((context + 63) / 64) * tail_page_bytes;
+            tail_kv_offset     = align(slots * tail_image_bytes);
+            tail_plan->persistent.context_bytes = tail_kv_offset + slots * tail_slot_kv_bytes;
+        }
+        auto planner = q::detail::make_sequence_planner_impl(head_profile, device, planning, output_workspace);
         plan = std::move(planner->minimum);
         image_bytes = plan->persistent.state_images.images.image_bytes;
         page_bytes = plan->persistent.decoder.text_kv.pages.page_bytes;
@@ -604,6 +755,12 @@ struct PreparedRecipe::Impl {
             }
         }
         resources = std::make_unique<q::Resources>(device, plan->persistent, plan->workspace);
+        if (tail_ctx) {
+            CudaDeviceScope scope(tail_ctx->device());
+            tail_resources =
+                std::make_unique<q::Resources>(*tail_ctx, tail_plan->persistent, tail_plan->workspace);
+            tail_ctx->synchronize();
+        }
         if (deferred_replay && device.compute_capability() >= 80 && depth == 3 && slots == 8 &&
             resources->replay_records) {
             const auto& spec = resources->replay_records->spec;
@@ -619,6 +776,9 @@ struct PreparedRecipe::Impl {
             }
         }
         hidden = int(profile->config.text.hidden_size);
+        if (tail_ctx)
+            CUDA_CHECK(cudaHostAlloc(&tail_staging, size_t(chunk) * hidden * 2,
+                                     cudaHostAllocPortable));
         vocab = int(profile->config.text.vocab_size);
         public_tokens = int(profile->public_tokens);
         logits_buffer = DeviceBuffer(device.device(), size_t(max_outputs) * vocab * 2);
@@ -633,6 +793,18 @@ struct PreparedRecipe::Impl {
                 s, 0, offsets, resources->frame.host_storage.span().subspan(0, offsets.size() * 8),
                 device.execution_view());
             device.synchronize();
+            if (tail_resources) {
+                CudaDeviceScope scope(tail_ctx->device());
+                std::vector<int64_t> tail_offsets(offsets.size());
+                for (size_t page = 0; page < tail_offsets.size(); ++page)
+                    tail_offsets[page] = int64_t(tail_kv_offset + s * tail_slot_kv_bytes +
+                                                 page * tail_page_bytes);
+                tail_resources->decoder.text_kv.tables().publish(
+                    s, 0, tail_offsets,
+                    tail_resources->frame.host_storage.span().subspan(0, tail_offsets.size() * 8),
+                    tail_ctx->execution_view());
+                tail_ctx->synchronize();
+            }
             if (depth) {
                 for (size_t page = 0; page < offsets.size(); ++page)
                     offsets[page] =
@@ -657,6 +829,12 @@ struct PreparedRecipe::Impl {
                 resources->state_images.storage().clear(int64_t(s * image_bytes),
                                                         device.execution_view());
                 device.synchronize();
+                if (tail_resources) {
+                    CudaDeviceScope scope(tail_ctx->device());
+                    tail_resources->state_images.storage().clear(int64_t(s * tail_image_bytes),
+                                                                 tail_ctx->execution_view());
+                    tail_ctx->synchronize();
+                }
                 return s;
             }
         return -1;
@@ -735,6 +913,7 @@ struct PreparedRecipe::Impl {
                                            device.stream()));
             CUDA_CHECK(cudaMemcpyAsync(f.ingress.data, f.host_ingress, sizeof(q::FrameIngress),
                                        cudaMemcpyHostToDevice, device.stream()));
+            mirror_ingress(pinned, count, 1, f.host_ingress);
             auto &events = target_events;
             auto start = events.start;
             auto end = events.end;
@@ -855,6 +1034,7 @@ struct PreparedRecipe::Impl {
                                                cudaMemcpyHostToDevice, device.stream()));
             CUDA_CHECK(cudaMemcpyAsync(f.ingress.data, staged_ingress, sizeof(q::FrameIngress),
                                        cudaMemcpyHostToDevice, device.stream()));
+            mirror_ingress(pinned, width, batch, staged_ingress);
             if (resident_proposals) {
                 auto drafts = f.mtp->proposals(batch);
                 ops::prepare_verify_ids(f.anchors.slice(0, 0, batch), drafts,
@@ -1920,6 +2100,16 @@ struct PreparedRecipe::Impl {
         commit_graphs.clear();
         previous_replay.reset();
         previous_replay_storage = DeviceBuffer();
+        if (tail_resources) {
+            cudaSetDevice(tail_ctx->device().index());
+            cudaStreamSynchronize(tail_ctx->stream());
+            tail_resources.reset();
+            if (tail_staging) cudaFreeHost(tail_staging);
+            if (tail_head_staging) cudaFreeHost(tail_head_staging);
+            tail_head_staging = nullptr;
+            tail_staging = nullptr;
+            device.bind_to_current_thread_noexcept();
+        }
         resources.reset();
         verification_ingress.reset();
         shi_three_buffers.clear();

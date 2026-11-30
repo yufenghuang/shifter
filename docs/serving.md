@@ -190,3 +190,27 @@ Other model and generation options belong in the profile.
 | `virtual_models` | Map public model IDs to entries with a `logical_model` target and optional generation defaults. Prefix an override key with `_` to lock it for that virtual model. |
 | `device` | CUDA device index, default `0`. |
 | `cuda_graphs` | Enable CUDA graph replay, default `true`. |
+
+## Splitting layers across two GPUs (experimental)
+
+A dense Qwen3.5 checkpoint that does not fit one GPU can run with its text
+layers split between two devices. The first device runs the leading layers,
+the second device runs the remaining layers, and the hidden state crosses the
+boundary once per forward pass. Each device keeps the KV cache and recurrent
+state of its own layers.
+
+| Environment variable | Meaning |
+|---|---|
+| `SHIFTER_TAIL_DEVICE` | CUDA index of the second device. Unset runs on one device as before. |
+| `SHIFTER_TAIL_FIRST_LAYER` | Index of the first text layer placed on the second device. Required with `SHIFTER_TAIL_DEVICE`. |
+| `SHIFTER_TAIL_TABLES` | When set, the token embedding and output head also live on the second device, which leaves room for more layers on the first one. |
+| `SHIFTER_HOST_CONTEXT_BYTES` | Size of the pinned host Context buffer. WSL2 rejects a single pinned allocation of 8 GB or more, so set `0` there. |
+
+```sh
+SHIFTER_TAIL_DEVICE=1 SHIFTER_TAIL_FIRST_LAYER=52 SHIFTER_TAIL_TABLES=1   shifter-runtime serve -m ./models/model.gguf --context-size 30720   --speculative none --max-batch-tokens 2048
+```
+
+The split requires `--speculative none`, runs without CUDA graphs, and serves
+text only. Put as many layers as fit on the faster device. When the two GPUs
+belong to different families, build with a `CMAKE_CUDA_ARCHITECTURES` value
+that both can run.

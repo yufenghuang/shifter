@@ -130,8 +130,16 @@ void launch(PackedProduct gate, PackedProduct up, cudaStream_t stream) {
     using S = PairSchedule<Columns,M,N,WM,WN,K,Stages,Group,Async,UpTerms,GateTerms,CompactUp2,RetainG4>;
     constexpr auto fn = product<Columns,M,N,WM,WN,K,Stages,Group,Async,UpTerms,GateTerms,CompactUp2,RetainG4>;
     if constexpr (S::shared_bytes > 48*1024) {
-        static const auto attr = cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,S::shared_bytes);
-        CUDA_CHECK(attr);
+        {
+            static unsigned long long prepared_devices = 0;
+            int prepared_ordinal = 0;
+            CUDA_CHECK(cudaGetDevice(&prepared_ordinal));
+            const unsigned long long prepared_bit = 1ull << (prepared_ordinal & 63);
+            if (!(prepared_devices & prepared_bit)) {
+                CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,S::shared_bytes));
+                prepared_devices |= prepared_bit;
+            }
+        }
     }
     const int tiles=up.tokens/M;
     const dim3 grid(up.rows/N*Group,(tiles+Group-1)/Group);

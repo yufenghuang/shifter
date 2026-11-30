@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "shifter/recipes/types/cuda/native/core/device.h"
 
 #include <algorithm>
@@ -15,9 +16,16 @@ template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
 int prepare_shared() {
     static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024 || (AlwaysDynamic && Bytes > 0)) {
-        static const cudaError_t status =
-            cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-        CUDA_CHECK(status);
+        {
+            static std::atomic<unsigned long long> prepared_devices{0};
+            int prepared_ordinal = 0;
+            CUDA_CHECK(cudaGetDevice(&prepared_ordinal));
+            const unsigned long long prepared_bit = 1ull << (prepared_ordinal & 63);
+            if (!(prepared_devices.load(std::memory_order_relaxed) & prepared_bit)) {
+                CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+                prepared_devices.fetch_or(prepared_bit, std::memory_order_relaxed);
+            }
+        }
         return Bytes;
     } else {
         return AlwaysDynamic ? Bytes : 0;

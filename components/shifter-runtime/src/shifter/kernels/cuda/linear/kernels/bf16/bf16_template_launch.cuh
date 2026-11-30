@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "shifter/kernels/cuda/common/host/launch.h"
 #include "shifter/kernels/cuda/common/numeric/math.h"
 #include "shifter/kernels/cuda/linear/common/epilogue.cuh"
@@ -34,9 +35,16 @@ void launch_bf16_a16_gemv(const Bf16A16Operands& p, Output output, Epilogue epil
             throw std::invalid_argument("BF16 GEMV activation exceeds shared memory capacity");
         bytes = p.k * 2;
         if (bytes + static_bytes > 48 * 1024) {
-            static const auto status = cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dynamic);
-            CUDA_CHECK(status);
+            {
+                static std::atomic<unsigned long long> prepared_devices{0};
+                int prepared_ordinal = 0;
+                CUDA_CHECK(cudaGetDevice(&prepared_ordinal));
+                const unsigned long long prepared_bit = 1ull << (prepared_ordinal & 63);
+                if (!(prepared_devices.load(std::memory_order_relaxed) & prepared_bit)) {
+                    CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dynamic));
+                    prepared_devices.fetch_or(prepared_bit, std::memory_order_relaxed);
+                }
+            }
         }
     }
     kernel<<<p.rows / Schedule::kBlockRows, Schedule::kThreads, bytes, stream>>>(
