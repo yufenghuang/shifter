@@ -12,6 +12,10 @@
 #include <span>
 #include <variant>
 
+namespace shifter_native::ops::detail {
+class PquantBlasContext;
+}
+
 namespace shifter_native::models::qwen3_5::execution {
 
 struct TextExecutionView {
@@ -70,11 +74,23 @@ struct DFlashFeatureSink {
     std::span<const std::uint32_t> layers;
 };
 
+struct TextTail {
+    std::uint32_t first_layer;
+    TextExecutionView view;
+    TextInputs inputs;
+    ops::detail::PquantBlasContext* blas = nullptr;
+    void* staging                        = nullptr;
+    std::optional<TextStateUpdate> update;
+    std::uint32_t attention_offset = 0;
+    std::uint32_t gdn_offset       = 0;
+    bool tables                    = false;
+};
+
 class TextRun {
 public:
     TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate update,
             ops::CausalAttentionExecutionEnvelope envelope, Tensor hidden,
-            const DFlashFeatureSink* features = nullptr);
+            const DFlashFeatureSink* features = nullptr, const TextTail* tail = nullptr);
     TextRun(const TextRun&)            = delete;
     TextRun& operator=(const TextRun&) = delete;
 
@@ -82,6 +98,17 @@ public:
 
 private:
     void prefix();
+    void layer(std::uint32_t layer);
+    void run_tail(std::uint32_t first, std::uint32_t count);
+    [[nodiscard]] const TextExecutionView& view() const noexcept {
+        return tail_active_ ? tail_->view : view_;
+    }
+    [[nodiscard]] const TextInputs& inputs() const noexcept {
+        return tail_active_ ? tail_->inputs : inputs_;
+    }
+    [[nodiscard]] const TextStateUpdate& update() const noexcept {
+        return tail_active_ && tail_->update ? *tail_->update : update_;
+    }
     void mixer(std::uint32_t layer);
     void post_mixer(std::uint32_t layer);
     void capture_features(std::uint32_t layer);
@@ -98,6 +125,8 @@ private:
     std::optional<DFlashFeatureSink> features_;
     MemoryArena::Scope traversal_scope_;
     Tensor residual_;
+    const TextTail* tail_ = nullptr;
+    bool tail_active_     = false;
 };
 
 } // namespace shifter_native::models::qwen3_5::execution

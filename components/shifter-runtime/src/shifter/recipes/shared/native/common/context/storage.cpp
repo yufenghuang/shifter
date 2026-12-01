@@ -3,6 +3,7 @@
 #include "shifter/recipes/types/cuda/native/core/platform.h"
 #include "shifter/recipes/types/cuda/native/core/transfer.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -63,6 +64,8 @@ std::size_t host_context_capacity(std::optional<std::size_t> requested, std::siz
         return 0;
     }
     if (requested) return *requested;
+    if (const char* value = std::getenv("SHIFTER_HOST_CONTEXT_BYTES"))
+        return static_cast<std::size_t>(std::strtoull(value, nullptr, 10));
     constexpr std::size_t base = 8ULL << 30;
     if (image_bytes > (std::numeric_limits<std::size_t>::max() - base) / 8) {
         throw std::overflow_error("Host Context default capacity overflow");

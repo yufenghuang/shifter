@@ -14,7 +14,11 @@ public:
     ModelShard& operator=(const ModelShard&) = delete;
 
     [[nodiscard]] const WeightParent& device_object(artifact::ObjectHandle object) const {
-        return backing_.device_parent(object);
+        return tail_backing_.has_device(object) ? tail_backing_.device_parent(object)
+                                                : backing_.device_parent(object);
+    }
+    [[nodiscard]] const artifact::MaterializationStats& tail_storage_stats() const {
+        return tail_backing_.stats();
     }
 
     [[nodiscard]] const ModelDefinition& definition() const { return *definition_; }
@@ -35,12 +39,15 @@ public:
 
 private:
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
-                                                         const StartupObserver*, const artifact::DirectSqInputs*);
+                                                         const StartupObserver*, const artifact::DirectSqInputs*,
+                                                         DeviceContext*);
     ModelShard(std::shared_ptr<const ModelDefinition>, artifact::MaterializedArtifact,
-               std::vector<BoundWeight>, std::vector<ExpertBankSource>);
+               std::vector<BoundWeight>, std::vector<ExpertBankSource>,
+               artifact::MaterializedArtifact tail_backing = {});
 
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializedArtifact backing_;
+    artifact::MaterializedArtifact tail_backing_;
     std::vector<BoundWeight> bound_;
     std::vector<ExpertBankSource> banks_;
 };

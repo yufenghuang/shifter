@@ -1,5 +1,7 @@
 #include "shifter/recipes/shifter/qwen3_5/native/execution/text.h"
 
+#include "shifter/kernels/cuda/linear/pquant/blas.h"
+#include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/nvtx.h"
 #include "shifter/recipes/types/cuda/native/core/transfer.h"
 #include "shifter/regions/shifter/qwen3_5/cuda/attention.h"
@@ -43,9 +45,10 @@ bool is_sequence(const TextStateUpdate& update) {
 
 TextRun::TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate update,
                  ops::CausalAttentionExecutionEnvelope envelope, Tensor hidden,
-                 const DFlashFeatureSink* features)
+                 const DFlashFeatureSink* features, const TextTail* tail)
     : view_(execution), inputs_(std::move(inputs)), update_(update), envelope_(envelope),
-      hidden_(hidden), traversal_scope_(view_.workspace.scope()) {
+      hidden_(hidden), traversal_scope_(view_.workspace.scope()), tail_(tail) {
+    if (tail_ && features) throw std::invalid_argument("feature capture is unavailable with a second device");
     const auto& config = view_.parameters.profile->config.text;
     const auto width   = inputs_.ids.ne[0];
     const auto batch   = inputs_.ids.ne[1];
@@ -113,25 +116,41 @@ TextRun::TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate
 }
 
 void TextRun::prefix() {
-    if (inputs_.input_embeddings) {
-        const auto& embedding = *inputs_.input_embeddings;
+    if (inputs().input_embeddings) {
+        const auto& embedding = *inputs().input_embeddings;
         copy_bytes_async({residual_.data, residual_.bytes(), residual_.device},
-                         {embedding.data, embedding.bytes(), embedding.device}, view_.execution);
+                         {embedding.data, embedding.bytes(), embedding.device}, view().execution);
+    } else if (tail_ && tail_->tables) {
+        const auto head         = view_.execution;
+        const auto tail         = tail_->view.execution;
+        const std::size_t bytes = residual_.bytes();
+        {
+            CudaDeviceScope device(tail.device());
+            auto scope    = tail_->view.workspace.scope();
+            Tensor looked = tail_->view.workspace.alloc(DType::BF16, {residual_.ne[0], residual_.ne[1]});
+            ops::embedding(tail_->inputs.ids.view({residual_.ne[1]}),
+                           view_.parameters.text.token_embedding, looked, tail);
+            CUDA_CHECK(cudaMemcpyAsync(tail_->staging, looked.data, bytes, cudaMemcpyDeviceToHost,
+                                       tail.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(tail.stream()));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(residual_.data, tail_->staging, bytes, cudaMemcpyHostToDevice,
+                                   head.stream()));
     } else {
-        ops::embedding(inputs_.ids.view({residual_.ne[1]}), view_.parameters.text.token_embedding,
-                       residual_, view_.execution);
+        ops::embedding(inputs().ids.view({residual_.ne[1]}), view().parameters.text.token_embedding,
+                       residual_, view().execution);
     }
 }
 
 void TextRun::attention(const BlockParameters& block, std::uint32_t compact_layer) {
-    auto& work        = view_.workspace;
-    const auto cuda   = view_.execution;
-    const auto& cfg   = view_.parameters.profile->config.text;
+    auto& work        = view().workspace;
+    const auto cuda   = view().execution;
+    const auto& cfg   = view().parameters.profile->config.text;
     const auto& attn  = *cfg.attention;
     const auto& p     = std::get<AttentionParameters>(block.mixer);
     const auto tokens = residual_.ne[1];
-    const auto width  = inputs_.ids.ne[0];
-    const auto batch  = inputs_.ids.ne[1];
+    const auto width  = inputs().ids.ne[0];
+    const auto batch  = inputs().ids.ne[1];
     const auto dim    = dimension(attn.head_dim);
     const auto heads  = dimension(attn.num_attention_heads);
     const auto kv     = dimension(attn.num_key_value_heads);
@@ -143,7 +162,7 @@ void TextRun::attention(const BlockParameters& block, std::uint32_t compact_laye
     Tensor gate  = projection.gate;
     Tensor key   = projection.key;
     Tensor value = projection.value;
-    (view_.regions ? *view_.regions : default_regions()).attention(normalized, p, query, gate, key, value, work, cuda);
+    (view().regions ? *view().regions : default_regions()).attention(normalized, p, query, gate, key, value, work, cuda);
     query = query.view({dim, heads, tokens});
     gate  = gate.view({dim, heads, tokens});
     key   = key.view({dim, kv, tokens});
@@ -155,42 +174,42 @@ void TextRun::attention(const BlockParameters& block, std::uint32_t compact_laye
     Tensor a           = results.attention.view({dim, heads, tokens});
     ops::rmsnorm(query, p.query_norm, cfg.rms_norm_eps, true, q, cuda);
     ops::rmsnorm(key, p.key_norm, cfg.rms_norm_eps, true, k, cuda);
-    text_rope(inputs_.rope_positions, *cfg.rope_parameters, q, k, cuda);
+    text_rope(inputs().rope_positions, *cfg.rope_parameters, q, k, cuda);
     Tensor qb = q.view({dim, heads, width, batch});
     Tensor kb = k.view({dim, kv, width, batch});
     Tensor vb = value.view({dim, kv, width, batch});
     Tensor ab = a.view({dim, heads, width, batch});
     ops::causal_softmax_attention(
-        qb, kb, vb, inputs_.cache_positions, inputs_.valid_columns, inputs_.kv_table_rows,
+        qb, kb, vb, inputs().cache_positions, inputs().valid_columns, inputs().kv_table_rows,
         {dim, heads, kv}, static_cast<float>(1.0 / std::sqrt(double(attn.head_dim))),
-        view_.cache.batch_layer_view(compact_layer), envelope_, work, ab, cuda);
+        view().cache.batch_layer_view(compact_layer), envelope_, work, ab, cuda);
     ops::sigmoid_mul(gate, a, cuda);
-    (view_.regions ? *view_.regions : default_regions()).projections.add(a.view({dimension(attn.query_width()), tokens}), p.output.weight, residual_,
+    (view().regions ? *view().regions : default_regions()).projections.add(a.view({dimension(attn.query_width()), tokens}), p.output.weight, residual_,
                     p.output.policy, work, cuda);
 }
 
 void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
-    auto& work           = view_.workspace;
-    const auto cuda      = view_.execution;
-    const auto& cfg      = view_.parameters.profile->config.text;
+    auto& work           = view().workspace;
+    const auto cuda      = view().execution;
+    const auto& cfg      = view().parameters.profile->config.text;
     const auto& gdn      = *cfg.gdn;
     const auto& p        = std::get<GdnParameters>(block.mixer);
     const auto tokens    = residual_.ne[1];
-    const auto width     = inputs_.ids.ne[0];
-    const auto batch     = inputs_.ids.ne[1];
+    const auto width     = inputs().ids.ne[0];
+    const auto batch     = inputs().ids.ne[1];
     const auto qh        = dimension(gdn.linear_num_key_heads);
     const auto vh        = dimension(gdn.linear_num_value_heads);
     const auto dk        = dimension(gdn.linear_key_head_dim);
     const auto dv        = dimension(gdn.linear_value_head_dim);
     const auto scale     = static_cast<float>(1.0 / std::sqrt(double(gdn.linear_key_head_dim)));
-    const auto* sequence = std::get_if<SequenceUpdate>(&update_);
-    const auto* replay   = std::get_if<ReplayRecords>(&update_);
+    const auto* sequence = std::get_if<SequenceUpdate>(&update());
+    const auto* replay   = std::get_if<ReplayRecords>(&update());
 
     const auto control = workspace::gdn_control(work, cfg, tokens);
     Tensor h           = control.hidden;
     Tensor g           = control.g;
     Tensor beta        = control.beta;
-    (view_.regions ? *view_.regions : default_regions()).gdn_control(residual_, block.input_norm, cfg.rms_norm_eps, p, h, g, beta, work, cuda);
+    (view().regions ? *view().regions : default_regions()).gdn_control(residual_, block.input_norm, cfg.rms_norm_eps, p, h, g, beta, work, cuda);
 
     const auto projection = workspace::gdn_projection(work, cfg, tokens);
     Tensor z              = projection.output_gate.view({dv, vh, tokens});
@@ -200,9 +219,9 @@ void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
     if (sequence) {
         Tensor qkv    = workspace::gdn_prefill_conv(work, cfg, tokens);
         Tensor z_flat = z.view({dimension(gdn.value_width()), tokens});
-        (view_.regions ? *view_.regions : default_regions()).gdn_prefill(h, p, qkv, z_flat, work, cuda);
-        Tensor source      = view_.states.conv_tensor(compact_layer, sequence->source_offset);
-        Tensor destination = view_.states.conv_tensor(compact_layer, sequence->destination_offset);
+        (view().regions ? *view().regions : default_regions()).gdn_prefill(h, p, qkv, z_flat, work, cuda);
+        Tensor source      = view().states.conv_tensor(compact_layer, sequence->source_offset);
+        Tensor destination = view().states.conv_tensor(compact_layer, sequence->destination_offset);
         ops::causal_conv1d_silu_split(qkv, p.convolution, source, destination, qc, kc, vc, cuda);
     } else {
         Tensor projection_input = h.view({dimension(cfg.hidden_size), width, batch});
@@ -210,18 +229,18 @@ void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
         Tensor key_output       = kc.view({dimension(gdn.key_width()), width, batch});
         Tensor value_output     = vc.view({dimension(gdn.value_width()), width, batch});
         Tensor gate_output      = z.view({dimension(gdn.value_width()), width, batch});
-        const auto source = view_.states.layer_view(compact_layer, inputs_.state_source_offsets);
+        const auto source = view().states.layer_view(compact_layer, inputs().state_source_offsets);
         if (replay) {
             const auto records = replay->records.layer(compact_layer, batch);
             Tensor conv_record = records.conv;
-            (view_.regions ? *view_.regions : default_regions()).gdn_record(projection_input, p, source.conv, inputs_.valid_columns,
+            (view().regions ? *view().regions : default_regions()).gdn_record(projection_input, p, source.conv, inputs().valid_columns,
                                   conv_record, query_output, key_output, value_output, gate_output,
                                   work, cuda);
         } else {
-            (view_.regions ? *view_.regions : default_regions()).gdn_update(
+            (view().regions ? *view().regions : default_regions()).gdn_update(
                 projection_input, p, source.conv,
-                view_.states.layer_view(compact_layer, inputs_.state_destination_offsets).conv,
-                inputs_.valid_columns, query_output, key_output, value_output, gate_output, work,
+                view().states.layer_view(compact_layer, inputs().state_destination_offsets).conv,
+                inputs().valid_columns, query_output, key_output, value_output, gate_output, work,
                 cuda);
         }
     }
@@ -231,13 +250,13 @@ void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
     Tensor v = vc.view({dv, vh, tokens});
     Tensor o = workspace::gdn_recurrent_output(work, cfg, tokens).view({dv, vh, tokens});
     if (sequence) {
-        Tensor source = view_.states.recurrent_tensor(compact_layer, sequence->source_offset);
+        Tensor source = view().states.recurrent_tensor(compact_layer, sequence->source_offset);
         Tensor destination =
-            view_.states.recurrent_tensor(compact_layer, sequence->destination_offset);
+            view().states.recurrent_tensor(compact_layer, sequence->destination_offset);
         ops::gated_delta_net(q, k, v, g, beta, scale, true, work, source, destination, o, cuda);
     } else {
         const auto source =
-            view_.states.layer_view(compact_layer, inputs_.state_source_offsets).recurrent;
+            view().states.layer_view(compact_layer, inputs().state_source_offsets).recurrent;
         Tensor qb = q.view({dk, qh, width, batch});
         Tensor kb = k.view({dk, qh, width, batch});
         Tensor vb = v.view({dv, vh, width, batch});
@@ -249,47 +268,48 @@ void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
             if (replay->previous) {
                 const auto previous = replay->previous->layer(compact_layer, batch);
                 ops::gated_delta_net_replay_commit_and_record(
-                    qb, kb, vb, gb, bb, scale, source, inputs_.valid_columns,
+                    qb, kb, vb, gb, bb, scale, source, inputs().valid_columns,
                     {previous.key, previous.value, previous.gate},
                     replay->previous_offsets, replay->committed_columns,
                     {records.key, records.value, records.gate}, ob, cuda);
             } else {
                 ops::gated_delta_net_replay_record(
-                    qb, kb, vb, gb, bb, scale, source, inputs_.valid_columns,
+                    qb, kb, vb, gb, bb, scale, source, inputs().valid_columns,
                     {records.key, records.value, records.gate}, ob, cuda);
             }
         } else {
             ops::gated_delta_net_batch_update(
                 qb, kb, vb, gb, bb, scale, true, source,
-                view_.states.layer_view(compact_layer, inputs_.state_destination_offsets).recurrent,
+                view().states.layer_view(compact_layer, inputs().state_destination_offsets).recurrent,
                 ob, cuda);
         }
     }
 
     Tensor normalized = workspace::gdn_normalized_output(work, cfg, tokens).view({dv, vh, tokens});
     ops::silu_gated_rmsnorm(o, p.norm, z, cfg.rms_norm_eps, normalized, cuda);
-    (view_.regions ? *view_.regions : default_regions()).projections.add(normalized.view({dimension(gdn.value_width()), tokens}), p.output.weight,
+    (view().regions ? *view().regions : default_regions()).projections.add(normalized.view({dimension(gdn.value_width()), tokens}), p.output.weight,
                     residual_, p.output.policy, work, cuda);
 }
 
 ops::MoeExecutionHints TextRun::next_projection_hints(std::uint32_t layer) const {
     const auto next = std::size_t(layer) + 1;
-    return next < view_.parameters.text.layers.size()
-               ? view_.parameters.text.layers[next].projection_prefetch
+    return next < view().parameters.text.layers.size()
+               ? view().parameters.text.layers[next].projection_prefetch
                : ops::MoeExecutionHints{};
 }
 
 void TextRun::mixer(std::uint32_t layer) {
-    const auto& config  = view_.parameters.profile->config.text;
-    const auto& block   = view_.parameters.text.layers.at(layer);
+    const auto& config  = view().parameters.profile->config.text;
+    const auto& block   = view().parameters.text.layers.at(layer);
     const bool full     = config.layer_types[layer] == MixerKind::FullAttention;
-    const bool sequence = is_sequence(update_);
+    const bool sequence = is_sequence(update());
     nvtx::ScopedRange range(
         full ? (sequence ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
              : (sequence ? nvtx::Name::PrefillGdn : nvtx::Name::VerifyGdn),
         full ? nvtx::Category::Attention : nvtx::Category::Gdn, layer);
-    auto scope         = view_.workspace.scope();
-    const auto compact = config.compact_layer_indices[layer];
+    auto scope         = view().workspace.scope();
+    auto compact = config.compact_layer_indices[layer];
+    if (tail_active_) compact -= full ? tail_->attention_offset : tail_->gdn_offset;
     if (full)
         attention(block, compact);
     else
@@ -297,23 +317,23 @@ void TextRun::mixer(std::uint32_t layer) {
 }
 
 void TextRun::post_mixer(std::uint32_t layer) {
-    const auto& config = view_.parameters.profile->config.text;
-    const auto& block  = view_.parameters.text.layers.at(layer);
-    nvtx::ScopedRange range(is_sequence(update_) ? nvtx::Name::PrefillPostMixer
+    const auto& config = view().parameters.profile->config.text;
+    const auto& block  = view().parameters.text.layers.at(layer);
+    nvtx::ScopedRange range(is_sequence(update()) ? nvtx::Name::PrefillPostMixer
                                                  : nvtx::Name::VerifyPostMixer,
                             nvtx::Category::PostMixer, layer);
-    auto scope = view_.workspace.scope();
-    Tensor h   = workspace::post_mixer_hidden(view_.workspace, config, residual_.ne[1]);
+    auto scope = view().workspace.scope();
+    Tensor h   = workspace::post_mixer_hidden(view().workspace, config, residual_.ne[1]);
     if (const auto* dense = std::get_if<DenseParameters>(&block.ffn)) {
-        (view_.regions ? *view_.regions : default_regions()).dense(residual_, *dense, residual_, DenseMlpUse::Text, view_.workspace, view_.execution,
+        (view().regions ? *view().regions : default_regions()).dense(residual_, *dense, residual_, DenseMlpUse::Text, view().workspace, view().execution,
                   &block.post_attention_norm,&h,config.rms_norm_eps,
-                  &(view_.regions ? *view_.regions : default_regions()).projections);
+                  &(view().regions ? *view().regions : default_regions()).projections);
     } else {
-        ops::rmsnorm(residual_, block.post_attention_norm, config.rms_norm_eps, true, h, view_.execution);
+        ops::rmsnorm(residual_, block.post_attention_norm, config.rms_norm_eps, true, h, view().execution);
         const auto& parameters = std::get<moe::Parameters>(block.ffn);
-        (view_.regions ? *view_.regions : default_regions()).routed(
+        (view().regions ? *view().regions : default_regions()).routed(
             h, parameters, parameters.resident, ops::MoeEpilogue::AddResidual, residual_,
-            view_.workspace, view_.execution, next_projection_hints(layer));
+            view().workspace, view().execution, next_projection_hints(layer));
     }
 }
 
@@ -324,15 +344,15 @@ void TextRun::capture_features(std::uint32_t layer) {
     const auto feature = static_cast<std::int32_t>(found - features_->layers.begin());
     Tensor target      = features_->features.slice(0, feature * residual_.ne[0], residual_.ne[0]);
     if (features_->residency_slots.data) {
-        Tensor source = residual_.view({residual_.ne[0], inputs_.ids.ne[0], inputs_.ids.ne[1]});
-        ops::scatter_bf16_batch(source, features_->residency_slots, inputs_.valid_columns, target,
-                                view_.execution);
+        Tensor source = residual_.view({residual_.ne[0], inputs().ids.ne[0], inputs().ids.ne[1]});
+        ops::scatter_bf16_batch(source, features_->residency_slots, inputs().valid_columns, target,
+                                view().execution);
     } else {
         const auto bytes  = std::size_t(residual_.ne[0]) * dtype_size(DType::BF16);
         const auto extent = std::size_t(residual_.ne[1] - 1) * target.nb[1] + bytes;
         copy_rows_async({target.data, extent, target.device}, target.nb[1],
                         {residual_.data, residual_.bytes(), residual_.device}, residual_.nb[1],
-                        bytes, residual_.ne[1], view_.execution);
+                        bytes, residual_.ne[1], view().execution);
     }
 }
 
@@ -340,22 +360,63 @@ void TextRun::finish() {
     if (features_ && !features_->residency_slots.data && features_->positions.data) {
         const auto bytes = std::size_t(residual_.ne[1]) * sizeof(std::int32_t);
         copy_bytes_async({features_->positions.data, bytes, features_->positions.device},
-                         {inputs_.cache_positions.data, bytes, inputs_.cache_positions.device},
-                         view_.execution);
+                         {inputs().cache_positions.data, bytes, inputs().cache_positions.device},
+                         view().execution);
     }
     Tensor hidden          = hidden_.view({residual_.ne[0], residual_.ne[1]});
-    const auto& parameters = view_.parameters;
+    const auto& parameters = view().parameters;
     ops::rmsnorm(residual_, parameters.text.final_norm,
-                 parameters.profile->config.text.rms_norm_eps, true, hidden, view_.execution);
+                 parameters.profile->config.text.rms_norm_eps, true, hidden, view().execution);
+}
+
+void TextRun::layer(std::uint32_t layer) {
+    mixer(layer);
+    post_mixer(layer);
+    capture_features(layer);
+}
+
+void TextRun::run_tail(std::uint32_t first, std::uint32_t count) {
+    const auto head         = view_.execution;
+    const auto tail         = tail_->view.execution;
+    const Tensor original   = residual_;
+    const std::size_t bytes = original.bytes();
+    if (!tail_->staging) throw std::logic_error("second device has no transfer staging");
+    CUDA_CHECK(cudaMemcpyAsync(tail_->staging, original.data, bytes, cudaMemcpyDeviceToHost,
+                               head.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(head.stream()));
+    {
+        CudaDeviceScope device(tail.device());
+        std::optional<ops::detail::PquantBlasScope> numerical;
+        if (tail_->blas) numerical.emplace(*tail_->blas);
+        auto scope   = tail_->view.workspace.scope();
+        Tensor moved = tail_->view.workspace.alloc(DType::BF16, {original.ne[0], original.ne[1]});
+        CUDA_CHECK(cudaMemcpyAsync(moved.data, tail_->staging, bytes, cudaMemcpyHostToDevice,
+                                   tail.stream()));
+        residual_    = moved;
+        tail_active_ = true;
+        try {
+            for (std::uint32_t index = first; index < count; ++index) layer(index);
+            CUDA_CHECK(cudaMemcpyAsync(tail_->staging, moved.data, bytes, cudaMemcpyDeviceToHost,
+                                       tail.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(tail.stream()));
+        } catch (...) {
+            tail_active_ = false;
+            residual_    = original;
+            throw;
+        }
+        tail_active_ = false;
+        residual_    = original;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(original.data, tail_->staging, bytes, cudaMemcpyHostToDevice,
+                               head.stream()));
 }
 
 void TextRun::execute() {
     prefix();
-    for (std::uint32_t layer = 0; layer < view_.parameters.text.layers.size(); ++layer) {
-        mixer(layer);
-        post_mixer(layer);
-        capture_features(layer);
-    }
+    const auto count = static_cast<std::uint32_t>(view_.parameters.text.layers.size());
+    const auto split = tail_ ? std::min(tail_->first_layer, count) : count;
+    for (std::uint32_t index = 0; index < split; ++index) layer(index);
+    if (split < count) run_tail(split, count);
     finish();
 }
 

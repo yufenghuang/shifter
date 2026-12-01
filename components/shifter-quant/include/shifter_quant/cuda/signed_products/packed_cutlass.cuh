@@ -133,8 +133,16 @@ void launch(const ProductProblem& p,cudaStream_t stream) {
     using S=ProblemSchedule<C,Terms,M,N,WM,WN,K,Stages,CK,CS,Group,RegisterFold,Mode>;
     constexpr auto fn=product<C,Terms,M,N,WM,WN,K,Stages,CK,CS,Group,RegisterFold,Mode>;
     if constexpr (S::shared_bytes>48*1024) {
-        static const auto status=cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,S::shared_bytes);
-        CUDA_CHECK(status);
+        {
+            static unsigned long long prepared_devices = 0;
+            int prepared_ordinal = 0;
+            CUDA_CHECK(cudaGetDevice(&prepared_ordinal));
+            const unsigned long long prepared_bit = 1ull << (prepared_ordinal & 63);
+            if (!(prepared_devices & prepared_bit)) {
+                CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,S::shared_bytes));
+                prepared_devices |= prepared_bit;
+            }
+        }
     }
     const int tokens=p.tokens/M;
     const dim3 grid(p.rows/N*Group,(tokens+Group-1)/Group);
