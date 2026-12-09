@@ -2,6 +2,7 @@
 // Test-only entries for native CUDA projection contractions.
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
+#include "shifter/recipes/types/cuda/native/core/platform.h"
 #include "shifter/kernels/cuda/linear/pquant/a16_matrix.h"
 #include "shifter/kernels/cuda/linear/pquant/dispatch.h"
 #include "shifter/native/include/shifter_native/ops/activation_policy.h"
@@ -89,11 +90,11 @@ py::tuple project_input_scale_domains(
         scales[panel + 128] = 0x3f00;  // One differing CI word must preserve both domains.
     }
     bank.copy_from_host(scales.data(), scales.size() * sizeof(std::uint16_t), geometry.scale_offset);
-    WeightParent parent{geometry, device.device(), static_cast<const std::byte*>(bank.data()), {}};
+    WeightParent parent{geometry, device.device(), static_cast<const std::byte*>(bank.data())};
     WeightView view{{shape[0], shape[1]}, {{&parent, 0, shape[0] * shape[1]}}};
     const auto policy = ops::LinearPolicy::AllowA8;
     const auto baseline = native_weight(view);
-    const auto prepared = ops::prepare_linear_weight({view, policy, {}}).weight;
+    const auto prepared = ops::prepare_linear_weight({view, policy}).weight;
     DeviceBuffer x(device.device(), input.size() * sizeof(std::uint16_t));
     DeviceBuffer y(device.device(), std::size_t(rows) * tokens * sizeof(std::uint16_t));
     x.copy_from_host(input.data(), input.size() * sizeof(std::uint16_t));

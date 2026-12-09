@@ -27,11 +27,8 @@ artifact::Part region(const artifact::ParameterReference& reference) {
 ops::RoutedSwiGLUProfile describe_experts(const ExpertDescription& bank, std::int32_t top_k,
                                           ops::LinearPolicy gate_up, ops::LinearPolicy down) {
     const auto matrix = [](const WeightGeometry& g, ops::LinearPolicy policy) {
-        const auto layout = g.layout == QuantLayout::BatchedBlockScaleK16M128x4
-                                ? QuantLayout::BlockScaleK16M128x4
-                                : g.layout;
         return ops::LinearProfile{g.format, dimension(g.shape.at(g.shape.size() - 2)),
-                                  dimension(g.shape.back()), policy, layout};
+                                  dimension(g.shape.back()), policy, g.layout};
     };
     if (!bank.count || top_k <= 0 || std::uint32_t(top_k) > bank.count)
         throw std::invalid_argument("local expert routing domain is invalid");
@@ -154,12 +151,9 @@ ResidentExpertBank::ResidentExpertBank(std::span<const ResidentExpertEntry> entr
     LayoutBuilder layout;
     const auto index  = layout.add(count * sizeof(std::uint64_t), 8, "expert offsets");
     const auto mask   = layout.add(count * sizeof(std::int32_t), 4, "expert mask");
-    const auto gu_div = layout.add(count * sizeof(float), 4, "gate/up divisors");
-    const auto dn_div = layout.add(count * sizeof(float), 4, "down divisors");
     metadata_         = DeviceBuffer(device, layout.finish());
     std::vector<std::uint64_t> offsets(count, kExpertAbsentOffset);
     std::vector<std::int32_t> owned(count);
-    std::vector<float> gu(count, 1), down(count, 1);
     const auto* first_gu   = entries.front().gate_up;
     const auto* first_down = entries.front().down;
     const auto* end        = first_down->data + first_down->geometry.bytes;
@@ -175,27 +169,15 @@ ResidentExpertBank::ResidentExpertBank(std::span<const ResidentExpertEntry> entr
             throw std::invalid_argument("resident expert entries require a common plane offset");
         offsets[e.expert] = offset;
         owned[e.expert]   = 1;
-        if (!e.gate_up->weight_divisors.empty()) gu[e.expert] = e.gate_up->weight_divisors[0];
-        if (!e.down->weight_divisors.empty()) down[e.expert] = e.down->weight_divisors[0];
         end = std::max(end, e.down->data + e.down->geometry.bytes);
     }
     metadata_.copy_from_host(offsets.data(), index.bytes, index.offset);
     metadata_.copy_from_host(owned.data(), mask.bytes, mask.offset);
-    metadata_.copy_from_host(gu.data(), gu_div.bytes, gu_div.offset);
-    metadata_.copy_from_host(down.data(), dn_div.bytes, dn_div.offset);
     const auto data     = metadata_.span();
     const auto* indices = static_cast<const std::uint64_t*>(index.bind(data).data);
     ConstMemorySpan payload{first_gu->data, static_cast<std::size_t>(end - first_gu->data), device};
-    view_ = {indexed_weight_matrix(*first_gu, indices,
-                                   first_gu->geometry.divisor_count
-                                       ? static_cast<const float*>(gu_div.bind(data).data)
-                                       : nullptr,
-                                   payload),
-             indexed_weight_matrix(*first_down, indices,
-                                   first_down->geometry.divisor_count
-                                       ? static_cast<const float*>(dn_div.bind(data).data)
-                                       : nullptr,
-                                   payload),
+    view_ = {indexed_weight_matrix(*first_gu, indices, payload),
+             indexed_weight_matrix(*first_down, indices, payload),
              count, device};
     mask_ = Tensor(mask.bind(data), DType::I32, {static_cast<std::int32_t>(count)});
 }

@@ -29,7 +29,7 @@ pquant_s8_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t
         for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
             const int row = warp_token * Schedule::kWarpTokens + mma_token * 16 + a_row_offset;
             const int logical_byte  = k_step * 32 + a_column_byte;
-            const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+            const int physical_byte = mma_shared_byte<Schedule>(row, logical_byte);
             common::ldmatrix_x4(a_fragments[mma_token][0], a_fragments[mma_token][1],
                                 a_fragments[mma_token][2], a_fragments[mma_token][3],
                                 common::smem_addr(activation_stage + row * BK + physical_byte));
@@ -38,13 +38,13 @@ pquant_s8_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t
         for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
             const int row           = warp_row * Schedule::kWarpRows + mma_row * 8 + b_row_offset;
             const int logical_byte  = k_step * 32 + b_column_byte;
-            const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+            const int physical_byte = mma_shared_byte<Schedule>(row, logical_byte);
             common::ldmatrix_x2(b_fragments[mma_row][0], b_fragments[mma_row][1],
                                 common::smem_addr(weight_stage + row * BK + physical_byte));
         }
     };
 
-    if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
+    if constexpr (Schedule::kFragmentPipeline == MmaFragmentPipeline::PingPong) {
         unsigned a_fragments[2][Schedule::kMmaTokens][4];
         unsigned b_fragments[2][Schedule::kMmaRows][2];
         load_fragments(0, a_fragments[0], b_fragments[0]);
@@ -108,7 +108,7 @@ pquant_s8_compute_paired_stage(const std::uint8_t* activation_stage, const std::
         for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
             const int row = warp_token * Schedule::kWarpTokens + mma_token * 16 + a_row_offset;
             const int logical_byte  = k_step * 32 + a_column_byte;
-            const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+            const int physical_byte = mma_shared_byte<Schedule>(row, logical_byte);
             common::ldmatrix_x4(a_fragments[branch][mma_token][0], a_fragments[branch][mma_token][1],
                                 a_fragments[branch][mma_token][2], a_fragments[branch][mma_token][3],
                                 common::smem_addr((branch?activation_up:activation_stage) + row * BK + physical_byte));
@@ -117,13 +117,13 @@ pquant_s8_compute_paired_stage(const std::uint8_t* activation_stage, const std::
         for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
             const int row           = warp_row * Schedule::kWarpRows + mma_row * 8 + b_row_offset;
             const int logical_byte  = k_step * 32 + b_column_byte;
-            const int physical_byte = fp8_mma_shared_byte<Schedule>(row, logical_byte);
+            const int physical_byte = mma_shared_byte<Schedule>(row, logical_byte);
             common::ldmatrix_x2(b_fragments[mma_row][0], b_fragments[mma_row][1],
                                 common::smem_addr(weight_stage + row * BK + physical_byte));
         }
     };
 
-    if constexpr (Schedule::kFragmentPipeline == Fp8MmaFragmentPipeline::PingPong) {
+    if constexpr (Schedule::kFragmentPipeline == MmaFragmentPipeline::PingPong) {
         unsigned a_fragments[2][2][Schedule::kMmaTokens][4];
         unsigned b_fragments[2][Schedule::kMmaRows][2];
         load_fragments(0, a_fragments[0], b_fragments[0]);
@@ -287,14 +287,14 @@ pquant_finish_s8_tile(Output output, Epilogue epilogue, RowPolicy row_policy,
                 accumulators[mma_token][mma_row][3] = value11;
             } else {
                 if (FullTokens || token0 < tokens) {
-                    const float2 value = fp8_apply_row_pair(epilogue, parent_row0, parent_row1,
-                                                            token0, make_float2(value00, value01));
+                    const float2 value = epilogue_row_pair(epilogue, parent_row0, parent_row1,
+                                                           token0, make_float2(value00, value01));
                     value00            = value.x;
                     value01            = value.y;
                 }
                 if (FullTokens || token1 < tokens) {
-                    const float2 value = fp8_apply_row_pair(epilogue, parent_row0, parent_row1,
-                                                            token1, make_float2(value10, value11));
+                    const float2 value = epilogue_row_pair(epilogue, parent_row0, parent_row1,
+                                                           token1, make_float2(value10, value11));
                     value10            = value.x;
                     value11            = value.y;
                 }
@@ -337,11 +337,11 @@ __global__ __launch_bounds__(S::kThreads,S::kMinBlocksPerSm) void pquant_s8_tma_
     const __grid_constant__ PquantS8TmaDescriptors descriptors,PquantOperands p,
     PquantA8Workspace a,PquantDomains domains,Output output,Epilogue epilogue) {
     constexpr int BT=S::kBlockTokens,BR=S::kBlockRows,BK=S::kBlockK,Stages=S::kStages;
-    int rt,tt;fp8_mma_tile_coordinates<S>(blockIdx.x,p.rows/BR,(p.tokens+BT-1)/BT,rt,tt);
+    int rt,tt;mma_tile_coordinates<S>(blockIdx.x,p.rows/BR,(p.tokens+BT-1)/BT,rt,tt);
     const int rb=rt*BR,tb=tt*BT,domain=domains.index(rb);
     extern __shared__ __align__(128) unsigned char mem[];
     auto* activation=mem;auto* weight=activation+Stages*BT*BK;
-    auto* full=reinterpret_cast<std::uint64_t*>(mem+fp8_tma_scratch_bytes<S,Epilogue>);
+    auto* full=reinterpret_cast<std::uint64_t*>(mem+tma_scratch_bytes<S,Epilogue>);
     auto* empty=full+Stages;
     if(threadIdx.x==0) {
 #pragma unroll
@@ -368,10 +368,11 @@ __global__ __launch_bounds__(S::kThreads,S::kMinBlocksPerSm) void pquant_s8_tma_
         const int stage=kt%Stages;
         common::cta_mbarrier_wait(full+stage,(kt/Stages)&1U);
         pquant_s8_compute_stage<S>(activation+stage*BT*BK,weight+stage*BR*BK,acc,warp,lane);
-        __syncwarp();if(!lane)common::cta_mbarrier_arrive(empty+stage);
+        // Generic-proxy LDMATRIX reads must complete before the async-proxy TMA overwrite.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");__syncwarp();if(!lane)common::cta_mbarrier_arrive(empty+stage);
     }
     asm volatile("bar.sync 1, %0;"::"r"(S::kConsumerWarps*32):"memory");
-    pquant_finish_s8_tile<S,false>(linear_output_tile<BR>(output,rb),epilogue,Fp8IdentityRows{},mem,acc,
+    pquant_finish_s8_tile<S,false>(linear_output_tile<BR>(output,rb),epilogue,IdentityRows{},mem,acc,
         a.scales+domain*p.tokens,p.scales,rb,tb,p.rows,p.tokens,p.k,warp,lane,p,a,domain);
 }
 // Native warp-paired SwiGLU TMA schedule. The only extra stage is the
@@ -384,7 +385,7 @@ __global__ __launch_bounds__(S::kThreads,S::kMinBlocksPerSm) void pquant_s8_pair
  constexpr int storage=Stages*(2*BT+BR)*BK;
  constexpr int epi=SwiGluTokenMajorMmaEpilogue::kSharedBytes<S>;
  constexpr int scratch=((storage>epi?storage:epi)+127)/128*128;
- int rt,tt;fp8_mma_tile_coordinates<S>(blockIdx.x,p.rows/BR,(p.tokens+BT-1)/BT,rt,tt);
+ int rt,tt;mma_tile_coordinates<S>(blockIdx.x,p.rows/BR,(p.tokens+BT-1)/BT,rt,tt);
  const int rb=rt*BR/2,tb=tt*BT;
  extern __shared__ __align__(128) unsigned char mem[];
  auto* activation=mem;auto* activation_up=activation+Stages*BT*BK;
@@ -415,7 +416,8 @@ __global__ __launch_bounds__(S::kThreads,S::kMinBlocksPerSm) void pquant_s8_pair
  for(int kt=0;kt<p.k/BK;++kt) {
   const int st=kt%Stages;common::cta_mbarrier_wait(full+st,(kt/Stages)&1U);
   pquant_s8_compute_paired_stage<S>(activation+st*BT*BK,activation_up+st*BT*BK,weight+st*BR*BK,acc,warp,lane);
-  __syncwarp();if(!lane)common::cta_mbarrier_arrive(empty+st);
+  // Generic-proxy LDMATRIX reads must complete before the async-proxy TMA overwrite.
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");__syncwarp();if(!lane)common::cta_mbarrier_arrive(empty+st);
  }
  asm volatile("bar.sync 1, %0;"::"r"(S::kConsumerWarps*32):"memory");
  PquantOutlierTile tiles[2]{};
@@ -444,11 +446,11 @@ __global__ __launch_bounds__(S::kThreads,S::kMinBlocksPerSm) void pquant_s8_int3
     const __grid_constant__ PquantS8TmaDescriptors descriptors,PquantOperands p,
     PquantA8Workspace a,PquantDomains domains,Output output,Epilogue epilogue) {
     constexpr int BT=S::kBlockTokens,BR=S::kBlockRows,BK=S::kBlockK,Stages=S::kStages;
-    int rt,tt;fp8_mma_tile_coordinates<S>(blockIdx.x,p.rows/BR,(p.tokens+BT-1)/BT,rt,tt);
+    int rt,tt;mma_tile_coordinates<S>(blockIdx.x,p.rows/BR,(p.tokens+BT-1)/BT,rt,tt);
     const int rb=rt*BR,tb=tt*BT,domain=domains.index(rb);
     extern __shared__ __align__(128) unsigned char mem[];
     auto* activation=mem;auto* weight=activation+Stages*BT*BK;
-    auto* full=reinterpret_cast<std::uint64_t*>(mem+fp8_tma_scratch_bytes<S,Epilogue>);
+    auto* full=reinterpret_cast<std::uint64_t*>(mem+tma_scratch_bytes<S,Epilogue>);
     auto* empty=full+Stages;
     if(threadIdx.x==0) {
 #pragma unroll
@@ -475,7 +477,8 @@ __global__ __launch_bounds__(S::kThreads,S::kMinBlocksPerSm) void pquant_s8_int3
         const int stage=kt%Stages;
         common::cta_mbarrier_wait(full+stage,(kt/Stages)&1U);
         pquant_s8_compute_stage<S>(activation+stage*BT*BK,weight+stage*BR*BK,acc,warp,lane);
-        __syncwarp();if(!lane)common::cta_mbarrier_arrive(empty+stage);
+        // Generic-proxy LDMATRIX reads must complete before the async-proxy TMA overwrite.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");__syncwarp();if(!lane)common::cta_mbarrier_arrive(empty+stage);
     }
     asm volatile("bar.sync 1, %0;"::"r"(S::kConsumerWarps*32):"memory");
     for(int mt=0;mt<S::kMmaTokens;++mt)for(int mr=0;mr<S::kMmaRows;++mr)for(int j=0;j<4;++j) {

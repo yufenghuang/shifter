@@ -4,7 +4,6 @@ include("${SHIFTER_SOURCE_ROOT}/cmake/cuda/Build.cmake")
 add_compile_definitions(
   SHIFTER_NATIVE_HAS_TMA=${SHIFTER_NATIVE_HAS_TMA}
   SHIFTER_NATIVE_HAS_PROGRAMMATIC_DEPENDENT_LAUNCH=${SHIFTER_NATIVE_HAS_PROGRAMMATIC_DEPENDENT_LAUNCH}
-  SHIFTER_NATIVE_HAS_FP8_MMA=${SHIFTER_NATIVE_HAS_FP8_MMA}
   SHIFTER_NATIVE_HAS_E0M3=${SHIFTER_NATIVE_HAS_E0M3})
 
 project(shifter_native LANGUAGES C CXX CUDA)
@@ -51,7 +50,7 @@ include("${SHIFTER_SOURCE_ROOT}/cmake/cuda/components.cmake")
 target_include_directories(shifter_native_core PUBLIC "${SHIFTER_QUANT_CUDA_INCLUDE_DIR}")
 
 # Standalone correctness probe: build and run explicitly, never during installation.
-foreach(probe IN ITEMS portable_fp8_mma portable_bf16_tma_fallback)
+foreach(probe IN ITEMS portable_bf16_tma_fallback)
   add_executable(shifter_native_${probe}_probe EXCLUDE_FROM_ALL
     "${SHIFTER_SOURCE_ROOT}/tests/native/${probe}.cu")
   target_include_directories(shifter_native_${probe}_probe PRIVATE

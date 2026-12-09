@@ -18,15 +18,14 @@ struct CallStorage {
 
 template <class Arena>
 CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSubsetKind subset,
-                     int shared_intermediate, bool split_activation, bool channel_a16) {
+                     int shared_intermediate, bool channel_a16) {
     const bool shared = shared_intermediate != 0;
     if (subset == ExpertSubsetKind::None) {
         if (!shared) { return {}; }
         return {.integer = integer::allocate_shared(arena, tokens)};
     }
     return {.integer = plan.integer.grouped
-                           ? integer::allocate_grouped(arena, tokens, plan.integer.group, shared,
-                                                       split_activation)
+                           ? integer::allocate_grouped(arena, tokens, plan.integer.group, shared)
                            : integer::allocate_token(arena, tokens, shared,true,plan.integer.token.channel,true,channel_a16)};
 }
 
@@ -47,7 +46,6 @@ std::size_t capacity(const RoutedSwiGLUProfile& profile, const SwiGLUProfile* sh
             WorkspaceLayoutBuilder layout;
             (void)allocate(layout, shape.select(profile.ffn, tokens, shared_intermediate), tokens,
                            subset, shared_intermediate,
-                           profile.ffn.gate_up_type == QType::Q8_G32_FP16,
                            profile.ffn.gate_up_type == QType::PQ_INT8_CHANNEL_BF16);
             return layout.peak_bytes(1);
         });
@@ -104,8 +102,7 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
         const auto plan = shape.select(profile.ffn, count, shared_intermediate);
         auto buffers =
             allocate(scratch, plan, count, subset.kind, shared_intermediate,
-                     profile.ffn.gate_up_type == QType::Q8_G32_FP16,
-                           profile.ffn.gate_up_type == QType::PQ_INT8_CHANNEL_BF16);
+                     profile.ffn.gate_up_type == QType::PQ_INT8_CHANNEL_BF16);
         const auto& storage = buffers.integer;
         if (subset.kind == ExpertSubsetKind::None) {
             integer::launch_shared_swiglu(input, *term, mode, output, storage, plan.integer.shared,

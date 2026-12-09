@@ -75,7 +75,6 @@ struct DecodeWork {
     std::vector<DecodeRow> rows;
 };
 
-// DFlash target features occupy a residency's persistent plane until this range is appended.
 struct NormalizeWork {
     std::vector<ExecutionRow> rows;
 };

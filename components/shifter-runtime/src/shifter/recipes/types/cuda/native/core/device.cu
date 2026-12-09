@@ -22,15 +22,6 @@ constexpr SyncSchedule kSyncSchedules[] = {
     {"auto", cudaDeviceScheduleAuto},
 };
 
-unsigned int sync_schedule_from_environment() {
-    const char* value = std::getenv("SHIFTER_NATIVE_CUDA_SYNC");
-    if (value == nullptr) { return cudaDeviceScheduleSpin; }
-    for (const auto& schedule : kSyncSchedules) {
-        if (schedule.name == value) { return schedule.flags; }
-    }
-    throw std::invalid_argument("SHIFTER_NATIVE_CUDA_SYNC must be spin, blocking, yield, or auto");
-}
-
 std::string cuda_error_message(const char* prefix, cudaError_t err) {
     return std::string(prefix) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err);
 }
@@ -71,8 +62,25 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
                              cudaGetErrorString(err));
 }
 
-DeviceContext::DeviceContext(int device_id) : device_(Device::cuda(device_id)) {
-    const unsigned int sync_flags = sync_schedule_from_environment();
+int current_cuda_capability() {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    struct CachedCapability { int device = -1, capability = 0; };
+    thread_local CachedCapability cached;
+    if (cached.device != device) {
+        int major = 0, minor = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+        cached = {device, 10 * major + minor};
+    }
+    return cached.capability;
+}
+
+DeviceContext::DeviceContext(int device_id, int capability_ceiling)
+    : device_(Device::cuda(device_id)), capability_ceiling_(capability_ceiling) {
+    if (capability_ceiling != 0 && capability_ceiling != 86 && capability_ceiling != 89)
+        throw std::invalid_argument("CUDA capability ceiling must be 86 or 89");
+    const unsigned int sync_flags = cudaDeviceScheduleSpin;
     int count                     = 0;
     cudaError_t err               = cudaGetDeviceCount(&count);
     if (err != cudaSuccess) {
@@ -120,7 +128,7 @@ DeviceContext::~DeviceContext() {
 
 DeviceContext::DeviceContext(DeviceContext&& other) noexcept
     : device_(other.device_), stream_(other.stream_), transfer_stream_(other.transfer_stream_),
-      props_(other.props_) {
+      props_(other.props_), capability_ceiling_(other.capability_ceiling_) {
     other.stream_          = nullptr;
     other.transfer_stream_ = nullptr;
 }
@@ -134,6 +142,7 @@ DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
 
     device_          = other.device_;
     props_           = other.props_;
+    capability_ceiling_ = other.capability_ceiling_;
     stream_          = other.stream_;
     transfer_stream_ = other.transfer_stream_;
 
@@ -155,14 +164,20 @@ void DeviceContext::bind_to_current_thread_noexcept() const noexcept {
 
 int DeviceContext::compute_capability() const noexcept { return props_.major * 10 + props_.minor; }
 
+DeviceCapabilities DeviceContext::capabilities() const noexcept {
+    const int physical = compute_capability();
+    return {capability_ceiling_ && capability_ceiling_ < physical ? capability_ceiling_ : physical,
+            multiprocessor_count(), props_.l2CacheSize};
+}
+
 int DeviceContext::multiprocessor_count() const noexcept { return props_.multiProcessorCount; }
 
 CudaExecutionView DeviceContext::execution_view() const noexcept {
-    return {device(), stream_, multiprocessor_count()};
+    return {device(), stream_, capabilities()};
 }
 
 CudaExecutionView DeviceContext::transfer_view() const noexcept {
-    return {device(), transfer_stream_, multiprocessor_count()};
+    return {device(), transfer_stream_, capabilities()};
 }
 
 CudaExecutionView DeviceContext::execution_view(cudaStream_t borrowed_stream) const {
@@ -175,7 +190,7 @@ CudaExecutionView DeviceContext::execution_view(cudaStream_t borrowed_stream) co
     if (ordinal != device_.index()) {
         throw std::invalid_argument("stream belongs to another device");
     }
-    return {device(), borrowed_stream, multiprocessor_count()};
+    return {device(), borrowed_stream, capabilities()};
 }
 
 CudaDeviceScope::CudaDeviceScope(Device device) {
@@ -196,9 +211,15 @@ CudaDeviceScope::~CudaDeviceScope() {
     if (changed_) { log_cuda_error("restore CUDA device", cudaSetDevice(previous_)); }
 }
 
-CudaStream::CudaStream(const DeviceContext& device) : device_(device.device()) {
+CudaStream::CudaStream(const DeviceContext& device, StreamPriority priority) : device_(device.device()) {
     CudaDeviceScope scope(device_);
-    const auto error = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+    int lowest = 0, highest = 0;
+    if (priority == StreamPriority::High) {
+        const auto range = cudaDeviceGetStreamPriorityRange(&lowest, &highest);
+        if (range != cudaSuccess) throw std::runtime_error(cuda_error_message("cudaDeviceGetStreamPriorityRange failed", range));
+    }
+    const auto error = cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking,
+                                                    priority == StreamPriority::High ? highest : 0);
     if (error != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaStreamCreateWithFlags failed", error));
     }

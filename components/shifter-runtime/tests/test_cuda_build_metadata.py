@@ -44,8 +44,7 @@ def native_answers(tmp_path):
 #include <iostream>
 #include "shifter/recipes/types/cuda/native/core/platform.h"
 int main(int argc, char** argv) {
-    std::cout << SHIFTER_NATIVE_HAS_TMA << " " << SHIFTER_NATIVE_HAS_FP8_MMA
-              << " " << SHIFTER_NATIVE_HAS_E0M3 << "\\n";
+    std::cout << SHIFTER_NATIVE_HAS_TMA << " " << SHIFTER_NATIVE_HAS_E0M3 << "\\n";
     for (int i=1; i<argc; ++i) {
         const int capability=std::atoi(argv[i]);
         std::cout << bool(SHIFTER_NATIVE_COMPATIBLE_CAPABILITY(capability)) << " ";
@@ -73,7 +72,7 @@ def test_cmake_cpp_and_python_agree(tmp_path, targets):
     assert declaration['cuda_architectures'] == targets
     assert declaration['id'] == 'shifter/cuda/qwen'
     features, native = native_answers(tmp_path)
-    assert features == [declaration['features'][name] for name in ('tma', 'fp8_mma', 'e0m3')]
+    assert features == [declaration['features'][name] for name in ('tma', 'e0m3')]
     devices = [{'device': i, 'compute_capability': [cap // 10, cap % 10]} for i, cap in enumerate(CAPABILITIES)]
     python = [component_availability(i, metadata=metadata, devices=devices,
               host={'system': 'Linux', 'processor': 'x86_64'})['status'] == 'compatible'
@@ -84,12 +83,12 @@ def test_cmake_cpp_and_python_agree(tmp_path, targets):
 
 
 @pytest.mark.parametrize('targets,expected', [
-    (['80-real', '120a-real'], {'tma': False, 'fp8_mma': False, 'e0m3': False}),
-    (['86', '120a-real'], {'tma': False, 'fp8_mma': False, 'e0m3': False}),
-    (['90-real', '120a-real'], {'tma': True, 'fp8_mma': False, 'e0m3': False}),
-    (['120a-real'], {'tma': True, 'fp8_mma': True, 'e0m3': True}),
-    (['120-real'], {'tma': True, 'fp8_mma': False, 'e0m3': False}),
-    (['120-real', '120a-real'], {'tma': True, 'fp8_mma': False, 'e0m3': False}),
+    (['80-real', '120a-real'], {'tma': False, 'e0m3': False}),
+    (['86', '120a-real'], {'tma': False, 'e0m3': False}),
+    (['90-real', '120a-real'], {'tma': True, 'e0m3': False}),
+    (['120a-real'], {'tma': True, 'e0m3': True}),
+    (['120-real'], {'tma': True, 'e0m3': False}),
+    (['120-real', '120a-real'], {'tma': True, 'e0m3': False}),
 ])
 def test_compiled_features_are_safe_for_every_target(tmp_path, targets, expected):
     generated = generate(tmp_path, targets)
@@ -97,7 +96,7 @@ def test_compiled_features_are_safe_for_every_target(tmp_path, targets, expected
     declaration = json.loads((tmp_path / 'component.json').read_text())
     assert declaration['features'] == expected
     compiled, _ = native_answers(tmp_path)
-    assert compiled == [expected[k] for k in ('tma', 'fp8_mma', 'e0m3')]
+    assert compiled == [expected[k] for k in ('tma', 'e0m3')]
 
 
 @pytest.mark.parametrize('targets', [['75'], ['75-real', '120a-real']])

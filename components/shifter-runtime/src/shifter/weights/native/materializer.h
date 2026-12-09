@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shifter/weights/native/placement.h"
+#include "shifter/weights/native/materialization.h"
 #include "shifter/recipes/types/cuda/native/core/buffer.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/weight_view.h"
@@ -57,7 +57,6 @@ private:
                                             const StartupObserver*, const DirectSqInputs*);
 
     struct TensorStorage {
-        std::vector<float> weight_divisors;
         std::optional<WeightParent> device;
         std::optional<WeightParent> host;
     };

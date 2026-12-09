@@ -27,7 +27,7 @@ void quantize_pquant_outliers(PquantOperands p,PquantA8Workspace a,PquantDomains
 }
 void quantize_pquant_rotated_outliers(PquantOperands p,PquantA8Workspace a,PquantDomains domains,const __nv_bfloat16* signs,cudaStream_t stream){
  const auto launch=[&]<int K>(){constexpr auto fn=quantize_a8_outliers<K,false,true>;const int bytes=common::prepare_shared<sizeof(OutlierShared<K,true>),fn,true>();fn<<<dim3(p.tokens,domains.count),256,bytes,stream>>>(p,a,domains,nullptr,signs);};
- switch(p.k){case 5120:launch.template operator()<5120>();break;case 6144:launch.template operator()<6144>();break;case 17408:launch.template operator()<17408>();break;default:throw std::invalid_argument("unsupported fused H512 extent");}
+ switch(p.k){case 512:launch.template operator()<512>();break;case 2048:launch.template operator()<2048>();break;case 4096:launch.template operator()<4096>();break;case 5120:launch.template operator()<5120>();break;case 6144:launch.template operator()<6144>();break;case 17408:launch.template operator()<17408>();break;default:throw std::invalid_argument("unsupported fused H512 extent");}
  CUDA_CHECK(cudaGetLastError());
 }
 void quantize_pquant_outliers_with_group_sums(PquantOperands p,PquantA8Workspace a,PquantDomains domains,short* sums,cudaStream_t stream){

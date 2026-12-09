@@ -33,7 +33,7 @@ void pquant_a4(const Tensor&,const Weight&,Tensor&,MemoryArena&,cudaStream_t,int
 std::size_t shi4_three_workspace_bytes(int n,int k,int t){return shi4_static_workspace_bytes(n,k,t);}
 void shi4_three_projection(const Tensor&,const Weight&,Tensor&,MemoryArena&,cudaStream_t,int){unsupported();}
 void shi4_three_projection_with_clipping(const Tensor&,const Weight&,Tensor&,MemoryArena&,cudaStream_t,int,float,float){unsupported();}
-bool shi4_rtx5090_3p_operands(const Weight&, int) { return false; }
+bool shi4_three_plane_operands(const Weight&, int) { return false; }
 DeviceBuffer shi4_three_prepare(const Weight&,cudaStream_t){unsupported();}
 
 }

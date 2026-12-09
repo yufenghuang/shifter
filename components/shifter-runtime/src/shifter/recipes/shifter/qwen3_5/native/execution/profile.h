@@ -5,6 +5,8 @@
 #include "shifter/recipes/shifter/qwen3_5/native/config.h"
 #include "shifter/recipes/shared/native/load_options.h"
 #include "shifter/native/include/shifter_native/ops/moe.h"
+#include "shifter/regions/shared/cuda/dense_mlp.h"
+#include "shifter/regions/shifter/qwen3_5/cuda/operands.h"
 
 #include <array>
 #include <memory>
@@ -17,28 +19,12 @@ class ModelDefinition;
 
 namespace execution {
 
-struct DenseProfile {
-    ops::LinearProfile gate_up, down;
-};
-
 struct MoeLayerProfile {
     ops::MoeProfile math;
     ExpertBankId bank;
 };
 
 using FfnProfile = std::variant<DenseProfile, MoeLayerProfile>;
-
-struct AttentionProfile {
-    ops::ProjectionProfile projection;
-    std::array<std::int32_t, 4> projection_rows;
-    ops::LinearProfile output;
-};
-
-struct GdnProfile {
-    ops::ProjectionProfile projection, control;
-    std::array<std::int32_t, 2> projection_rows;
-    ops::LinearProfile output;
-};
 
 struct BlockProfile {
     std::variant<AttentionProfile, GdnProfile> mixer;
@@ -62,21 +48,6 @@ struct MtpProfile {
     FfnProfile ffn;
 };
 
-struct DraftBlockProfile {
-    ops::LinearProfile output;
-    DenseProfile mlp;
-};
-
-struct SelectorProfile {
-    ops::LinearProfile hidden_projection;
-};
-
-struct DraftProfile {
-    ops::LinearProfile feature_projection, output_head;
-    std::vector<DraftBlockProfile> layers;
-    std::optional<SelectorProfile> selector;
-};
-
 struct ProposalProfile {
     ops::LinearProfile head;
     std::uint32_t rows;
@@ -91,7 +62,6 @@ struct ModelProfile {
     TextProfile text;
     std::optional<MtpProfile> mtp;
     std::optional<qwen::VisionProfile> vision;
-    std::optional<DraftProfile> draft;
     std::optional<ProposalProfile> proposal;
 };
 

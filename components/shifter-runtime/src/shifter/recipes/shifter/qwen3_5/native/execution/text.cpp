@@ -42,8 +42,7 @@ bool is_sequence(const TextStateUpdate& update) {
 } // namespace
 
 TextRun::TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate update,
-                 ops::CausalAttentionExecutionEnvelope envelope, Tensor hidden,
-                 const DFlashFeatureSink* features)
+                 ops::CausalAttentionExecutionEnvelope envelope, Tensor hidden)
     : view_(execution), inputs_(std::move(inputs)), update_(update), envelope_(envelope),
       hidden_(hidden), traversal_scope_(view_.workspace.scope()) {
     const auto& config = view_.parameters.profile->config.text;
@@ -79,35 +78,6 @@ TextRun::TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate
             require_shape(inputs_.state_destination_offsets, DType::I64, {batch},
                           "Main destination State offsets");
         }
-    }
-    if (features) {
-        const auto element_bytes = static_cast<std::int64_t>(dtype_size(DType::BF16));
-        if (features->layers.empty() || !features->features.data ||
-            features->features.dtype != DType::BF16 ||
-            features->features.ne[0] !=
-                std::int64_t(channels) * static_cast<std::int64_t>(features->layers.size()) ||
-            features->features.nb[0] != element_bytes ||
-            features->features.nb[1] < std::int64_t(features->features.ne[0]) * element_bytes)
-            throw std::invalid_argument("Main feature sink has invalid geometry");
-        if (features->residency_slots.data) {
-            require_shape(features->residency_slots, DType::I32, {batch},
-                          "Main feature residency slots");
-            require_shape(inputs_.valid_columns, DType::I32, {batch}, "Main feature valid columns");
-            if (features->features.ne[1] != width || features->features.ne[3] != 1)
-                throw std::invalid_argument("Main feature sink has invalid sequence width");
-        } else {
-            if (features->features.ne[1] < columns || features->features.ne[2] != 1 ||
-                features->features.ne[3] != 1)
-                throw std::invalid_argument("Main compact feature sink has invalid capacity");
-            if (features->positions.data &&
-                (features->positions.dtype != DType::I32 || features->positions.numel() < columns ||
-                 !features->positions.is_contiguous()))
-                throw std::invalid_argument("Main feature position sink has invalid capacity");
-        }
-        for (const auto layer : features->layers)
-            if (layer >= view_.parameters.text.layers.size())
-                throw std::invalid_argument("Main feature layer is outside the model");
-        features_ = *features;
     }
     residual_ = view_.workspace.alloc(DType::BF16, {channels, columns});
 }
@@ -155,7 +125,7 @@ void TextRun::attention(const BlockParameters& block, std::uint32_t compact_laye
     Tensor a           = results.attention.view({dim, heads, tokens});
     ops::rmsnorm(query, p.query_norm, cfg.rms_norm_eps, true, q, cuda);
     ops::rmsnorm(key, p.key_norm, cfg.rms_norm_eps, true, k, cuda);
-    text_rope(inputs_.rope_positions, *cfg.rope_parameters, q, k, cuda);
+    text_rope(inputs_.rope_positions, rope_operands(*cfg.rope_parameters), q, k, cuda);
     Tensor qb = q.view({dim, heads, width, batch});
     Tensor kb = k.view({dim, kv, width, batch});
     Tensor vb = value.view({dim, kv, width, batch});
@@ -317,32 +287,7 @@ void TextRun::post_mixer(std::uint32_t layer) {
     }
 }
 
-void TextRun::capture_features(std::uint32_t layer) {
-    if (!features_) return;
-    const auto found = std::find(features_->layers.begin(), features_->layers.end(), layer);
-    if (found == features_->layers.end()) return;
-    const auto feature = static_cast<std::int32_t>(found - features_->layers.begin());
-    Tensor target      = features_->features.slice(0, feature * residual_.ne[0], residual_.ne[0]);
-    if (features_->residency_slots.data) {
-        Tensor source = residual_.view({residual_.ne[0], inputs_.ids.ne[0], inputs_.ids.ne[1]});
-        ops::scatter_bf16_batch(source, features_->residency_slots, inputs_.valid_columns, target,
-                                view_.execution);
-    } else {
-        const auto bytes  = std::size_t(residual_.ne[0]) * dtype_size(DType::BF16);
-        const auto extent = std::size_t(residual_.ne[1] - 1) * target.nb[1] + bytes;
-        copy_rows_async({target.data, extent, target.device}, target.nb[1],
-                        {residual_.data, residual_.bytes(), residual_.device}, residual_.nb[1],
-                        bytes, residual_.ne[1], view_.execution);
-    }
-}
-
 void TextRun::finish() {
-    if (features_ && !features_->residency_slots.data && features_->positions.data) {
-        const auto bytes = std::size_t(residual_.ne[1]) * sizeof(std::int32_t);
-        copy_bytes_async({features_->positions.data, bytes, features_->positions.device},
-                         {inputs_.cache_positions.data, bytes, inputs_.cache_positions.device},
-                         view_.execution);
-    }
     Tensor hidden          = hidden_.view({residual_.ne[0], residual_.ne[1]});
     const auto& parameters = view_.parameters;
     ops::rmsnorm(residual_, parameters.text.final_norm,
@@ -354,7 +299,6 @@ void TextRun::execute() {
     for (std::uint32_t layer = 0; layer < view_.parameters.text.layers.size(); ++layer) {
         mixer(layer);
         post_mixer(layer);
-        capture_features(layer);
     }
     finish();
 }

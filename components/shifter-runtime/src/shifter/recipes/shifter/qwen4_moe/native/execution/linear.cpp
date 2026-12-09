@@ -1,0 +1,428 @@
+#include "shifter/recipes/shifter/qwen4_moe/native/program_impl.h"
+
+namespace shifter_native::models::qwen4_moe {
+
+Tensor Program::Impl::bf_weight(const Bank& bank, std::initializer_list<int> shape) {
+    const auto input = raw(bank, shape);
+    if (input.dtype == DType::BF16) return input;
+    auto found = converted.find(&bank);
+    if (found == converted.end()) {
+        DeviceBuffer backing(context.device(), input.numel() * 2);
+        Tensor dest(backing.span(), DType::BF16, shape);
+        convert_bf16(input, dest, exec());
+        found = converted.emplace(&bank, std::move(backing)).first;
+    }
+    return Tensor(found->second.span(), DType::BF16, shape);
+}
+
+DeviceBuffer Program::Impl::prepare_router(const std::string& base) {
+    const int n = geometry.experts, k = geometry.width;
+    const std::size_t row_bytes = std::size_t(k) * 2;
+    DeviceBuffer result(context.device(), std::size_t(router_rows()) * row_bytes);
+    auto routed = bf_weight(base + "gate.weight", {k, n});
+    auto shared = bf_weight(base + "shared_expert_gate.weight", {k});
+    CUDA_CHECK(cudaMemcpyAsync(result.data(), routed.data, routed.bytes(), cudaMemcpyDeviceToDevice, context.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(result.span().subspan(routed.bytes()).data, shared.data, shared.bytes(),
+                               cudaMemcpyDeviceToDevice, context.stream()));
+    const std::size_t used = std::size_t(n + 1) * row_bytes;
+    CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(result.data()) + used, 0, result.size() - used, context.stream()));
+    return result;
+}
+
+auto Program::Impl::prepare_token(const Tensor& x, const std::int8_t* signs, bool a8,
+                            ops::PackedA16Preparation schedule) -> PreparedInput {
+    const auto staging = work.alloc(DType::FP32, {x.ne[0], x.ne[1]});
+    auto* values = static_cast<float*>(staging.data);
+    if (a8) {
+        const auto packed = work.alloc_bytes(ops::packed_a8_bytes(x.ne[0], x.ne[1]));
+        CUDA_CHECK(ops::prepare_packed_a8(x.data, signs, packed.data, values, x.ne[0], x.ne[1], context.stream()));
+        return {packed.data, values, x.ne[0], true};
+    }
+    CUDA_CHECK(ops::prepare_packed_a16(x.data, signs, values, x.ne[0], x.ne[1], context.stream(), schedule));
+    return {values, values, x.ne[0], false};
+}
+
+void Program::Impl::project_token(PreparedInput input, const Bank& bank, Tensor& out, int first, int paths,
+                   const int* experts, bool broadcast, bool dependent, bool use_slots) {
+    const auto packed = bank.packed_rows(use_slots);
+    if (input.a8) {
+        CUDA_CHECK(ops::project_packed_a8(packed, bank.encoding, input.values, input.width,
+            out.ne[0], first, paths, experts, broadcast, out.data, context.stream()));
+    } else {
+        CUDA_CHECK(ops::project_packed_a16(packed, bank.encoding, static_cast<const float*>(input.values),
+            input.width, out.ne[0], first, paths, experts, broadcast, out.data, context.stream(), dependent));
+    }
+}
+
+const Weight& Program::Impl::channel_weight(const Bank& bank) {
+    const auto [entry, created] = channel_weights.try_emplace(&bank);
+    auto& prepared = entry->second;
+    if (created) {
+        const auto rows = bank.rows, columns = bank.width;
+        const auto source = bank.packed_rows();
+        const auto count = std::size_t(rows / 128) * (128 + columns);
+        prepared.scales = DeviceBuffer(context.device(), count * sizeof(std::uint16_t));
+        if (source.signs)
+            prepared.rotation = DeviceBuffer(context.device(), std::size_t(columns) * sizeof(std::uint16_t));
+        CUDA_CHECK(ops::prepare_sq8_channel_metadata(source, rows, columns, prepared.scales.data(),
+                                                   prepared.rotation.data(), context.stream()));
+        auto& view = prepared.view;
+        view.device = context.device();
+        view.qtype = QType::PQ_INT8_CHANNEL_BF16;
+        view.layout = QuantLayout::PquantChannelM128;
+        view.n = view.shape[0] = view.padded_shape[0] = rows;
+        view.k = view.shape[1] = view.padded_shape[1] = columns;
+        view.ndim = 2;
+        view.group = view.group_size = columns;
+        view.scale_dtype = DType::BF16;
+        view.scale_nb[1] = (128 + columns) * sizeof(std::uint16_t);
+        view.qdata = source.codes;
+        view.scales = prepared.scales.data();
+        view.rotation_signs = source.signs ? prepared.rotation.data() : nullptr;
+        view.shared_pquant_input_scales = true;
+        view.unit_pquant_input_scales = true;
+    }
+    return prepared.view;
+}
+
+bool Program::Impl::g4_sliced(const Bank& bank, int columns, int first, int rows) const {
+    return !a8_decode && supports_sliced_projection(projection_operand(bank), columns, first, rows,
+                                                     tuning.g4_sliced_columns, context.capabilities());
+}
+
+void Program::Impl::prepare_joined_sq8(std::span<const std::string> names, PreparedSq8& fused) {
+    weights.join_sq8_codes(names, context.stream());
+    join_channel_scales(names, fused);
+}
+
+// Packed sibling banks keep their own representation for decode; the A8 prefill reads one joined INT8 copy,
+// unpacked once by the kernel the materialized route runs per call (so the codes are the same).
+void Program::Impl::prepare_materialized_sq8(std::span<const std::string> names, PreparedSq8& fused) {
+    std::size_t bytes = 0;
+    for (const auto& name : names) bytes += std::size_t(weights.at(name).rows) * weights.at(name).width;
+    fused.codes = DeviceBuffer(context.device(), bytes);
+    auto* codes = static_cast<std::int8_t*>(fused.codes.data());
+    for (const auto& name : names) {
+        const auto& bank = weights.at(name);
+        CUDA_CHECK(ops::unpack_channel_rows(bank.packed_rows(), bank.encoding, bank.rows, bank.width, codes,
+                                           context.stream()));
+        codes += std::size_t(bank.rows) * bank.width;
+    }
+    join_channel_scales(names, fused);
+    fused.view.qdata = fused.codes.data();
+}
+
+void Program::Impl::join_channel_scales(std::span<const std::string> names, PreparedSq8& fused) {
+    const auto& first = channel_weight(weights.at(names.front()));
+    int rows = 0;
+    for (const auto& name : names) rows += weights.at(name).rows;
+    const auto bytes = std::size_t(rows / 128) * first.scale_nb[1];
+    fused.scales = DeviceBuffer(context.device(), bytes);
+    auto* scales = static_cast<std::byte*>(fused.scales.data());
+    std::size_t offset = 0;
+    for (const auto& name : names) {
+        const auto& weight = channel_weight(weights.at(name));
+        const auto size = std::size_t(weight.n / 128) * weight.scale_nb[1];
+        CUDA_CHECK(cudaMemcpyAsync(scales + offset, weight.scales, size,
+                                   cudaMemcpyDeviceToDevice, context.stream()));
+        offset += size;
+    }
+    fused.view = first;
+    fused.view.n = fused.view.shape[0] = fused.view.padded_shape[0] = rows;
+    fused.view.scales = fused.scales.data();
+}
+
+void Program::Impl::prepare_attention_decode(const std::string& base, LayerState& state) {
+    if (!supports_tuned_qsa(geometry.attn_dim, geometry.attn_heads, geometry.kv_heads)) return;
+    const std::array names{base + "q_proj.weight", base + "k_proj.weight", base + "v_proj.weight"};
+    const auto& q = weights.at(names[0]);
+    const auto& k = weights.at(names[1]);
+    const auto& v = weights.at(names[2]);
+    const auto& output = weights.at(base + "o_proj.weight");
+    if (!supports_joined_qkv(projection_operand(q), projection_operand(k),
+                             projection_operand(v), projection_operand(output))) return;
+    prepare_joined_sq8(names, state.attention_input);
+    state.attention_output = &channel_weight(output);
+}
+
+void Program::Impl::prepare_gdn_decode(const std::string& base, LayerState& state) {
+    if (!ops::detail::supports_gdn_projection_geometry(geometry.gdn_dim, geometry.gdn_value_dim,
+                                                       geometry.qk_heads, geometry.v_heads)) return;
+    const auto qkv_name = base + "in_proj_qkv.weight";
+    const auto z_name = base + "in_proj_z.weight";
+    const auto& qkv = weights.at(qkv_name);
+    const auto& z = weights.at(z_name);
+    const auto& output = weights.at(base + "out_proj.weight");
+    if (!supports_joined_gdn(projection_operand(qkv), projection_operand(z),
+                             projection_operand(output))) return;
+    // SQ8 QKV/Z use a joined input projection. Other packed codecs use their own
+    // input kernels while the output and controls use the shared paths.
+    const bool joined = device_sq8(qkv) && device_sq8(z);
+    if (!joined && !(qkv.packed && z.packed && !qkv.host_resident && !z.host_resident)) return;
+
+    if (joined) prepare_joined_sq8(std::array{qkv_name, z_name}, state.gdn_input);
+    state.gdn_output = &channel_weight(output);
+    if (!joined) prepare_unpacked_gdn(qkv, z, state);
+
+    const auto& a = weights.at(base + "in_proj_a.weight");
+    const auto& b = weights.at(base + "in_proj_b.weight");
+    if (!supports_shared_gdn_controls(projection_operand(a), projection_operand(b),
+                                      projection_operand(qkv))) return;
+
+    const auto branch_bytes = std::size_t(a.rows) * a.width * sizeof(std::uint16_t);
+    state.gdn_control_weights = DeviceBuffer(context.device(), 2 * branch_bytes);
+    auto* destination = static_cast<std::byte*>(state.gdn_control_weights.data());
+    auto a_rows = a.packed_rows();
+    auto b_rows = b.packed_rows();
+    // The shared activation is rotated, so materialize the controls in that same basis.
+    a_rows.signs = nullptr;
+    b_rows.signs = nullptr;
+    CUDA_CHECK(ops::materialize_packed_rows(a_rows, a.encoding, a.width, 0, a.rows,
+                                           destination, context.stream()));
+    CUDA_CHECK(ops::materialize_packed_rows(b_rows, b.encoding, b.width, 0, b.rows,
+                                           destination + branch_bytes, context.stream()));
+    // Prefill projects the unrotated input against the same controls: materialize them once here.
+    state.gdn_plain_controls = DeviceBuffer(context.device(), 2 * branch_bytes);
+    auto* plain = static_cast<std::byte*>(state.gdn_plain_controls.data());
+    CUDA_CHECK(ops::materialize_packed_rows(a.packed_rows(), a.encoding, a.width, 0, a.rows, plain, context.stream()));
+    CUDA_CHECK(ops::materialize_packed_rows(b.packed_rows(), b.encoding, b.width, 0, b.rows, plain + branch_bytes,
+                                           context.stream()));
+    auto& control = state.gdn_control_view;
+    control.device = context.device();
+    control.qtype = QType::BF16;
+    control.layout = QuantLayout::Contiguous;
+    control.ndim = 2;
+    control.n = control.shape[0] = control.padded_shape[0] = a.rows + b.rows;
+    control.k = control.shape[1] = control.padded_shape[1] = a.width;
+    control.qdata = destination;
+    control.payload_bytes = 2 * branch_bytes;
+}
+
+void Program::Impl::prepare_unpacked_gdn(const Bank& qkv, const Bank& z, LayerState& state) {
+    if (qkv.rotation_signs) {
+        state.gdn_rotation = DeviceBuffer(context.device(), std::size_t(qkv.width) * sizeof(std::uint16_t));
+        CUDA_CHECK(ops::prepare_sq8_channel_metadata(qkv.packed_rows(), 0, qkv.width, nullptr,
+                                                   state.gdn_rotation.data(), context.stream()));
+        auto& rotation = state.gdn_rotation_view;
+        rotation.device = context.device();
+        rotation.k = rotation.shape[1] = rotation.padded_shape[1] = qkv.width;
+        rotation.rotation_signs = state.gdn_rotation.data();
+    }
+    if (!unpackable(qkv.encoding) || !unpackable(z.encoding) || qkv.packed_rows().tile_columns ||
+        z.packed_rows().tile_columns || qkv.rows % 128 || z.rows % 128 || qkv.width % 512)
+        return;
+    const int columns = qkv.width, rows = qkv.rows + z.rows;
+    const auto pitch = std::size_t(128 + columns) * sizeof(std::uint16_t);
+    state.gdn_unpacked.scales = DeviceBuffer(context.device(), std::size_t(rows / 128) * pitch);
+    auto* scales = static_cast<std::byte*>(state.gdn_unpacked.scales.data());
+    // Scales only: the sign transform is built above.
+    auto qkv_rows = qkv.packed_rows(), z_rows = z.packed_rows();
+    qkv_rows.signs = z_rows.signs = nullptr;
+    CUDA_CHECK(ops::prepare_sq8_channel_metadata(qkv_rows, qkv.rows, columns, scales, nullptr, context.stream()));
+    CUDA_CHECK(ops::prepare_sq8_channel_metadata(z_rows, z.rows, columns, scales + std::size_t(qkv.rows / 128) * pitch,
+                                               nullptr, context.stream()));
+    auto& view = state.gdn_unpacked.view;
+    view.device = context.device();
+    view.qtype = QType::PQ_INT8_CHANNEL_BF16;
+    view.layout = QuantLayout::PquantChannelM128;
+    view.n = view.shape[0] = view.padded_shape[0] = rows;
+    view.k = view.shape[1] = view.padded_shape[1] = columns;
+    view.ndim = 2;
+    view.group = view.group_size = columns;
+    view.scale_dtype = DType::BF16;
+    view.scale_nb[1] = pitch;
+    view.scales = state.gdn_unpacked.scales.data();
+    view.rotation_signs = qkv.rotation_signs ? state.gdn_rotation.data() : nullptr;
+    view.shared_pquant_input_scales = true;
+    view.unit_pquant_input_scales = true;
+    // The A8 prefill reads the INT8 image once per window: materialize it once (25 MB a layer for
+    // Qwen4-35B) instead of unpacking it on every window. Decode keeps reading the packed codes.
+    if (a8_prefill) {
+        state.gdn_unpacked.codes = DeviceBuffer(context.device(), std::size_t(rows) * columns);
+        auto* image = static_cast<std::int8_t*>(state.gdn_unpacked.codes.data());
+        CUDA_CHECK(ops::unpack_channel_rows(qkv.packed_rows(), qkv.encoding, qkv.rows, columns, image,
+                                           context.stream()));
+        CUDA_CHECK(ops::unpack_channel_rows(z.packed_rows(), z.encoding, z.rows, columns,
+                                           image + std::size_t(qkv.rows) * columns, context.stream()));
+        view.qdata = image;
+    }
+}
+
+LinearRoute Program::Impl::select_linear(
+    const Bank& bank, int columns, int rows, int first, bool contiguous, bool batched) const {
+    return resolve_projection(projection_operand(bank),
+        {columns, rows, first, contiguous, batched, a8_decode, a8_prefill, mtp_depth != 0,
+         use_decode_projections_for_prefill(columns, batched),
+         tuning.g4_sliced_columns}, context.capabilities());
+}
+
+const char* Program::Impl::linear_route_name(LinearRoute route) {
+    switch (route) {
+    case LinearRoute::Blas: return "cublas-bf16";
+    case LinearRoute::Vector: return "packed-bf16-vector";
+    case LinearRoute::Token: return "packed-token";
+    case LinearRoute::G4: return "packed-g4-rounded";
+    case LinearRoute::VerifyFour: return "packed-a16-verifier";
+    case LinearRoute::VerifyColumns: return "packed-token-per-column";
+    case LinearRoute::Sq8Narrow: return "packed-sq8-narrow";
+    case LinearRoute::PackedColumns: return "packed-a16-column-groups";
+    case LinearRoute::A8Materialized: return "channel-int8-materialization";
+    case LinearRoute::Bf16Materialized: return "bf16-row-materialization";
+    }
+    throw std::logic_error("unexpected Qwen4 projection route");
+}
+
+void Program::Impl::linear(const Tensor& x, const Bank& bank, Tensor& out, int first) {
+    if (x.ne[0] != bank.width || out.ne[1] != x.ne[1] || first < 0 || first + out.ne[0] > bank.rows)
+        throw std::invalid_argument("incompatible Qwen4 projection shape");
+    const auto route = select_linear(bank, x.ne[1], out.ne[0], first,
+                                     x.is_contiguous() && out.is_contiguous(), batch_mode);
+    if (route == LinearRoute::Blas) {
+        const auto w = bf_weight(bank, {bank.width, bank.rows});
+        blas_on().linear(x, static_cast<const std::uint16_t*>(w.data) + std::size_t(first) * bank.width,
+                    out.ne[0], out);
+    } else if (route == LinearRoute::Vector || route == LinearRoute::Token) {
+        if (route == LinearRoute::Vector)
+            CUDA_CHECK(ops::project_packed_bf16_vector(bank.packed_rows(), bank.encoding, x.data,
+                x.ne[0], out.ne[0], first, out.data, context.stream()));
+        else
+            packed_token_linear(x, bank, out, first, 1);
+    } else if (route == LinearRoute::G4) {
+        auto scope = work.scope();
+        const auto prepared = prepare_token(x, bank.rotation_signs, false);
+        auto rounded = work.alloc(DType::BF16, {bank.width, x.ne[1]});
+        CUDA_CHECK(ops::round_columns_bf16(prepared.a16, rounded.data, bank.width, x.ne[1], context.stream()));
+        CUDA_CHECK(ops::project_g4_rounded(bank.packed_rows(), g4_bits(bank.encoding), rounded.data, bank.width,
+            bank.rows, x.ne[1], out.data, context.stream()));
+    } else if (route == LinearRoute::VerifyFour) {
+        // A verifier window of two to four columns reads each packed row once.
+        auto scope = work.scope();
+        const auto prepared = prepare_token(x, bank.rotation_signs, false);
+        CUDA_CHECK(ops::project_packed_a16_four(bank.packed_rows(), bank.encoding, prepared.a16,
+            bank.width, out.ne[0], first, out.data, context.stream(), x.ne[1]));
+    } else if (route == LinearRoute::VerifyColumns) {
+        // A short verifier window uses the packed decode contraction.
+        // Materializing all rows for a handful of tokens costs more than GEMV.
+        for (int i=0;i<x.ne[1];++i) {
+            auto dest=out.slice(1,i,1);
+            linear(x.slice(1,i,1),bank,dest,first);
+        }
+    } else if (route == LinearRoute::Sq8Narrow) {
+        auto scope = work.scope();
+        float* partial = nullptr;
+        if (bank.width >= 512)
+            partial = static_cast<float*>(work.alloc(DType::FP32,
+                {out.ne[0], x.ne[1], bank.width / 512}).data);
+        CUDA_CHECK(ops::project_packed_sq8_narrow(bank.packed_rows(), x.data, bank.width,
+            out.ne[0], x.ne[1], first, partial, out.data, context.stream()));
+    } else if (route == LinearRoute::PackedColumns) {
+        // Few columns (several sequences, or a short prefill): packed contractions read the
+        // weights once per column or per four columns. Materializing rows costs the same at
+        // any width and wins beyond eight columns, or beyond four for vocabulary-sized heads.
+        const bool vectors = bank.rows >= kWideBankRows && x.ne[1] <= 2;
+        // Whole groups of four columns take one launch, two or three remaining columns
+        // another; a single remaining column goes alone.
+        const int grouped = vectors ? 0 : x.ne[1] / 4 * 4;
+        const int tail = vectors || x.ne[1] - grouped < 2 ? 0 : x.ne[1] - grouped;
+        for (const auto [begin, count] : {std::pair{0, grouped}, std::pair{grouped, tail}}) {
+            if (!count) continue;
+            auto scope = work.scope();
+            const auto prepared = prepare_token(x.slice(1, begin, count), bank.rotation_signs, false);
+            auto dest = out.slice(1, begin, count);
+            CUDA_CHECK(ops::project_packed_a16_four(bank.packed_rows(), bank.encoding, prepared.a16,
+                bank.width, out.ne[0], first, dest.data, context.stream(), count));
+        }
+        for (int i = grouped + tail; i < x.ne[1]; ++i) {
+            auto dest = out.slice(1, i, 1);
+            linear(x.slice(1, i, 1), bank, dest, first);
+        }
+    } else if (route == LinearRoute::A8Materialized) {
+        auto scope = work.scope();
+        auto projection = channel_weight(bank);
+        if (bank.encoding != ops::PackedRowEncoding::SQ8) {
+            const auto scratch = work.alloc_bytes(std::size_t(bank.rows) * bank.width);
+            CUDA_CHECK(ops::unpack_channel_rows(bank.packed_rows(), bank.encoding, bank.rows,
+                                               bank.width, scratch.data, context.stream()));
+            projection.qdata = scratch.data;
+        }
+        // Wide windows take the fused protected GEMM: the same products, corrections and rounding as the
+        // BLAS route without its INT32 round trip.
+        if (!ops::detail::try_protected_prefill_linear(x, projection, out, work, context.stream()))
+            ops::detail::pquant_linear(x, projection, out, &work, context.stream(), true);
+    } else {
+        auto scope = work.scope();
+        constexpr int tile_rows = kProjectionDecodeTileRows;
+        auto decoded = alloc(bank.width, std::min(tile_rows, out.ne[0]));
+        for (int start = 0; start < out.ne[0]; start += tile_rows) {
+            const int count = std::min(tile_rows, out.ne[0] - start);
+            CUDA_CHECK(ops::materialize_packed_rows(bank.packed_rows(), bank.encoding, bank.width,
+                first + start, count, decoded.data, context.stream()));
+            blas_on().linear(x, decoded.data, count, out, start);
+        }
+    }
+}
+
+HeadRoute Program::Impl::select_head(std::string_view name, const Bank& bank,
+                                    int columns, bool batched) const {
+    const auto role = name == "lm_head.weight" ? HeadRole::Output :
+                      name == "mtp.proposal_head.weight" ? HeadRole::Proposal : HeadRole::Other;
+    return resolve_head(role, projection_operand(bank), columns, batched, a8_decode, context.capabilities());
+}
+
+const char* Program::Impl::head_route_name(HeadRoute route) {
+    switch (route) {
+    case HeadRoute::Sq6: return "sq6-g4-head";
+    case HeadRoute::Sq6Rounded: return "sq6-g4-head-rounded";
+    case HeadRoute::Sq8: return "sq8-head";
+    case HeadRoute::Sq8Rounded: return "sq8-head-rounded";
+    case HeadRoute::ProposalSq4: return "sq4-g4-proposal-head-rounded";
+    case HeadRoute::Linear: return nullptr;
+    }
+    return nullptr;
+}
+
+Tensor Program::Impl::project(const Tensor& x, const std::string& name) {
+    const auto& bank = weights.at(name);
+    auto out = alloc(bank.rows, x.ne[1]);
+    const auto route = select_head(name, bank, x.ne[1], batch_mode);
+    if (route == HeadRoute::Linear) {
+        linear(x, bank, out);
+        return out;
+    }
+    const auto* channel_scales = route == HeadRoute::Sq8 || route == HeadRoute::Sq8Rounded
+        ? channel_weight(bank).scales : nullptr;
+    auto scope = work.scope();
+    const auto prepared = prepare_token(x, bank.rotation_signs, false);
+    auto parts = work.alloc(DType::BF16, {bank.width, 2 * x.ne[1]});
+    switch (route) {
+    case HeadRoute::Sq6:
+        CUDA_CHECK(ops::project_sq6_g4_head(bank.packed_rows(), prepared.a16, parts.data,
+            bank.width, bank.rows, x.ne[1], out.data, context.stream()));
+        break;
+    case HeadRoute::Sq6Rounded:
+    case HeadRoute::ProposalSq4:
+        CUDA_CHECK(ops::project_g4_head_rounded(bank.packed_rows(),
+            route == HeadRoute::Sq6Rounded ? 6 : 4, prepared.a16, parts.data,
+            bank.width, bank.rows, x.ne[1], out.data, context.stream()));
+        break;
+    case HeadRoute::Sq8:
+    case HeadRoute::Sq8Rounded:
+        CUDA_CHECK(ops::project_sq8_head(bank.packed_rows(), channel_scales, prepared.a16, parts.data,
+            bank.width, bank.rows, x.ne[1], out.data, context.stream(), route == HeadRoute::Sq8Rounded));
+        break;
+    case HeadRoute::Linear:
+        break;
+    }
+    return out;
+}
+
+Tensor Program::Impl::normalize_streams(const Tensor& x, const std::string& weights_name) {
+    const int streams = x.ne[0] / geometry.width;
+    auto out = alloc(x.ne[0], x.ne[1]);
+    const auto gain = raw(weights_name, {x.ne[0]});
+    if (gain.dtype != DType::FP32) throw std::invalid_argument("Qwen4 stream gain requires FP32");
+    normalize_segments(x, gain, out, streams, geometry.eps, exec());
+    return out;
+}
+
+} // namespace shifter_native::models::qwen4_moe

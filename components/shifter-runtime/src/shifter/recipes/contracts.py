@@ -25,6 +25,17 @@ class RecipeContext:
 
 
 @dataclass(frozen=True)
+class MemoryLimits:
+    device_bytes: int = 0
+    host_bytes: int = 0
+    file_offload: bool = False
+
+    @property
+    def constrained(self) -> bool:
+        return bool(self.device_bytes or self.host_bytes or self.file_offload)
+
+
+@dataclass(frozen=True)
 class RecipePlan:
     recipe_id: str
     runtime_type: str
@@ -33,6 +44,7 @@ class RecipePlan:
     configuration: Mapping[str, Any]
     provenance: Mapping[str, str]
     recipe: "Recipe"
+    memory_limits: MemoryLimits = field(default_factory=MemoryLimits)
 
 
 @dataclass(frozen=True)
@@ -45,6 +57,15 @@ class StepResult:
     # Completed CPU argmax per score row, after backend masks and before policy.
     # Optional: callers must still apply any policy that changes greedy selection.
     greedy_tokens: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeToken:
+    token: int
+    position: int
+    sequence: int
+    request_argmax: bool
+    return_scores: bool
 
 
 @dataclass(frozen=True)

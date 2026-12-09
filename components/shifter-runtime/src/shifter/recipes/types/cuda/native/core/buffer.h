@@ -2,14 +2,19 @@
 
 #include "shifter/recipes/types/cuda/native/core/memory.h"
 
+#include "shifter/recipes/types/cuda/native/core/allocation_budget.h"
+
 #include <cstddef>
 
 namespace shifter_native {
 
 class HostBuffer {
 public:
+    // A Table is written once, then sealed and only read (see seal).
+    enum class Use { Mutable, Table };
+
     HostBuffer() noexcept = default;
-    explicit HostBuffer(std::size_t bytes, std::size_t alignment = 256);
+    explicit HostBuffer(std::size_t bytes, std::size_t alignment = 256, Use use = Use::Mutable);
     ~HostBuffer();
     HostBuffer(const HostBuffer&)            = delete;
     HostBuffer& operator=(const HostBuffer&) = delete;
@@ -28,10 +33,25 @@ public:
 
     [[nodiscard]] ConstMemorySpan span() const noexcept { return {data_, bytes_, device()}; }
 
+    // Ends a Table's writes. A large Table is a shared mapping whose pages then become read-only,
+    // and automatic NUMA balancing skips read-only file-backed mappings. Elsewhere it unmaps pages of
+    // the process to sample their accesses: a table read at random then faults them back in on the
+    // reads after a quiet spell.
+    void seal() noexcept;
+
+    // Whether the pages are read-only: a CUDA registration must then be read-only too.
+    [[nodiscard]] bool sealed() const noexcept { return sealed_; }
+
 private:
+    void release() noexcept;
+
     void* data_            = nullptr;
     std::size_t bytes_     = 0;
     std::size_t alignment_ = 256;
+    HostReservation reservation_;
+    std::size_t mapped_    = 0;   // length of a hugetlb or shared mapping; 0 for an operator new allocation
+    bool shared_           = false;
+    bool sealed_           = false;
 };
 
 // Owns CUDA registration, not the Host allocation. The caller finishes all uses
@@ -39,7 +59,8 @@ private:
 class CudaHostRegistration {
 public:
     CudaHostRegistration() noexcept = default;
-    CudaHostRegistration(ConstMemorySpan host, Device cuda_device);
+    // A read-only registration is the only kind that read-only pages (HostBuffer::seal) allow.
+    CudaHostRegistration(ConstMemorySpan host, Device cuda_device, bool read_only = false);
     ~CudaHostRegistration();
     CudaHostRegistration(const CudaHostRegistration&)            = delete;
     CudaHostRegistration& operator=(const CudaHostRegistration&) = delete;
@@ -83,6 +104,7 @@ private:
     void* data_        = nullptr;
     std::size_t bytes_ = 0;
     Device device_;
+    DeviceReservation reservation_;
 };
 
 class PinnedHostBuffer {
@@ -111,6 +133,7 @@ public:
     [[nodiscard]] CudaHostView cuda_view(Device cuda_device) const;
 
 private:
+    HostReservation reservation_;
     void* data_        = nullptr;
     std::size_t bytes_ = 0;
 };

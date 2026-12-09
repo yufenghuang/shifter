@@ -138,21 +138,7 @@ Bf16KvCacheView<Writable> bf16_kv_cache_view(const Cache& cache, const Tensor* v
 }
 
 template <bool Writable>
-using Fp8KvCacheView = QuantizedCausalCacheView<std::uint8_t, std::uint8_t, std::uint8_t, Writable>;
-using Fp8KvReadView  = Fp8KvCacheView<false>;
-
-template <bool Writable>
 using Int8KvCacheView = QuantizedCausalCacheView<std::int8_t, __half, __half, Writable>;
 using Int8KvReadView  = Int8KvCacheView<false>;
-
-template <bool Writable>
-using Nvfp4KvCacheView =
-    QuantizedCausalCacheView<std::uint8_t, std::uint8_t, std::uint8_t, Writable>;
-using Nvfp4KvReadView = Nvfp4KvCacheView<false>;
-
-template <bool Writable>
-using K8V4KvCacheView =
-    QuantizedCausalCacheView<std::uint8_t, std::uint8_t, std::uint8_t, Writable>;
-using K8V4KvReadView  = K8V4KvCacheView<false>;
 
 } // namespace shifter_native::ops::detail

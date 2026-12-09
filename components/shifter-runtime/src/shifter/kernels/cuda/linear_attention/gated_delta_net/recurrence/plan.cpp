@@ -7,12 +7,13 @@ chunked::WorkspaceLayout recurrence_workspace_layout(int qk_heads, int value_hea
                : chunked::workspace_layout(qk_heads, value_heads, tokens);
 }
 
-RecurrencePlan select_recurrence_plan(int qk_heads, int value_heads, int tokens, int sm_count) {
-    const auto route = select_recurrence_route(qk_heads, value_heads, tokens);
-    return {route,
-            route == RecurrenceRoute::Chunked
-                ? select_value_tile(qk_heads, value_heads, tokens, sm_count)
-                : 0,
-            recurrence_workspace_layout(qk_heads, value_heads, tokens)};
+RecurrencePlan select_recurrence_plan(int qk_heads, int value_heads, int tokens,
+                                      const DeviceCapabilities& device) {
+    // The chunk recurrence needs BF16/TF32 MMA, cp.async and CTA mbarriers (SM80).
+    if (device.capability < 80 || select_recurrence_route(qk_heads, value_heads, tokens) == RecurrenceRoute::Recurrent)
+        return {RecurrenceRoute::Recurrent, 0, {}};
+    return {RecurrenceRoute::Chunked,
+            select_value_tile(qk_heads, value_heads, tokens, device.multiprocessors),
+            chunked::workspace_layout(qk_heads, value_heads, tokens)};
 }
 } // namespace shifter_native::ops::detail::gated_delta_net

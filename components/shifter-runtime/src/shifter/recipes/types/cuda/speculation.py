@@ -1,8 +1,10 @@
 """Native speculative-program adapter for the shared scheduler transaction."""
 import numpy as np
 from shifter.recipes.contracts import ExecutionBatch,SpeculativeProposal,SpeculativeVerification
+from shifter.processing.cuda.scores import NativeScores
 
-class MtpExecution:
+class SerialMtpExecution:
+    """Admit native proposal sessions that verify and commit one sequence at a time."""
     def __init__(self,backend,depth,*,method="mtp"):
         self.method = method
         self.backend=backend;self.depth=depth;self.capacity=int(getattr(backend.resources,'capacity',1));self._admitted=set();self.statistics=dict(rounds=0,drafted=0,accepted=0)
@@ -13,6 +15,8 @@ class MtpExecution:
             self._admitted.add(slot)
             return MtpSession(self,slot)
 
+
+class MtpExecution(SerialMtpExecution):
     def _validate_batch(self,sessions):
         sessions=tuple(sessions)
         if not sessions or len(sessions)>self.capacity or len({s.slot for s in sessions})!=len(sessions):
@@ -161,6 +165,19 @@ class MtpSession:
             self.verification=SpeculativeVerification(proposal,scores,state=self,greedy_tokens=greedy)
             return self.verification
     def propose_verify(self,pending,count,sampler):
+        if getattr(self.backend,'device_scores',False) and callable(getattr(self.backend.program,'draft_verify',None)):
+            # One native call drafts and launches verification: no host round trip between them.
+            with self.backend._lock:
+                self._open()
+                if pending!=self.pending or self.proposal is not None or self.verification is not None:
+                    raise ValueError('invalid proposal lifecycle')
+                storage=self.backend._score_buffer(int(count)+1)
+                tokens=self.backend.program.draft_verify(self.slot,int(pending),int(count),storage.data_ptr())
+                self.owner.statistics['drafted']+=len(tokens)
+                self.proposal=SpeculativeProposal(tuple(tokens),state=self)
+                scores=NativeScores(storage._lease,(len(tokens)+1,storage.shape[-1]),storage._offset)
+                self.verification=SpeculativeVerification(self.proposal,scores,state=self,greedy_tokens=None)
+                return self.proposal,self.verification
         if callable(getattr(self.backend.program,'propose_verify_batch',None)):
             proposals,checks=self.owner.propose_verify_batch((self,),(pending,),(count,),(sampler,))
             return proposals[0],checks[0]

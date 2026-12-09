@@ -13,13 +13,6 @@ constexpr ContextPrefillCost kGroupwise27bPrefill{
     .vision_item_ns        = 5'986'585,
     .vision_patch_ns_q32   = 23'710'212'854'694,
 };
-constexpr ContextPrefillCost kNvfp4Fp8Prefill{
-    .chunk_ns              = 14'672'989,
-    .token_ns_q32          = 375'800'765'711'778,
-    .attention_pair_ns_q32 = 8'200'474'657,
-    .vision_item_ns        = 5'860'255,
-    .vision_patch_ns_q32   = 23'832'529'381'413,
-};
 
 } // namespace
 
@@ -73,10 +66,6 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults() {
                      kGroupwise27bPrefill},
                     {"badf2271162e72c8c51a91da02cbb4343d4b7574d037a014ca6862ff2862638b",
                      kGroupwise27bPrefill},
-                    {"e6eae48276e11c15c932cb90d258b51b81e144dc13fb461e7ffa202d2caa440a",
-                     kNvfp4Fp8Prefill},
-                    {"953e22d9b9a6639c09f7389d49084b059dea07720bc0121dfd9c154002459915",
-                     kNvfp4Fp8Prefill},
                 },
         },
     };

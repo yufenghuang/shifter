@@ -17,14 +17,17 @@ add_library(shifter_native_model_execution STATIC
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/vocabulary.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/vision/execution.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/parallel_execution.cpp"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/context/paged_kv.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/context/storage.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/context/transfer.cpp"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/mapped_expert_slots.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe_execution.cpp"
 )
 shifter_native_internal_includes(shifter_native_model_execution)
 target_link_libraries(shifter_native_model_execution
-  PUBLIC shifter_native_model_loading shifter_native_ops shifter_native_runtime_support)
+  PUBLIC shifter_native_model_loading shifter_native_ops shifter_native_runtime_support CUDA::cublas)
 
+include("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen4_moe/native/qwen4_sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/loading_sources.cmake")
 target_sources(shifter_native_model_loading PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/qwen/frontend/resources.cpp" "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/qwen/vision/parameters.cpp")
 target_sources(shifter_native_model_execution PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/qwen/vision/vision.cpp")

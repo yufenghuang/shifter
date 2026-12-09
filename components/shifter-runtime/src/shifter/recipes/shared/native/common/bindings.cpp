@@ -2,7 +2,6 @@
 
 #include "shifter/weights/native/views.h"
 
-#include <cmath>
 
 namespace shifter_native::models {
 
@@ -40,16 +39,9 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
             result.policy = ops::LinearPolicy::AllowA4;
             break;
         }
-        for (const auto& [role, binding] : use.auxiliaries) {
-            if (role != "activation_input_divisor") {
-                throw artifact::ArtifactError(name + "@" + input + ": unknown auxiliary " + role);
-            }
-            const auto value = binder.values(binding, QType::FP32).scalar_f32();
-            if (!std::isfinite(value) || value <= 0) {
-                throw artifact::ArtifactError(name + "@" + input +
-                                              ": activation divisor must be positive finite FP32");
-            }
-            result.activation_input_divisor = value;
+        if (!use.auxiliaries.empty()) {
+            throw artifact::ArtifactError(name + "@" + input + ": unknown auxiliary " +
+                                          use.auxiliaries.begin()->first);
         }
         pending.uses.push_back(std::move(result));
     }

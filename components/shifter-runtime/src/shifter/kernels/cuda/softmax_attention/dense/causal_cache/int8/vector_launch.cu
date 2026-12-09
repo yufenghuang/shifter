@@ -191,6 +191,20 @@ void int8_vector_kv_append_attention(const Tensor& q, const Tensor& k, const Ten
     else execute_grouped(q,positions,scale,cache,&valid,&rows,CausalCachedInput{},plan,workspace,out,stream);
 }
 
+void int8_vector_kv_verify_cached(const Tensor& q, const Tensor& positions, float scale,
+                                  const ConstPagedKVLayerView& cache,
+                                  CausalAttentionExecutionEnvelope envelope, MemoryArena& workspace,
+                                  Tensor& out, CudaExecutionView execution) {
+    // All queries share one sequence. Put independent width-one reductions in
+    // the grid's batch dimension so each uses its own position and split count.
+    auto plan = select_int8_kv_causal_plan(q.ne[1], 1, 1, envelope, execution.multiprocessor_count());
+    plan.batch = q.ne[2];
+    auto shape = q.view({q.ne[0], q.ne[1], 1, plan.batch});
+    auto output = out.view({out.ne[0], out.ne[1], 1, plan.batch});
+    execute_grouped(shape, positions, scale, single_row_paged_kv_batch_view(cache),
+                    nullptr, nullptr, CausalCachedInput{}, plan, workspace, output, execution.stream());
+}
+
 void int8_vector_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,
                               const ConstPagedKVLayerView& cache,
                               CausalAttentionExecutionEnvelope envelope, MemoryArena& workspace,

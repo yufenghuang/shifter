@@ -22,6 +22,7 @@ jobs:
         env:
           SHIFTER_TEST_SERVING_MODEL: ${{ vars.SHIFTER_TEST_SERVING_MODEL }}
           SHIFTER_TEST_SERVING_MOE_MODEL: ${{ vars.SHIFTER_TEST_SERVING_MOE_MODEL }}
+          SHIFTER_QWEN4_MODEL: ${{ vars.SHIFTER_QWEN4_MODEL }}
         run: |
           for name in SHIFTER_TEST_SERVING_MODEL SHIFTER_TEST_SERVING_MOE_MODEL; do
             if [[ ! -f "${!name}" || ! -r "${!name}" ]]; then
@@ -29,6 +30,10 @@ jobs:
               exit 1
             fi
           done
+          if [[ ! -f "$SHIFTER_QWEN4_MODEL" || ! -r "$SHIFTER_QWEN4_MODEL" ]]; then
+            echo "::error::Set SHIFTER_QWEN4_MODEL to a readable Qwen4 GGUF on this runner"
+            exit 1
+          fi
       - name: Create a clean test environment
         run: |
           python -m venv "$RUNNER_TEMP/shifter-cuda"
@@ -38,11 +43,13 @@ jobs:
           SHIFTER_CUDA_ARCH: ${{ inputs.architecture }}
         run: |
           python -m pip wheel --no-deps -w dist . \
+            -Cbuild-dir="$RUNNER_TEMP/shifter-native-build" \
             -Ccmake.define.CMAKE_CUDA_ARCHITECTURES="$SHIFTER_CUDA_ARCH"
           python tools/check_wheel.py --cuda dist/*.whl
       - name: Install and test
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          SHIFTER_NATIVE_BUILD_DIR: ${{ runner.temp }}/shifter-native-build
         run: |
           wheel=(dist/*.whl)
           python -m pip install "${wheel[0]}[test]"
@@ -60,3 +67,8 @@ jobs:
           python -m pip install openai httpx
           python -m pytest -q -rs components/shifter-runtime/tests/test_serving_gpu.py \
             --basetemp "$RUNNER_TEMP/shifter-serving"
+
+      - name: Qualify Qwen4 HTTP serving
+        env:
+          SHIFTER_QWEN4_MODEL: ${{ vars.SHIFTER_QWEN4_MODEL }}
+        run: python -m pytest -q -rs components/shifter-runtime/tests/test_qwen4_release.py

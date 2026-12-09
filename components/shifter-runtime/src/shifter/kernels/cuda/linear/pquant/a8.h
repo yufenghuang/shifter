@@ -18,7 +18,7 @@ inline PquantDomains pquant_domains(int rows, bool shared_input_scales = false) 
 // Prepared execution selects this policy on its host thread before dispatch.
 // Capacity planning and graph preparation use the same value.
 bool pquant_int8_outlier_protection();
-// Opt-in LM-head activation precision experiment, shared by scoring and top-k.
+// Shared activation-precision policy for scoring and top-k.
 // Complete-Op crossover for raw INT8 projections. This selector owns both
 // workspace planning and execution: a non-null accumulator selects dense GEMM.
 inline bool pquant_a8_dense_product(int rows,int k,int tokens) {

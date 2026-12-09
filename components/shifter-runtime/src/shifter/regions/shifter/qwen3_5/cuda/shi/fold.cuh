@@ -2,7 +2,7 @@
 // Derived from NInfer nvfp4_a4_tma.cuh and the existing pquant_e0_fused phase split.
 // Preserve exact FP32 software scaling at the base/correction boundary.
 #pragma once
-#include "shifter/kernels/cuda/linear/kernels/nvfp4/nvfp4_a4_tma.cuh"
+#include "shifter/kernels/cuda/linear/kernels/e0m3/e0m3_tma.cuh"
 namespace shifter_native::ops::detail::shi4_static {
 using namespace ::shifter_native::ops::detail;
 // Same packed two's-complement -> E0M3 codec as e0_fused.cuh. Preserve the
@@ -17,7 +17,7 @@ __device__ __forceinline__ unsigned double_e0_signed_word(unsigned packed) {
 
 template <class Schedule, class Epilogue, class OutputPolicy, class Rows>
 __device__ __forceinline__ void pq_double_fold_compute(
-    const Nvfp4A4TmaDescriptors& descriptors, float alpha,
+    const E0m3TmaDescriptors& descriptors, float alpha,
     const Epilogue epilogue, const OutputPolicy output,
     int token_count, int output_rows, int input_rows, int token_offset, const float* software_scales, int group, int main_k_unused, const __nv_bfloat16* weight_scales) {
     constexpr int main_k=Schedule::kMainK;
@@ -28,10 +28,10 @@ __device__ __forceinline__ void pq_double_fold_compute(
 
     extern __shared__ __align__(128) unsigned char shared_bytes[];
     auto& shared =
-        *reinterpret_cast<Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>*>(shared_bytes);
+        *reinterpret_cast<E0m3TmaSharedStorage<Schedule, Rows, Epilogue>*>(shared_bytes);
     int block_x = 0;
     int block_y = 0;
-    nvfp4_tma_raster_blocks(block_x, block_y);
+    tma_raster_blocks(block_x, block_y);
     const int token_begin = token_offset + block_y * Schedule::kBlockTokens;
     const int row_begin   = block_x * loaded_rows;
 
@@ -158,7 +158,7 @@ __device__ __forceinline__ void pq_double_fold_compute(
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_m][0], a_fragments[mma_m][1], a_fragments[mma_m][2],
@@ -243,7 +243,7 @@ __device__ __forceinline__ void pq_double_fold_compute(
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         correction[mma_m][mma_n][0], correction[mma_m][mma_n][1],
                         correction[mma_m][mma_n][2], correction[mma_m][mma_n][3],
                         a_fragments[mma_m][0], a_fragments[mma_m][1], a_fragments[mma_m][2],
@@ -332,7 +332,7 @@ __device__ __forceinline__ void pq_double_fold_compute(
 template <class Schedule, class Epilogue, class OutputPolicy, class Rows>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void pq_double_fold_kernel(
-    const __grid_constant__ Nvfp4A4TmaDescriptors descriptors, float alpha,
+    const __grid_constant__ E0m3TmaDescriptors descriptors, float alpha,
     const __grid_constant__ Epilogue epilogue, const __grid_constant__ OutputPolicy output,
     int token_count, int output_rows, int input_rows, int token_offset, const float* software_scales, int group, int main_k_unused, const __nv_bfloat16* weight_scales) {
     pq_double_fold_compute<Schedule,Epilogue,OutputPolicy,Rows>(descriptors,alpha,epilogue,output,token_count,output_rows,input_rows,token_offset,software_scales,group,main_k_unused,weight_scales);

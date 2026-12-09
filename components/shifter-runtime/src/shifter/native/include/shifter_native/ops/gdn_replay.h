@@ -10,6 +10,12 @@
 
 namespace shifter_native::ops {
 
+inline bool supports_deferred_gdn_replay(const DeviceCapabilities& device,
+                                         const GdnReplayRecordSpec& spec, int depth, int slots) {
+    return device.capability >= 80 && depth == 3 && slots == 8 &&
+           spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48;
+}
+
 struct GdnReplayFoldRow {
     std::int64_t source_offset;
     std::int64_t destination_offset;

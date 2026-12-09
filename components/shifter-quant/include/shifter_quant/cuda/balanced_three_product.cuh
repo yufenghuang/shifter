@@ -37,8 +37,8 @@ __device__ __forceinline__ void mma_s4(DotAccumulator (&c)[4], const unsigned (&
     // The patched instruction reads sign-magnitude codes with unit scales.
     // Every integer partial sum in a tile is exactly representable in FP32.
     constexpr unsigned unit = 0x38383838u;
-    common::mma_nvfp4_e4m3(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3],
-                          b[0], b[1], unit, unit);
+    common::mma_e0m3(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3],
+                     b[0], b[1], unit, unit);
 }
 #else
 using DotAccumulator = int;

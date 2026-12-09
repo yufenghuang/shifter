@@ -72,17 +72,10 @@ struct PagedKVStorageLayout {
     case KvCacheVectorFormat::Int8Group64F16:
         data = DType::I8;
         break;
-    case KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0:
-        data = DType::FP8_E4M3FN;
-        break;
-    case KvCacheVectorFormat::Nvfp4Group16Ue4m3:
-        data = DType::U8;
-        break;
     default:
         throw std::invalid_argument("unknown KV-cache vector format");
     }
-    return {data, info.value_bits == 4 ? dim / 2 : dim,
-            info.scale == KvCacheScaleFormat::Float16 ? DType::FP16 : DType::U8,
+    return {data, dim, info.scale == KvCacheScaleFormat::Float16 ? DType::FP16 : DType::U8,
             info.per_vector ? 1 : info.group_size ? dim / info.group_size : 0};
 }
 

@@ -52,3 +52,46 @@ def test_recurrent_checkpoint_profile_accepts_settled_triggers():
 def test_recurrent_checkpoint_profile_rejects_ambiguous_controls(checkpoints):
     with pytest.raises(ValidationError):
         Profile(model="model.gguf", recurrent_checkpoints=checkpoints)
+
+
+def test_memory_profile_preserves_explicit_resource_limits():
+    memory = {"vram_limit_gib": 8, "ram_limit_gib": 16, "ssd_offload": True}
+    assert Profile(model="model.gguf", memory=memory).memory == memory
+    assert Profile(model="model.gguf").memory == {}
+
+
+@pytest.mark.parametrize("memory", [
+    {"vram_limit_gib": 0},
+    {"ram_limit_gib": True},
+    {"ram_limit_gib": -1},
+    {"ssd_offload": "true"},
+])
+def test_memory_profile_rejects_invalid_resource_limits(memory):
+    with pytest.raises(ValidationError):
+        Profile(model="model.gguf", memory=memory)
+
+
+def test_memory_profile_accepts_former_environment_controls():
+    memory = {"expert_profile": "routes.bin"}
+    overrides = {"vram_headroom_mib": 512}
+    profile = Profile(model="model.gguf", memory=memory, dev_overrides=overrides)
+    assert profile.memory == memory
+    assert profile.dev_overrides == overrides
+
+
+@pytest.mark.parametrize("memory", [{"expert_profile": ""}, {"vram_headroom_mib": -1}, {"vram_headroom_mib": True}])
+def test_memory_profile_rejects_invalid_former_environment_controls(memory):
+    with pytest.raises(ValidationError):
+        Profile(model="model.gguf", memory=memory)
+
+
+def test_adaptive_depth_settings_are_recipe_declared():
+    from shifter.recipes.types.cuda.configuration import native_speculation_settings
+
+    profile = {"speculative": {"method": "mtp", "adaptive_depth": False, "depth_costs_ms": [0.4, 4, 5, 5.5, 6]}}
+    assert native_speculation_settings(profile, supports_adaptive_depth=True)["adaptive_depth"] is False
+    with pytest.raises(ValueError, match="unsupported"):
+        native_speculation_settings(profile)
+    for costs in ([1, 2, 3], [0.4, 4, 5, 5.5, -6], "0.4,4,5,5.5,6"):
+        with pytest.raises(ValueError, match="depth_costs_ms"):
+            native_speculation_settings({"speculative": {"depth_costs_ms": costs}}, supports_adaptive_depth=True)

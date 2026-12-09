@@ -6,7 +6,7 @@
 
 namespace shifter_native::ops::detail {
 
-enum class LinearTopKProfile { Q4Mapped, PquantFull };
+enum class LinearTopKProfile { PquantFull };
 using LinearTopKProducer = void (*)(const Tensor&, const Weight&, const Tensor*,
                                     const LinearTopKWorkspace&, cudaStream_t);
 
@@ -25,11 +25,5 @@ void validate_topk_storage(const Weight& head, const Tensor& hidden, const Tenso
                            const LinearTopKWorkspace& scratch);
 void launch_linear_topk_merge(const LinearTopKWorkspace&, Tensor& ids, Tensor& scores,
                               cudaStream_t);
-LinearTopKProducer select_topk_q8_n248320_k5120_sliced(int columns);
-LinearTopKPlan select_topk_q8_n248320_k5120_mma(int columns);
 LinearTopKProducer select_topk_pquant_n248320_k5120_sliced(int columns);
-LinearTopKProducer select_topk_fp8_n248320_k5120_sliced(int columns);
-LinearTopKPlan select_topk_fp8_n248320_k5120_mma(int columns);
-LinearTopKProducer select_topk_q4_n131072_k5120_sliced(int columns);
-LinearTopKPlan select_topk_q4_n131072_k5120_mma(int columns);
 } // namespace shifter_native::ops::detail

@@ -48,11 +48,6 @@ struct WeightGeometry {
     std::uint64_t high_bytes         = 0;
     std::uint64_t scale_offset       = 0;
     std::uint64_t scale_bytes        = 0;
-    std::uint64_t divisor_offset     = 0;
-    std::uint64_t divisor_count      = 0;
-    std::uint64_t row_bytes          = 0;
-    std::uint64_t rows_per_page      = 0;
-    std::uint64_t page_count         = 0;
 };
 
 [[nodiscard]] WeightGeometry weight_geometry(QType format, QuantLayout layout,
@@ -65,8 +60,6 @@ struct WeightParent {
     WeightGeometry geometry;
     Device device;
     const std::byte* data = nullptr;
-    // Host metadata borrowed from the backing owner, including for CUDA parents.
-    std::span<const float> weight_divisors;
 };
 
 struct WeightRegion {
@@ -84,11 +77,6 @@ struct WeightView {
 // multiple parents; those remain explicit inputs for a consumer supporting that form.
 [[nodiscard]] WeightRegion contiguous_weight_region(const WeightView& view);
 [[nodiscard]] bool is_complete_weight(const WeightView& view);
-[[nodiscard]] std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t row,
-                                                std::uint64_t group);
-// Byte offset of a complete NF4 encoded row within its paged parent.
-[[nodiscard]] std::uint64_t weight_paged_row_offset(const WeightGeometry& geometry,
-                                                    std::uint64_t row);
 
 struct WeightRowPlanes {
     Device device;
@@ -101,15 +89,12 @@ struct WeightRowPlanes {
     std::uint64_t high_row_bytes   = 0;
     std::uint64_t scale_row_bytes  = 0;
     std::uint64_t scale_block_rows = 1;
-    // NVFP4 keeps the parent scale base; use its row origin and block geometry.
-    bool swizzled_scales = false;
 };
 
 [[nodiscard]] WeightRowPlanes weight_row_planes(const WeightRegion& region);
 [[nodiscard]] Tensor weight_tensor(const WeightView& view,
                                    std::initializer_list<std::int32_t> internal_shape);
-// A matrix view preserves K and scale-block boundaries. NVFP4 views stay within one
-// matrix divisor domain; block scales are rebased to the view's local coordinates.
-[[nodiscard]] Weight native_weight(const WeightView& view, float input_divisor = 0.0F);
+// A matrix view preserves K and scale-block boundaries.
+[[nodiscard]] Weight native_weight(const WeightView& view);
 
 } // namespace shifter_native

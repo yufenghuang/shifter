@@ -1,3 +1,4 @@
+#include "shifter/kernels/cuda/softmax_attention/kernels/causal/int8/protected_query.cuh"
 #pragma once
 #include "shifter/kernels/cuda/common/quant/integer.cuh"
 #include "shifter/kernels/cuda/kv_cache/kernels/hadamard.cuh"
@@ -124,7 +125,40 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
     if (valid_tokens == 0) return; // Merge writes exact zero for masked columns.
     if (pos[0] < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
-    const int window             = last_pos + 1;
+    constexpr bool Indexed = requires { input.selected; input.stride; };
+    constexpr bool SharedSelection = requires { input.groups; input.stride; };
+    static_assert(!Indexed || (TokenTile == 1 && ParallelQueries && Vector));
+    static_assert(!SharedSelection || (ParallelQueries && Vector));
+    constexpr bool CompactSelection = [] {
+        if constexpr (Indexed) return CacheInput::block_width > 1;
+        return false;
+    }();
+    constexpr bool WarpKvAddressing = Bc == 32 && (SharedSelection || CompactSelection);
+    const int* selection = nullptr;
+    int window = last_pos + 1;
+    if constexpr (Indexed) {
+        selection = input.selected + column_base * input.stride;
+        window = selection[input.stride - 1];
+    }
+    const int2* blocks = nullptr;
+    if constexpr (SharedSelection) {
+        blocks = input.groups + (column_begin / TokenTile) * input.stride;
+        window = 4 * blocks[input.stride - 1].x;
+    }
+    const auto physical_position = [&](int key) {
+        if constexpr (SharedSelection) return 4 * blocks[key / 4].x + key % 4;
+        else if constexpr (Indexed) {
+            constexpr int block_width = CacheInput::block_width;
+            return block_width * selection[key / block_width] + key % block_width;
+        }
+        else return key;
+    };
+    __shared__ unsigned tile_masks[SharedSelection ? Bc : 1];
+    const auto matches_query = [&](int key, int token, int position) {
+        if constexpr (SharedSelection)
+            return (tile_masks[key % Bc] & (1u << token)) != 0;
+        else return key <= position;
+    };
     const int active_split_count = partition.active(window);
     if (split >= active_split_count) return;
     const int logical_tiles    = common::div_up(window, Bc);
@@ -234,21 +268,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             int outlier_dim = 0;
             float outlier = 0.0f;
             if (protect_query) {
-                const float maximum = common::warp_max(peak, FullMask);
-                const int owner = __ffs(__ballot_sync(FullMask, peak == maximum)) - 1;
-                int slot = 0;
-#pragma unroll
-                for (int r = 1; r < 8; ++r)
-                    if (fabsf(q_values[r]) > fabsf(q_values[slot])) slot = r;
-                const int owner_slot = __shfl_sync(FullMask, slot, owner);
-                outlier_dim = owner + 32 * owner_slot;
-                outlier = __shfl_sync(FullMask, q_values[owner_slot], owner);
-                if (lane == owner) {
-                    peak = 0.0f;
-#pragma unroll
-                    for (int r = 0; r < 8; ++r)
-                        if (r != owner_slot) peak = fmaxf(peak, fabsf(q_values[r]));
-                }
+                remove_query_peak(q_values,lane,peak,outlier_dim,outlier);
             }
             peak = common::warp_max(peak, FullMask);
             const float qs = peak > 0.0f ? peak/127.0f : 0.0f;
@@ -323,17 +343,34 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     float l0 = 0.0f, l1 = 0.0f;
 
     auto issue_kv_tile = [&](int tile_k0, std::int64_t record_offset) {
+        std::int64_t lane_page = 0;
+        int lane_position = 0;
+        if constexpr (WarpKvAddressing) {
+            const int key = tile_k0 + lane;
+            if (key >= split_start && key < split_end) {
+                lane_position = physical_position(key);
+                lane_page = block_table[lane_position >> kv::kPageShift];
+            }
+        }
+        if constexpr (SharedSelection) {
+            if (tid < Bc) {
+                const int key = tile_k0 + tid;
+                tile_masks[tid] = key < split_end ? (unsigned(blocks[key / 4].y) >> (8 * (key % 4))) & 255u : 0;
+            }
+        }
         for (int key_l = tid; key_l < Bc; key_l += Threads) {
             const int key = tile_k0 + key_l;
             if (key >= split_start && key < split_end) {
+                const int physical = physical_position(key);
+                const auto record = Indexed || SharedSelection ? block_table[physical >> kv::kPageShift] : record_offset;
                 if constexpr(Vector){
-                    const auto off=kv::Int8VectorLayout::scale_offset(record_offset,kv_head,key&kv::kPageMask);
+                    const auto off=kv::Int8VectorLayout::scale_offset(record,kv_head,physical&kv::kPageMask);
                     const auto ks=cache_k_scale[off],vs=cache_v_scale[off];
 #pragma unroll
                     for(int g=0;g<Groups;++g){k_scale_s[key_l*Groups+g]=ks;v_scale_s[key_l*Groups+g]=vs;}
                 }else{
                 const std::int64_t off =
-                    kv::Int8G64Layout::scale_offset(record_offset, kv_head, 0, key & kv::kPageMask);
+                    kv::Int8G64Layout::scale_offset(record, kv_head, 0, physical & kv::kPageMask);
                 common::cp_async<8>(&k_scale_s[key_l * Groups], &cache_k_scale[off]);
                 common::cp_async<8>(&v_scale_s[key_l * Groups], &cache_v_scale[off]);
                 }
@@ -353,9 +390,19 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             const int dc    = chunk - key_l * (D / 16);
             const int d     = dc * 16;
             const int key   = tile_k0 + key_l;
+            int physical = 0;
+            std::int64_t record = record_offset;
+            if constexpr (WarpKvAddressing) {
+                physical = __shfl_sync(0xffffffffu, lane_position, key_l);
+                record = __shfl_sync(0xffffffffu, lane_page, key_l);
+            }
             if (key >= split_start && key < split_end) {
+                if constexpr (!WarpKvAddressing) {
+                    physical = physical_position(key);
+                    if constexpr (Indexed || SharedSelection) record = block_table[physical >> kv::kPageShift];
+                }
                 const std::int64_t off =
-                    kv::Int8G64Layout::code_offset(record_offset, kv_head, d, key & kv::kPageMask);
+                    kv::Int8G64Layout::code_offset(record, kv_head, d, physical & kv::kPageMask);
                 std::int8_t* dst = &k_i8[key_l * D + common::swizzle_xor_64(key_l, dc * 8) * 2];
                 common::cp_async<16>(dst, &cache_k_i8[off]);
                 common::cp_async<16>(&v_i8[key_l * D + d], &cache_v_i8[off]);
@@ -470,19 +517,19 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                 const int key0 = k0 + col0;
                 const int key1 = k0 + col1;
                 score[nt][0]   = (row0 < tile_tokens * Geometry::GroupSize && key0 >= split_start &&
-                                key0 < split_end && key0 <= qabs0)
+                                key0 < split_end && matches_query(key0, token0, qabs0))
                                      ? score[nt][0] * scale
                                      : -CUDART_INF_F;
                 score[nt][1]   = (row0 < tile_tokens * Geometry::GroupSize && key1 >= split_start &&
-                                key1 < split_end && key1 <= qabs0)
+                                key1 < split_end && matches_query(key1, token0, qabs0))
                                      ? score[nt][1] * scale
                                      : -CUDART_INF_F;
                 score[nt][2]   = (row1 < tile_tokens * Geometry::GroupSize && key0 >= split_start &&
-                                key0 < split_end && key0 <= qabs1)
+                                key0 < split_end && matches_query(key0, token1, qabs1))
                                      ? score[nt][2] * scale
                                      : -CUDART_INF_F;
                 score[nt][3]   = (row1 < tile_tokens * Geometry::GroupSize && key1 >= split_start &&
-                                key1 < split_end && key1 <= qabs1)
+                                key1 < split_end && matches_query(key1, token1, qabs1))
                                      ? score[nt][3] * scale
                                      : -CUDART_INF_F;
                 bm0            = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));

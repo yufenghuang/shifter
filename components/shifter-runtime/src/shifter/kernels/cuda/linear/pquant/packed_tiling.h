@@ -2,6 +2,7 @@
 #pragma once
 
 #include "shifter/recipes/types/cuda/native/core/weight.h"
+#include "shifter/recipes/types/cuda/native/core/device_capabilities.h"
 #include "shifter/kernels/cuda/linear/pquant/a4.h"
 #include "shifter/kernels/cuda/linear/pquant/balanced_three.h"
 #include <string_view>
@@ -16,15 +17,15 @@ inline constexpr auto shi4_gate_pin = "shi4_3p_gate_up";
 inline constexpr auto shi4_down_pin = "shi4_3p_down";
 inline constexpr auto shi4_general = "shifter/kernels/cuda/shi4-3p-general-v1";
 inline constexpr auto shi4_three_stage_wide = "shifter/kernels/cuda/shi4-3p-wide-3stage-v1";
-inline constexpr auto shi4_rtx5090 = "shifter/kernels/cuda/shi4-3p-rtx5090-v1";
-inline constexpr auto shi4_rtx5090_tiled = "shifter/kernels/cuda/shi4-3p-rtx5090-tiled-v1";
+inline constexpr auto shi4_three_plane = "shifter/kernels/cuda/shi4-3p-rtx5090-v1";
+inline constexpr auto shi4_three_plane_tiled = "shifter/kernels/cuda/shi4-3p-rtx5090-tiled-v1";
 
-inline bool rtx5090_shi4_binding(std::string_view implementation) {
-    return implementation == shi4_rtx5090 || implementation == shi4_rtx5090_tiled;
+inline bool shi4_three_plane_binding(std::string_view implementation) {
+    return implementation == shi4_three_plane || implementation == shi4_three_plane_tiled;
 }
 
-inline bool qualified_rtx5090(int capability, std::string_view name) {
-    return capability == 120 && name == "NVIDIA GeForce RTX 5090";
+inline bool supports_shi4_three_plane(const cudaDeviceProp& device) {
+    return device.major == 12 && device.minor == 0;
 }
 
 inline void select_shi4_three_product_layout(
@@ -32,9 +33,9 @@ inline void select_shi4_three_product_layout(
         std::string_view requested, const cudaDeviceProp& gpu) {
     w.shi_three_stage_wide = requested == shi4_three_stage_wide && static_clipping && permits_a4 &&
                              supports_balanced_three_stage_wide(w, operation, max_tokens, gpu);
-    w.shi_three_rtx5090 = static_clipping && requested != shi4_general && !w.shi_three_stage_wide &&
-                          qualified_rtx5090(gpu.major * 10 + gpu.minor, gpu.name) &&
-                          shi4_rtx5090_3p_operands(w, operation);
+    w.shi_three_plane = static_clipping && requested != shi4_general && !w.shi_three_stage_wide &&
+                          supports_shi4_three_plane(gpu) &&
+                          shi4_three_plane_operands(w, operation);
 }
 
 inline constexpr int kMaxDirectPackedVerifierColumns = 8;
@@ -49,16 +50,16 @@ inline constexpr bool prefer_append_shift_tiles(int slots, int draft_depth) {
            slots <= kMaxDirectPackedVerifierColumns / (draft_depth + 1);
 }
 
-inline bool prefer_balanced_tiles(int capability, bool tuned_3p, int slots, int draft_depth,
+inline bool prefer_balanced_tiles(const DeviceCapabilities& device, bool tuned_3p, int slots, int draft_depth,
                                   std::string_view requested) {
-    if (requested == shi4_general || (requested == shi4_rtx5090 && tuned_3p))
+    if (requested == shi4_general || (requested == shi4_three_plane && tuned_3p))
         return false;
-    if (requested == shi4_rtx5090_tiled && tuned_3p)
+    if (requested == shi4_three_plane_tiled && tuned_3p)
         return true;
     if (draft_depth <= 0 || slots <= 0) return false;
     // Balanced weights support direct consumers across the configured phases.
     // On SM120 the measured benefit is limited to narrower verifier batches.
-    return (capability / 10 == 8 && slots <= 32 / (draft_depth + 1)) ||
+    return (device.capability / 10 == 8 && slots <= 32 / (draft_depth + 1)) ||
            (tuned_3p && slots <= 16 / (draft_depth + 1));
 }
 
@@ -77,8 +78,8 @@ inline bool supports_packed_tiling(const Weight& weight, PackedTiling kind) {
 }
 
 inline bool supports_paired_tiled_verification(const Weight& first, const Weight& second,
-                                                int capability, int width) {
-    return capability >= 80 && direct_packed_verifier_width(width) && first.rotation_signs &&
+                                                const DeviceCapabilities& device, int width) {
+    return device.capability >= 80 && direct_packed_verifier_width(width) && first.rotation_signs &&
         second.rotation_signs && first.qtype == QType::PQ_INT4_G8_A1S1_BF16 &&
         second.qtype == QType::PQ_INT5_G8_A1S1_BF16;
 }

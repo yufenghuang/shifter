@@ -1,13 +1,12 @@
 #pragma once
 
-#include "shifter/kernels/cuda/common/cuda/pipeline.cuh"
 #include "shifter/kernels/cuda/common/numeric/math.cuh"
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
 
 // BF16 control dots, optional input norm, and the complete control epilogue.
 #include "shifter/kernels/cuda/common/cuda/memory.cuh"
 #include "shifter/kernels/cuda/common/cuda/mma.cuh"
-#include "shifter/kernels/cuda/linear/kernels/rowsplit/rowsplit_mma.cuh"
+#include "shifter/kernels/cuda/common/cuda/pipeline.cuh"
 #include <cuda_bf16.h>
 #include <cooperative_groups.h>
 #include <cstdint>

@@ -9,7 +9,7 @@ template <int Capacity>
 void launch_tile(const Tensor& hidden, const Weight& head, const Tensor*,
                  const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     constexpr int valid_rows = kLinearTopKFullValidRows;
-    using Schedule           = Fp8A16SlicedKMmaSchedule<8, Capacity, 2>;
+    using Schedule           = A16SlicedKMmaSchedule<8, Capacity, 2>;
     if (head.head_int8_activations) {
         quantize_pquant_a8(hidden,head,nullptr,{static_cast<signed char*>(workspace.head_codes.data),static_cast<float*>(workspace.head_scales.data)},stream);
         for(int first=0;first<hidden.ne[1];first+=24) {

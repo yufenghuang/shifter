@@ -102,6 +102,9 @@ __global__ void rotate_h512(const __nv_bfloat16* x,const __nv_bfloat16* signs,fl
     out[std::int64_t(blockIdx.y)*k+col]=v*0.04419417382415922f;
 }
 __global__ void rotate_h512_bf16(const __nv_bfloat16* x,const __nv_bfloat16* signs,__nv_bfloat16* out,int k) {
+#if SHQ_CUDA_ENABLE_PDL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (!threadIdx.x) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     __shared__ float exchange[512];
     const int j=threadIdx.x,col=blockIdx.x*512+j;
     float v=__bfloat162float(x[std::int64_t(blockIdx.y)*k+col])*__bfloat162float(signs[col]);
@@ -126,7 +129,7 @@ __global__ void quantize_flat_h512_a8(PquantOperands p, PquantA8Workspace a,
 #if SHQ_CUDA_ENABLE_PDL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (overlap && !threadIdx.x) cudaTriggerProgrammaticLaunchCompletion();
 #endif
-    constexpr int warps = 8;
+    const int warps = blockDim.x / 32;
     const int lane = threadIdx.x % 32, group = threadIdx.x / 32;
     const int base = group * 512, token = blockIdx.x;
     float values[16], peak = 0.f;
@@ -145,7 +148,7 @@ __global__ void quantize_flat_h512_a8(PquantOperands p, PquantA8Workspace a,
     }
     for (int offset=16; offset; offset/=2)
         peak=fmaxf(peak,__shfl_down_sync(0xffffffff,peak,offset));
-    __shared__ float peaks[warps];
+    __shared__ float peaks[32];
     if (!lane) peaks[group]=peak;
     __syncthreads();
     peak=lane<warps?peaks[lane]:0.f;

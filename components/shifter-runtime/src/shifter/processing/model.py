@@ -40,16 +40,20 @@ class PreparedModelProcessor:
     def encode(self, prompt, *, messages=None, options=None):
         backend = self._backend
         if messages is not None:
-            formatter = (self._chat_template.render if self._chat_template is not None
-                         else getattr(backend, "format_chat", None))
-            if not callable(formatter):
-                raise NotImplementedError("selected recipe does not support chat templates")
-            prompt = formatter(messages, options or {})
-            tokenizer = getattr(backend, "tokenize_chat", None)
-            if callable(tokenizer):
-                tokens = tokenizer(prompt)
+            direct_chat = getattr(backend, "encode_chat", None)
+            if self._chat_template is None and callable(direct_chat):
+                tokens = direct_chat(messages, options or {})
             else:
-                tokens = backend.tokenize(prompt)
+                formatter = (self._chat_template.render if self._chat_template is not None
+                             else getattr(backend, "format_chat", None))
+                if not callable(formatter):
+                    raise NotImplementedError("selected recipe does not support chat templates")
+                prompt = formatter(messages, options or {})
+                tokenizer = getattr(backend, "tokenize_chat", None)
+                if callable(tokenizer):
+                    tokens = tokenizer(prompt)
+                else:
+                    tokens = backend.tokenize(prompt)
         else:
             tokens = backend.tokenize(prompt)
         result = list(tokens)

@@ -108,8 +108,7 @@ Static builds use `-DBUILD_SHARED_LIBS=OFF`. GCC/Clang sanitizers are available 
 
 ## Compatibility and license
 
-Version `0.1.0-dev` is a development release. Native ABI revisions and numerical codec
-versions are distinct. Rebuild consumers when the ABI changes. Existing codec
+Native ABI revisions and numerical codec versions are distinct. Rebuild consumers when the ABI changes. Existing codec
 bytes cannot be reinterpreted under the same version. The library operates on
 in-memory numerical buffers and descriptors. Applications own persistence and
 model-artifact integration.

@@ -12,8 +12,8 @@
 
 namespace shifter_native::ops::detail {
 
-// One warp combines up to 32 partitions for a complete D256 row, including
-// K8V4's inverse rotation in FP32.
+// One warp combines up to 32 partitions for a complete D256 row, including the
+// int8-hadamard profile's inverse value rotation in FP32.
 template <class G, bool InverseRotation, class Partition = CausalKvPartition>
 __launch_bounds__(256) __global__
     void causal_tiled_merge_kernel(CausalPartialView partial, const std::int32_t* positions,

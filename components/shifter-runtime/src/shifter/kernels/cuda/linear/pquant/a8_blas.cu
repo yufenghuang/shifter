@@ -25,13 +25,13 @@ struct LtContext {
 #if SHIFTER_NATIVE_HAS_TMA
 // Borrow NInfer TMA staging, but publish exact INT32 products only.
 void int32_tma(PquantOperands p,PquantA8Workspace a,cudaStream_t stream) {
-    using S=Fp8A8TmaMmaSchedule<128,256,128,2,4,2,1>;
+    using S=A8TmaMmaSchedule<128,256,128,2,4,2,1>;
     const auto domains=pquant_domains(p.rows,a.shared_input_scales);PquantS8TmaDescriptors descriptors{};
-    for(int i=0;i<domains.count;++i)descriptors.activation[i]=fp8_tma_map(
+    for(int i=0;i<domains.count;++i)descriptors.activation[i]=tma_map_u8(
         reinterpret_cast<const std::uint8_t*>(a.codes)+std::int64_t(i)*p.tokens*p.k,p.tokens,p.k,S::kBlockTokens,S::kBlockK);
-    descriptors.weight=fp8_tma_map(p.codes,p.rows,p.k,S::kBlockRows,S::kBlockK);
+    descriptors.weight=tma_map_u8(p.codes,p.rows,p.k,S::kBlockRows,S::kBlockK);
     constexpr auto fn=pquant_s8_int32_tma_kernel<S,LinearBf16Output,LinearIdentityEpilogue>;
-    constexpr int bytes=fp8_tma_scratch_bytes<S,LinearIdentityEpilogue>+S::kBarrierBytes;
+    constexpr int bytes=tma_scratch_bytes<S,LinearIdentityEpilogue>+S::kBarrierBytes;
     (void)common::prepare_shared<bytes,fn,true>();
     fn<<<p.rows/S::kBlockRows*((p.tokens+S::kBlockTokens-1)/S::kBlockTokens),S::kThreads,bytes,stream>>>(
         descriptors,p,a,domains,LinearBf16Output{nullptr,p.rows},LinearIdentityEpilogue{});
@@ -127,7 +127,7 @@ void pquant_s8_blas(PquantOperands p,PquantA8Workspace a,cudaStream_t stream,con
     }
     #endif
     const auto domains = explicit_domains ? *explicit_domains : pquant_domains(p.rows,a.shared_input_scales);
-    packed_blas::s8_product(handle.value, SHIFTER_NATIVE_TARGET_RTX5090, prepared_lt, p, a, domains, stream);
+    packed_blas::s8_product(handle.value, SHIFTER_NATIVE_HAS_E0M3, prepared_lt, p, a, domains, stream);
     CUDA_CHECK(cudaGetLastError());
 }
 }

@@ -1,3 +1,4 @@
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 #include "shifter/kernels/cuda/linear_attention/gated_delta_net/recurrence/launch.h"
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
 #include "shifter/kernels/cuda/linear_attention/gated_delta_net/recurrence/recurrent_io.cuh"
@@ -8,7 +9,7 @@
 
 namespace shifter_native::ops::detail::gated_delta_net {
 namespace {
-template <bool NormalizeQK>
+template <bool NormalizeQK, bool SavePrefixes = false>
 void launch_recurrent_direct_fixed(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
                                    const Tensor& state_read, Tensor& state_write, Tensor& out,
@@ -16,13 +17,12 @@ void launch_recurrent_direct_fixed(const Tensor& q, const Tensor& k, const Tenso
     const auto heads = HeadMap::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), 1, static_cast<unsigned>(kStateDim / kBlockDv));
     const dim3 block(common::kWarpSize, kNumWarps, 1);
-    recurrent_bf16_direct_kernel<NormalizeQK><<<grid, block, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent({grid, block, 0, stream}, recurrent_bf16_direct_kernel<NormalizeQK, SavePrefixes>,
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), static_cast<const float*>(g.data),
         static_cast<const float*>(beta.data), static_cast<const float*>(state_read.data),
         static_cast<float*>(state_write.data), static_cast<__nv_bfloat16*>(out.data), q.ne[2],
-        heads, scale);
-    CUDA_CHECK(cudaGetLastError());
+        heads, scale));
 }
 
 template <bool NormalizeInputs>
@@ -59,6 +59,13 @@ void launch_recurrent_inout(const Tensor& q, const Tensor& k, const Tensor& v, c
                             const Tensor& beta, float scale, bool normalize_qk,
                             const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
                             cudaStream_t stream) {
+    if (ssm_state_out.ne[3] > 1) {
+        if (normalize_qk)
+            launch_recurrent_direct_fixed<true,true>(q,k,v,g,beta,scale,ssm_state_in,ssm_state_out,out,stream);
+        else
+            launch_recurrent_direct_fixed<false,true>(q,k,v,g,beta,scale,ssm_state_in,ssm_state_out,out,stream);
+        return;
+    }
     if (normalize_qk) {
         launch_recurrent_direct_fixed<true>(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out,
                                             out, stream);

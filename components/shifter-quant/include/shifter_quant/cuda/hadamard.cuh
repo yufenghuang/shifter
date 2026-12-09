@@ -2,11 +2,11 @@
 #include <cuda_bf16.h>
 namespace shifter_native::ops::detail {
 // Lane-striped signed normalized H512. Each warp owns one complete vector.
-template<int K,class Value>
-__device__ inline void signed_h512_warp(Value value,const __nv_bfloat16* signs,float (&v)[K/32]) {
+template<int K,class Value,class Sign>
+__device__ inline void signed_h512_warp(Value value,const Sign* signs,float (&v)[K/32]) {
  const int lane=threadIdx.x&31;
  #pragma unroll
- for(int i=0;i<K/32;++i)v[i]=value(i*32+lane)*__bfloat162float(signs[i*32+lane]);
+ for(int i=0;i<K/32;++i)v[i]=value(i*32+lane)*static_cast<float>(signs[i*32+lane]);
  #pragma unroll
  for(int stride=1;stride<32;stride*=2){
   #pragma unroll
@@ -20,8 +20,8 @@ __device__ inline void signed_h512_warp(Value value,const __nv_bfloat16* signs,f
  #pragma unroll
  for(int i=0;i<K/32;++i)v[i]*=0.04419417382415922f;
 }
-template<int K,class Value>
-__device__ inline const float* signed_h512_block(Value value,const __nv_bfloat16* signs,float* shared) {
+template<int K,class Value,class Sign>
+__device__ inline const float* signed_h512_block(Value value,const Sign* signs,float* shared) {
  if(!signs)return nullptr;
  const int warp=threadIdx.x/32,lane=threadIdx.x&31;
  for(int group=warp;group<K/512;group+=blockDim.x/32){

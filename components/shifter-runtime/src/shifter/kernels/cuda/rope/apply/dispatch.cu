@@ -66,7 +66,7 @@ Selection select_rope(const RopeArguments& a, int multiprocessors) {
                 return select_fixed<RopeKernelMode::D128R128, 8, 0>(tokens, multiprocessors);
         }
     }
-    if (a.rotary_dim == 64 && a.theta == 1.0e7F && (axes == 1 || axes == 3)) {
+    if (a.first.ne[0] == 256 && a.rotary_dim == 64 && a.theta == 1.0e7F && (axes == 1 || axes == 3)) {
         if (a.second) {
             if (first_heads == 24 && second_heads == 4)
                 return select_r64<24, 4>(axes, tokens, multiprocessors);

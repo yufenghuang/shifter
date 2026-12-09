@@ -28,6 +28,9 @@ def prepare_program(plan, prepared_path, *, proposal_path=None, three_product_cl
     options = _cuda.RecipeOptions()
     for name, value in {
         'architecture': plan.architecture,
+        # Served profiles prepare within the engine's budget, with the placement it tries.
+        'serving_resources': c.get('memory_budget') is not None,
+        'expert_placement': c.get('expert_placement', 'auto'),
         'device': c['device'], 'context': c['context_size'], 'chunk': c['batch_size'],
         'capacity': c['capacity'], 'output_capacity': c['output_capacity'],
         'graphs': c['cuda_graphs'], 'protected_a8': c['protected_a8'],
@@ -38,6 +41,9 @@ def prepare_program(plan, prepared_path, *, proposal_path=None, three_product_cl
         'shi_execution': c['shi_execution'],
     }.items():
         setattr(options, name, value)
+    if options.serving_resources:
+        options.budget = c['memory_budget']
+        options.placements = c.get('placements', {})
     for name, value in c.get('activation_controls', {}).items():
         setattr(options, name, value)
     if c.get('signed_product_operands'):

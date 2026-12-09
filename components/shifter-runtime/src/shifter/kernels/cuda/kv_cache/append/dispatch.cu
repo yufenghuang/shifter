@@ -14,6 +14,34 @@ kv::PagedWriteInstance select_append(KvCacheStorage storage, int heads, int toke
     return tokens >= 128 && heads == 2 ? Instance::Page8x256 : Instance::WarpRows256;
 }
 
+struct AppendPlanes {
+    char* key;
+    char* value;
+    const std::int64_t* pages;
+    std::size_t key_row, value_row, key_head, value_head;
+    unsigned page_tokens, page_count;
+};
+
+__global__ void append_unscaled(const __nv_bfloat16* keys, const __nv_bfloat16* values,
+                                const int* positions, AppendPlanes planes, int dim, int heads,
+                                std::size_t elements) {
+    const auto index = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    const int pos = positions[index / dim / heads];
+    if (pos < 0 || unsigned(pos) / planes.page_tokens >= planes.page_count) return;
+    const auto page = planes.pages[unsigned(pos) / planes.page_tokens];
+    if (page < 0) return;
+    const auto row = unsigned(pos) % planes.page_tokens;
+    const auto head = index / dim % heads;
+    const auto feature = index % dim;
+    auto* k = reinterpret_cast<__nv_bfloat16*>(planes.key + page + row * planes.key_row +
+                                               head * planes.key_head);
+    auto* v = reinterpret_cast<__half*>(planes.value + page + row * planes.value_row +
+                                        head * planes.value_head);
+    k[feature] = keys[index];
+    v[feature] = __float2half_rn(__bfloat162float(values[index]));
+}
+
 int select_cyclic_threads(int max_count, int batch) { return max_count * batch <= 128 ? 64 : 128; }
 
 template <int Capacity, int Threads>
@@ -36,6 +64,22 @@ void launch_cyclic(const Tensor& k, const Tensor& v, const Tensor& positions, co
 
 void kv_cache_append_dispatch(const Tensor& k, const Tensor& v, const Tensor& positions,
                               PagedKVLayerView cache, cudaStream_t stream) {
+    if (!supports_fixed_paged_append(k.ne[0], k.ne[1])) {
+        const auto& records = cache.k_pages.records;
+        const AppendPlanes planes{static_cast<char*>(cache.k_pages.data()),
+                                  static_cast<char*>(cache.v_pages.data()),
+                                  static_cast<const std::int64_t*>(records.page_offsets.data),
+                                  cache.k_pages.row_stride_bytes(), cache.v_pages.row_stride_bytes(),
+                                  cache.k_pages.head_stride_bytes(), cache.v_pages.head_stride_bytes(),
+                                  records.page_tokens, unsigned(records.page_offsets.ne[0])};
+        constexpr int threads = 256;
+        const auto elements = std::size_t(k.ne[0]) * k.ne[1] * k.ne[2];
+        append_unscaled<<<(elements + threads - 1) / threads, threads, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(k.data), static_cast<const __nv_bfloat16*>(v.data),
+            static_cast<const int*>(positions.data), planes, k.ne[0], k.ne[1], elements);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     kv::launch_paged_write(select_append(cache.storage, k.ne[1], k.ne[2]), k, v, positions, cache,
                            stream);
 }

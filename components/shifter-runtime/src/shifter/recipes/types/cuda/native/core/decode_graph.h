@@ -2,6 +2,8 @@
 
 #include <cuda_runtime.h>
 
+#include "shifter/recipes/types/cuda/native/core/allocation_budget.h"
+
 #include <functional>
 #include <vector>
 
@@ -85,12 +87,19 @@ public:
     void update_child(DecodeGraphChild child, const DecodeGraphDefinition& definition);
     void upload(cudaStream_t stream);
     void launch(cudaStream_t stream);
+    // For each 1D copy node of `definition` (the one this was instantiated from), `bytes` returns
+    // the copy's new size for its (destination, source), or -1 to leave it; 0 disables the node.
+    void update_copies(const DecodeGraphDefinition& definition,
+                       const std::function<long long(const void* destination, const void* source)>& bytes);
     [[nodiscard]] bool ready() const noexcept;
     void reset() noexcept;
+    // Device memory instantiation and upload took, charged to the budget in scope.
+    [[nodiscard]] std::size_t device_bytes() const noexcept { return memory_.bytes(); }
 
 private:
     friend class DecodeGraphSection;
     cudaGraphExec_t exec_ = nullptr;
+    DeviceReservation memory_;
 };
 
 } // namespace shifter_native

@@ -12,12 +12,12 @@ from shifter.weights.adapters.native_artifact.layouts import (
     COMPACT_PRODUCTS_H512, PACKED_BALANCED_H512, PACKED_PRODUCTS_H512, packed_balanced_geometry,
     pquant_geometry, signed_product_panel_bytes, signed_product_prepared_panel_bytes,
 )
-from shifter.weights.adapters.shi4.prepare import restore_groups
+from shifter.weights.shifter_gguf import GROUPED_CODECS, groupwise_conversion_error
 from .contract import (BALANCED_CODEC, BALANCED_LAYOUT, CHANNEL_CODECS, COMPACT_TRANSFORMS,
                        H512_INT8_CODEC, H512_INT8_LAYOUT, SQ_CODECS, resolve_product_operand)
 from .codecs import unpack_sq
 from .packed_balanced import EXTENDED_FORMATS, FEATURE, expand, segment_bytes, unpack_fields
-ADAPTER_VERSION=3
+ADAPTER_VERSION=4
 
 def validate_adapter(meta):
     for r in meta['weights']:
@@ -94,7 +94,7 @@ def native_spec(r, oid, reader, spans=(), *, interleave_packed=False):
     elif codec in CHANNEL_CODECS:
         fmt='pq_int8_channel_bf16'
         layout={BALANCED_CODEC:BALANCED_LAYOUT,H512_INT8_CODEC:H512_INT8_LAYOUT}.get(codec,'pq_channel_m128_v1')
-    elif codec.endswith('-fp16-v1'):fmt=f'q{r["bits"]}_g{r["group"]}_fp16';layout='row_split_k128_v1'
+    elif codec in GROUPED_CODECS:raise groupwise_conversion_error(r['name'],codec)
     else:fmt=codec;layout='contiguous_le_v1'
     if 'packed_segments' in r or spans:
         code_bytes = sum((size + 4 + 255) // 256 * 256 if tag > 3 else size
@@ -266,7 +266,6 @@ def reconstruct(reader, r, spec, spans=(), *, coalesce_g4=False, sq_tail_only=Fa
                 raw.extend(bytes(2*k*(1+n//128)))
             raw.extend(table.tobytes())
         return raw
-    if codec.endswith('-fp16-v1'):return restore_groups(data,spec.format,r['shape'])
     return data
 
 def prepare(path, cache, *, reader_factory, compact_products=False, product_roles=None,
@@ -277,7 +276,7 @@ def prepare(path, cache, *, reader_factory, compact_products=False, product_role
         for name in reader.companions:reader.read(name)
         meta=reader.meta
         base_metadata = {key: value for key, value in meta.items() if key != 'mtp_proposal'}
-        identity_input=b'shifter-cache-v2:' + json.dumps(base_metadata,sort_keys=True,separators=(',',':')).encode()
+        identity_input=f'shifter-cache-v{ADAPTER_VERSION}:'.encode() + json.dumps(base_metadata,sort_keys=True,separators=(',',':')).encode()
         if FEATURE in meta['contract']['required_features']:
             identity_input += b':packed-balanced-device-v1'
             if any(s['encoding'] in EXTENDED_FORMATS for r in meta['weights']

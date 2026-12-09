@@ -10,7 +10,7 @@ def test_recipe_discovery_does_not_import_implementations():
 import sys
 from shifter.recipes.resolution import builtin_recipes
 items = builtin_recipes()
-assert {x.architecture for x in items} == {'qwen3_5', 'qwen3_5_moe'}
+assert {x.architecture for x in items} == {'qwen3_5', 'qwen3_5_moe', 'qwen4_moe'}
 assert all(x.runtime_type == 'cuda' for x in items)
 assert not any(x.startswith('shifter.recipes.shifter.') for x in sys.modules)
 assert 'torch' not in sys.modules

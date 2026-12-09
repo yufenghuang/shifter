@@ -56,53 +56,6 @@ __device__ __forceinline__ void mma_s8(int& c0, int& c1, int& c2, int& c3, unsig
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
-// UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
-// existing row scales in FP32 after the MMA. No operand repacking is needed.
-__device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3,
-                                             unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                             unsigned b0, unsigned b1) {
-#if !SHQ_CUDA_ENABLE_FP8_MMA || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200)
-    // This instruction has no native equivalent on Ampere. Host plans must reject it.
-    asm volatile("trap;");
-#else
-    constexpr unsigned kUnitScale8          = 0x7Fu;
-    constexpr unsigned short kScaleBlockId  = 0;
-    constexpr unsigned short kScaleThreadId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
-                 "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
-                 "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8),
-                   "h"(kScaleBlockId), "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId),
-                   "h"(kScaleThreadId));
-#endif
-}
-
-// scale_vec::1X uses the low byte. For B, lane%4==0 supplies column lane/4.
-// A uses lanes 0 and 1 in each quad for rows lane/4 and lane/4+8.
-__device__ __forceinline__ void mma_fp8_e4m3_scaled(float& c0, float& c1, float& c2, float& c3,
-                                                    unsigned a0, unsigned a1, unsigned a2,
-                                                    unsigned a3, unsigned b0, unsigned b1,
-                                                    unsigned scale_a, unsigned scale_b) {
-#if !SHQ_CUDA_ENABLE_FP8_MMA || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200)
-    // This instruction has no native equivalent on Ampere. Host plans must reject it.
-    asm volatile("trap;");
-#else
-    constexpr unsigned short kScaleBlockId  = 0;
-    constexpr unsigned short kScaleThreadId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
-                 "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
-                 "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(scale_a),
-                   "h"(kScaleBlockId), "h"(kScaleThreadId), "r"(scale_b), "h"(kScaleBlockId),
-                   "h"(kScaleThreadId));
-#endif
-}
-
 __device__ __forceinline__ void mma_tf32_bits(float& c0, float& c1, float& c2, float& c3,
                                               unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                               unsigned b0, unsigned b1) {
@@ -118,11 +71,16 @@ __device__ __forceinline__ void mma_tf32(float& c0, float& c1, float& c2, float&
                   __float_as_uint(a3), __float_as_uint(b0), __float_as_uint(b1));
 }
 
-__device__ __forceinline__ void mma_nvfp4_e4m3(float& c0, float& c1, float& c2, float& c3,
-                                               unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                               unsigned b0, unsigned b1, unsigned sfa,
-                                               unsigned sfb) {
-#if !SHQ_CUDA_ENABLE_FP8_MMA || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200)
+// INT4 arithmetic on SM120a. PTX exposes no INT4 tensor-core MMA on Blackwell, so this emits the
+// block-scaled E2M1 m16n8k64 MMA and specialize_e0m3.py later sets the instruction's operand-mode
+// bits in the SASS. The patched instruction reads E0M3 codes - 4-bit sign/magnitude integers in
+// [-7, 7] - with the caller's unit UE4M3 scales, so products and tile partial sums are exact
+// integers in FP32. Only translation units that the build specializes may call it.
+__device__ __forceinline__ void mma_e0m3(float& c0, float& c1, float& c2, float& c3,
+                                         unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                         unsigned b0, unsigned b1, unsigned sfa,
+                                         unsigned sfb) {
+#if !SHQ_CUDA_ENABLE_E0M3 || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200)
     // This instruction has no native equivalent on Ampere. Host plans must reject it.
     asm volatile("trap;");
 #else

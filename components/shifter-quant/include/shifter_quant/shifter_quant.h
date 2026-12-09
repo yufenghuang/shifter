@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define SHQ_ABI_VERSION 3u
-#define SHQ_VERSION "0.1.0-dev"
+#define SHQ_VERSION "0.2.0"
 
 typedef enum shq_status {
     SHQ_OK = 0,

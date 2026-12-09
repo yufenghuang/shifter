@@ -63,15 +63,14 @@ ExpertStorage allocate_token(Arena& arena, int tokens, bool shared, bool routed 
 }
 
 template <class Arena>
-ExpertStorage allocate_grouped(Arena& arena, int tokens, const GroupedPlan& plan, bool shared,
-                               bool split_activation) {
+ExpertStorage allocate_grouped(Arena& arena, int tokens, const GroupedPlan& plan, bool shared) {
     using S = SwiGLUH2048I512E256K8;
     ExpertStorage out;
     out.groups     = allocate_grouping(arena, tokens, plan.columns);
     out.grouped_io = arena.alloc(DType::BF16, {S::hidden, S::top_k * tokens}).data;
     // Down consumes both activation planes before reduction overwrites them with the FP32 sum.
     const auto activation_bytes =
-        std::size_t(S::intermediate) * S::top_k * tokens * ((split_activation || plan.channel) ? 4 : 2);
+        std::size_t(S::intermediate) * S::top_k * tokens * (plan.channel ? 4 : 2);
     const auto sum_bytes   = shared ? std::size_t(S::hidden) * tokens * 4 : 0;
     out.grouped_activation = arena.alloc_bytes(std::max(activation_bytes, sum_bytes)).data;
     out.routed_sum         = shared ? static_cast<float*>(out.grouped_activation) : nullptr;

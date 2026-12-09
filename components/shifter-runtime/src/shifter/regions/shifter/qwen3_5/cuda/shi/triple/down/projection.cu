@@ -13,15 +13,15 @@ __device__ int dec(unsigned q){return (q&8)?-int(q&7):int(q&7);}
 #include "batched_prep.cuh"
 #include "group_fused_prep.cuh"
 #include "packed_prep.cuh"
-template<int T,int BR,int G,int Stages=3,int BK=128> struct Sched:Nvfp4A4TmaMmaSchedule<BK,Stages,T<=32?4:T==64?3:(T==128&&Stages==2?2:1)>{
+template<int T,int BR,int G,int Stages=3,int BK=128> struct Sched:E0m3TmaMmaSchedule<BK,Stages,T<=32?4:T==64?3:(T==128&&Stages==2?2:1)>{
  static constexpr int kMainK=NK,kCorrectionK=NK/G,kCorrPad=(kCorrectionK+BK-1)/BK*BK,kStaticK=NK+2*kCorrPad,kBlockTokens=T,kWarpsTokens=T<32?1:(T<128?T/32:4),kWarpTokens=T/kWarpsTokens,kMmaTokens=kWarpTokens/16,kConsumerWarps=kWarpsTokens*2,kConsumerThreads=kConsumerWarps*32,kProducerThreads=T==256?128:32,kThreads=kConsumerThreads+kProducerThreads,kBlockRows=BR,kWarpRows=BR/2,kMmaRows=kWarpRows/8;
 };
 template<int T,int BR,int G,int ST=3,int BK=128,class F,class O> void core(const unsigned char* a,const unsigned char* w,const unsigned char* wc,const float* sa,const float* sw,F finish,O output,int tokens,int kc,cudaStream_t stream,bool tiled){
  using S=Sched<T,BR,G,ST,BK>;ShiTmaDescriptors desc{};desc.tiled_base=tiled;int kt=NK+2*kc;
- desc.a_codes=nvfp4_make_tma_2d((void*)a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,tokens,kt/2,64,T,CU_TENSOR_MAP_SWIZZLE_64B,"activation");
+ desc.a_codes=make_tma_2d((void*)a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,tokens,kt/2,64,T,CU_TENSOR_MAP_SWIZZLE_64B,"activation");
  desc.b_codes=shi_weight_tma(w,NK,NR,BR,"weight",tiled);
- desc.b_scales=nvfp4_make_tma_2d((void*)wc,CU_TENSOR_MAP_DATA_TYPE_UINT8,kc,NR,kc,64,BR,CU_TENSOR_MAP_SWIZZLE_64B,"correction");
- constexpr auto fn=pq_double_fold_kernel<S,F,O,Nvfp4IdentityRows>;constexpr int bytes=sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,F>);CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
+ desc.b_scales=make_tma_2d((void*)wc,CU_TENSOR_MAP_DATA_TYPE_UINT8,kc,NR,kc,64,BR,CU_TENSOR_MAP_SWIZZLE_64B,"correction");
+ constexpr auto fn=pq_double_fold_kernel<S,F,O,E0m3IdentityRows>;constexpr int bytes=sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,F>);CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
  fn<<<dim3(NR/BR,(tokens+T-1)/T),S::kThreads,bytes,stream>>>(desc,1.f,finish,output,tokens,NR,kt,0,sa,kc,NK,sw,nullptr,0);
 }
 template<int G,class F,class O> void dispatch(const unsigned char* a,const unsigned char* w,const unsigned char* wc,const float* sa,const float* sw,F f,O o,int tokens,int kc,int tile,int rows,int stages,int bk,cudaStream_t stream,bool tiled){

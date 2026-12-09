@@ -24,11 +24,6 @@ namespace shifter_native::models::qwen3_5::loading {
 
 [[nodiscard]] MtpWeights bind_mtp(Bindings& bindings, const TextConfig& config,
                                   const TextWeights& target);
-[[nodiscard]] DraftWeights bind_draft(Bindings& bindings, const DraftConfig& config,
-                                      const TextConfig& target, const TextWeights& weights,
-                                      const std::string& component);
-void bind_dflash2(Bindings& bindings, DraftWeights& weights, const DraftConfig& config,
-                  const TextConfig& target);
 [[nodiscard]] ProposalWeights bind_proposal(Bindings& bindings, const artifact::Proposal& proposal,
                                             const TextConfig& target, const LoadOptions& options,
                                             std::uint32_t public_tokens);

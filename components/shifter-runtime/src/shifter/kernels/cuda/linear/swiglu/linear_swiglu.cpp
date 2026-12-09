@@ -21,7 +21,7 @@
 namespace shifter_native::ops {
 
 bool supports_static_three_product(const Weight& w, LinearPolicy policy, int operation) {
-    return allows_a4(policy) && w.shi_three_aux && (w.shi_three_rtx5090 || w.pre_rotation_scales)
+    return allows_a4(policy) && w.shi_three_aux && (w.shi_three_plane || w.pre_rotation_scales)
         && w.shi_three_base_clip[0] > 0 && w.shi_three_sum_clip[0] > 0
         && (operation != 2 || (w.shi_three_base_clip[1] > 0 && w.shi_three_sum_clip[1] > 0));
 }
@@ -108,7 +108,7 @@ if(quant_library::is_type(w.qtype))return library::execute(x,w,{&out,1},policy,e
     if (detail::is_pquant(w.qtype)) {
         if (clamped) throw std::invalid_argument("pquant SwiGLU: clamping unsupported");
         if (static_shi4_a4 && supports_static_three_product(w, policy, 2)) {
-            if (w.shi_three_rtx5090)
+            if (w.shi_three_plane)
                 return detail::shi4_three_projection(x, w, out, ws, execution.stream(), 2);
             return detail::balanced_three_projection(x, w, out, ws, execution.stream(), 2);
         }
@@ -142,7 +142,7 @@ ProjectionKernels static_shi4_a4_projection_kernels() {
     kernels.add = [](const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      MemoryArena& ws, CudaExecutionView execution) {
         if (supports_static_three_product(w, policy, 1)) {
-            if (w.shi_three_rtx5090)
+            if (w.shi_three_plane)
                 return detail::shi4_three_projection(x, w, out, ws, execution.stream(), 1);
             return detail::balanced_three_projection(x, w, out, ws, execution.stream(), 1);
         }

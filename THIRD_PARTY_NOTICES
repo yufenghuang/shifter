@@ -1,0 +1,27 @@
+Shifter third-party source notices
+
+NInfer (Apache-2.0)
+https://github.com/Neroued/ninfer
+Runtime CUDA kernel and scheduling adaptations include the GDN packet
+recurrence, hyperconnection schedules and radix index selection. Shifter
+Quant also adapts integer projection and instruction-specialization code.
+See components/shifter-runtime/third_party/attribution/native-cuda.json and
+native-cuda-LICENSE, components/shifter-runtime/NOTICE and
+components/shifter-quant/NOTICE. Revision-specific source attributions remain
+with the adapted kernels where recorded.
+
+Basalt (MIT), Copyright (c) 2026 Jesús Gulfo
+https://github.com/jesdga95/basalt
+The CUDA hyperconnection up-mix in up_mix.cuh adapts prefill kernel code.
+The complete notice is in components/shifter-runtime/third_party/attribution/basalt-LICENSE.
+
+Strata (MIT), Copyright (c) 2026 Niko1221 and the Strata contributors
+https://github.com/Niko1221/Strata/tree/067c61cde981
+The row-granular sparse KV cache and expert tier were developed from the
+upstream offload design. The license is in
+components/shifter-runtime/third_party/attribution/strata-LICENSE.
+
+vLLM (Apache-2.0)
+https://github.com/vllm-project/vllm
+The optional CUDA rejection sampler carries upstream attribution. See
+components/shifter-runtime/NOTICE and the source notice.

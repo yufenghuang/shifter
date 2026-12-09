@@ -63,18 +63,10 @@ using TextStateUpdate = std::variant<SequenceUpdate, StepUpdate, ReplayRecords>;
 // slots. Otherwise features is BF16 [H*layers,W*B] and optional positions is I32 [W*B].
 // The caller owns storage, the stable layer selection and any later draft context append or
 // normalization. Layer IDs are distinct and refer to the model's selected draft configuration.
-struct DFlashFeatureSink {
-    Tensor features;
-    Tensor positions;
-    Tensor residency_slots;
-    std::span<const std::uint32_t> layers;
-};
-
 class TextRun {
 public:
     TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate update,
-            ops::CausalAttentionExecutionEnvelope envelope, Tensor hidden,
-            const DFlashFeatureSink* features = nullptr);
+            ops::CausalAttentionExecutionEnvelope envelope, Tensor hidden);
     TextRun(const TextRun&)            = delete;
     TextRun& operator=(const TextRun&) = delete;
 
@@ -84,7 +76,6 @@ private:
     void prefix();
     void mixer(std::uint32_t layer);
     void post_mixer(std::uint32_t layer);
-    void capture_features(std::uint32_t layer);
     void finish();
     void attention(const BlockParameters&, std::uint32_t compact_layer);
     void gdn(const BlockParameters&, std::uint32_t compact_layer);
@@ -95,7 +86,6 @@ private:
     TextStateUpdate update_;
     ops::CausalAttentionExecutionEnvelope envelope_;
     Tensor hidden_;
-    std::optional<DFlashFeatureSink> features_;
     MemoryArena::Scope traversal_scope_;
     Tensor residual_;
 };

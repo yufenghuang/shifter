@@ -1,3 +1,4 @@
+#include "shifter/recipes/types/cuda/native/core/allocation_budget.h"
 #include "shifter/recipes/types/cuda/native/runtime/engine/startup_memory.h"
 
 #include <algorithm>
@@ -10,18 +11,6 @@
 
 namespace shifter_native::runtime {
 
-std::size_t device_budget(std::size_t available) {
-    const char* value = std::getenv("SHIFTER_NATIVE_VRAM_BUDGET_MIB");
-    if (!value) return available;
-    const std::string_view text(value);
-    std::uint64_t mib = 0;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), mib);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !mib ||
-        mib > std::numeric_limits<std::size_t>::max() / (1024ULL * 1024))
-        throw std::invalid_argument("SHIFTER_NATIVE_VRAM_BUDGET_MIB requires a positive MiB integer");
-    return std::min(available, static_cast<std::size_t>(mib * 1024 * 1024));
-}
-
 StartupMemoryBudget::StartupMemoryBudget(DeviceMemorySnapshot initial, std::size_t limit,
                                          std::size_t headroom, std::size_t host_reservation)
     : initial_(initial), limit_(std::min(initial.available_bytes(), limit)), headroom_(headroom),
@@ -31,6 +20,17 @@ StartupMemoryBudget::StartupMemoryBudget(DeviceMemorySnapshot initial, std::size
         throw std::invalid_argument("Device budget is smaller than runtime headroom");
     if (host_reservation_ > initial_.system_available_bytes)
         throw std::invalid_argument("Host reservation exceeds available RAM");
+}
+
+StartupMemoryBudget StartupMemoryBudget::observe(Device device, std::size_t headroom,
+                                                  std::size_t host_reservation) {
+    const auto initial = device_memory_snapshot(device);
+    return {initial, std::min(initial.available_bytes(), device_available()), headroom,
+            host_reservation};
+}
+
+std::size_t StartupMemoryBudget::allocation_available(Device device) const {
+    return allocation_available(device_memory_snapshot(device));
 }
 
 std::size_t StartupMemoryBudget::planning_available(DeviceMemorySnapshot current) const noexcept {

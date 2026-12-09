@@ -19,6 +19,7 @@
 #include <memory>
 #include <limits>
 #include <optional>
+#include <span>
 #include <vector>
 namespace py=pybind11;
 using namespace shifter_native;
@@ -48,6 +49,7 @@ struct Controls {
     HistoryWindow window;
 };
 class NativeSampler {
+    std::shared_ptr<AllocationBudget> budget;
     DeviceContext device;
     int domain;
     bool first=true;
@@ -104,7 +106,7 @@ class NativeSampler {
     void history(const std::vector<int>& incoming,int window){
         size_t begin=window==0?incoming.size():window>0&&size_t(window)<incoming.size()?incoming.size()-window:0;
         for(int id:incoming)if(id<0||id>=domain)throw std::invalid_argument("history token outside sampler vocabulary");
-        std::vector<int> current(incoming.begin()+begin,incoming.end());
+        const auto current = std::span(incoming).subspan(begin);
         bool append=current.size()>=adopted.size()&&std::equal(adopted.begin(),adopted.end(),current.begin());
         size_t start=append?adopted.size():0;
         if(!append)CUDA_CHECK(cudaMemsetAsync(counts.data(),0,counts.size(),device.stream()));
@@ -119,7 +121,10 @@ class NativeSampler {
             auto ids=tensor(history_device,DType::I32,{int(n)});auto c=tensor(counts,DType::I32,{domain});
             ops::increment_token_counts(ids,c,device.execution_view());
         }
-        adopted=std::move(current);
+        if (append)
+            adopted.insert(adopted.end(), current.begin() + start, current.end());
+        else
+            adopted.assign(current.begin(), current.end());
     }
     void begin(std::uintptr_t producer,const std::vector<int>& incoming,int window,int position){
         device.bind_to_current_thread();
@@ -139,8 +144,8 @@ class NativeSampler {
         workspace.reset();
     }
 public:
-    NativeSampler(int ordinal,int vocabulary,float temperature,int top_k,float top_p,float min_p,float presence,float frequency,unsigned long long seed,bool cuda_graphs=false,float repeat=1.0f)
-      :device(shifter_binding::checked_device(ordinal)),domain(vocabulary),graphs(cuda_graphs),
+    NativeSampler(int ordinal,int vocabulary,float temperature,int top_k,float top_p,float min_p,float presence,float frequency,unsigned long long seed,bool cuda_graphs=false,float repeat=1.0f, std::shared_ptr<AllocationBudget> resource_budget = {})
+      :budget(std::move(resource_budget)),device(shifter_binding::checked_device(ordinal)),domain(vocabulary),graphs(cuda_graphs),
        full_vocabulary(repeat != 1 || (temperature > 0 && (top_k == 0 || top_k > 20))),
        repeat_penalty(repeat),
        filter_plan(prepare_filters(device.device(), vocabulary, full_vocabulary &&
@@ -159,6 +164,7 @@ public:
     int route() const { return filters() ? 2 : full_vocabulary ? 1 : 0; }
     ~NativeSampler(){device.bind_to_current_thread_noexcept();cudaStreamSynchronize(device.stream());if(ready)cudaEventDestroy(ready);}
     int sample(std::uintptr_t scores,int physical,const std::vector<int>& incoming,int window,std::uintptr_t producer,int purpose=-1){
+        AllocationBudgetScope scope(budget);
         if(!scores||physical<domain )throw std::invalid_argument("invalid native sampling operands");
         int result;
         {py::gil_scoped_release release;
@@ -227,6 +233,7 @@ private:
     }
 public:
     std::pair<std::vector<int>,int> verify(std::uintptr_t scores,int physical,const std::vector<int>& proposals,const std::vector<int>& incoming,int window,std::uintptr_t producer){
+        AllocationBudgetScope scope(budget);
         validate_verify(scores,physical,proposals);
         py::gil_scoped_release release;
         enqueue_verify(scores,physical,proposals,incoming,window,producer);
@@ -241,6 +248,11 @@ public:
         if (info.size) std::memcpy(tokens.data(), base, tokens.size() * sizeof(int));
         return tokens;
     }
+    int sample_packed(std::uintptr_t scores, int physical, py::buffer history_buffer,
+                      int window, std::uintptr_t producer) {
+        auto tokens = copy_history(history_buffer);
+        return sample(scores, physical, tokens, window, producer);
+    }
     std::pair<std::vector<int>,int> verify_packed(std::uintptr_t scores, int physical, const std::vector<int>& proposals,
             py::buffer history_buffer, int window, std::uintptr_t producer) {
         auto tokens = copy_history(history_buffer);
@@ -253,6 +265,20 @@ public:
         const size_t n=samplers.size();
         if(!n||scores.size()!=n||proposals.size()!=n||size_t(input_histories.size())!=n||windows.size()!=n)
             throw std::invalid_argument("invalid native sampling batch");
+        AllocationBudgetScope scope(samplers.front()->budget);
+        // The batched kernels take up to eight rows; larger batches run as groups of eight.
+        if(n>8){
+            std::vector<std::pair<std::vector<int>,int>> results;results.reserve(n);
+            for(size_t at=0;at<n;at+=8){
+                const size_t end=std::min(n,at+8);
+                py::list group;
+                for(size_t i=at;i<end;++i)group.append(input_histories[i]);
+                auto part=verify_many({samplers.begin()+at,samplers.begin()+end},{scores.begin()+at,scores.begin()+end},physical,
+                                      {proposals.begin()+at,proposals.begin()+end},group,{windows.begin()+at,windows.begin()+end},producer);
+                for(auto& r:part)results.push_back(std::move(r));
+            }
+            return results;
+        }
         std::vector<std::vector<int>> histories;
         histories.reserve(n);
         for (auto history : input_histories) {
@@ -366,13 +392,25 @@ public:
 void register_sampling(py::module_& m){
     py::class_<ScoreStorage>(m, "ScoreStorage")
       .def(py::init<int, std::size_t>(), py::call_guard<py::gil_scoped_release>())
+      .def(py::init([](int ordinal, std::size_t words, std::shared_ptr<AllocationBudget> budget) {
+          AllocationBudgetScope scope(std::move(budget));
+          return std::make_unique<ScoreStorage>(ordinal, words);
+      }), py::call_guard<py::gil_scoped_release>())
       .def_property_readonly("address", &ScoreStorage::address);
     py::class_<NativeSampler>(m,"NativeSampler")
       .def(py::init<int,int,float,int,float,float,float,float,unsigned long long>())
       .def(py::init<int,int,float,int,float,float,float,float,unsigned long long,bool>())
       .def(py::init<int,int,float,int,float,float,float,float,unsigned long long,bool,float>())
+      .def(py::init([](int ordinal, int vocabulary, float temperature, int top_k, float top_p, float min_p,
+                       float presence, float frequency, unsigned long long seed, bool graphs, float repeat,
+                       std::shared_ptr<AllocationBudget> budget) {
+          AllocationBudgetScope scope(budget);
+          return std::make_unique<NativeSampler>(ordinal, vocabulary, temperature, top_k, top_p, min_p,
+              presence, frequency, seed, graphs, repeat, std::move(budget));
+      }))
       .def_property_readonly("route", &NativeSampler::route)
       .def("sample",&NativeSampler::sample,py::arg("scores"),py::arg("physical"),py::arg("history"),py::arg("window"),py::arg("stream"),py::arg("purpose")=-1)
+      .def("sample_packed", &NativeSampler::sample_packed)
       .def("verify",&NativeSampler::verify)
       .def("verify_packed",&NativeSampler::verify_packed)
       .def_static("verify_many",&NativeSampler::verify_many);

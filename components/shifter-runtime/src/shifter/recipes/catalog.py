@@ -14,10 +14,12 @@ class RecipeDeclaration:
     runtime_type: str
     priority: int = 100
     inspect_component: Callable[[], dict] | None = None
+    artifact_format: str = "shifter"
+    supports_resource_limits: bool = False
 
     def supports(self, context):
         return (context.artifact.architecture == self.architecture
-                and context.artifact.metadata.get('artifact_format') == 'shifter')
+                and context.artifact.metadata.get('artifact_format') == self.artifact_format)
 
     def load(self):
         from .contracts import Recipe
@@ -38,6 +40,13 @@ class RecipeDeclaration:
 BUNDLED_RECIPES = tuple(
     RecipeDeclaration('shifter/' + arch + '/cuda', arch,
                       'shifter.recipes.shifter.' + arch + '.cuda:RECIPE',
-                      runtime_type='cuda', inspect_component=component_availability)
+                      runtime_type='cuda', inspect_component=component_availability, supports_resource_limits=True)
     for arch in ('qwen3_5', 'qwen3_5_moe')
+)
+BUNDLED_RECIPES += (
+    RecipeDeclaration(
+        'shifter/qwen4_moe/cuda', 'qwen4_moe',
+        'shifter.recipes.shifter.qwen4_moe.cuda:RECIPE',
+        runtime_type='cuda', artifact_format='qwen4exp-mapped-sq', supports_resource_limits=True,
+    ),
 )

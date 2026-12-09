@@ -12,7 +12,6 @@ namespace shifter_native::ops {
 struct WeightInput {
     const WeightView& weight;
     LinearPolicy policy = LinearPolicy::A16Only;
-    std::optional<float> activation_input_divisor;
 };
 
 [[nodiscard]] LinearProfile describe_linear_weight(std::span<const WeightInput> rows);

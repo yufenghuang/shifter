@@ -35,3 +35,24 @@ def test_capacity_failure_and_successful_reuse():
     assert r.reserve(2)==[0,1]
     r.release([1,0])
     assert r.statistics()['leased']==0
+
+
+def test_qwen4_reserves_index_slack_for_the_largest_admitted_row():
+    from types import SimpleNamespace
+    from shifter.recipes.shifter.qwen4_moe.cuda import Qwen4SequenceResources
+
+    execution = Program()
+    execution.mtp_depth = 3
+    execution.preempt = True
+    execution.program = SimpleNamespace(
+        kv_pages=128, free_kv_pages=128, kv_pages_needed=lambda tokens: (tokens + 63) // 64,
+        frontier_of=lambda _slot: 0, slot_kv_pages=lambda _slot: (0, 0),
+        index_budget_bytes=256, index_bytes_needed=lambda tokens: tokens,
+    )
+    resources = Qwen4SequenceResources(execution, 2, 1024, 128)
+    assert resources.reserve_request(140) == [0]
+    assert resources.reserve_request(32) == []
+    assert resources.can_park_for(0, 32)
+    resources.release([0])
+    assert resources.reserve_request(32) == [0]
+    assert resources.reserve_request(32) == [1]

@@ -24,7 +24,7 @@ __device__ __forceinline__ void dual_compute(
         *reinterpret_cast<DualShared<Schedule>*>(shared_bytes);
     int block_x = 0;
     int block_y = 0;
-    nvfp4_tma_raster_blocks(block_x, block_y);
+    tma_raster_blocks(block_x, block_y);
     const int token_begin = token_offset + block_y * Schedule::kBlockTokens;
     const int row_begin   = block_x * loaded_rows;
 
@@ -139,7 +139,7 @@ __device__ __forceinline__ void dual_compute(
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][0], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][1], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][2],
@@ -220,7 +220,7 @@ __device__ __forceinline__ void dual_compute(
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][0], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][1], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][2],
@@ -329,10 +329,10 @@ void dual_kernel(const __grid_constant__ ShiTmaDescriptors desc,const float* sa,
 }
 template<int G> void dual_core(const unsigned char* a,const unsigned char* w,const unsigned char* wc,const float* sa,const float* sw,bf* out,int t,int kc,cudaStream_t stream,bool tiled){
  using S=Sched<256,128,G,2,128>;ShiTmaDescriptors d{};d.tiled_base=tiled;int kt=NK+2*kc;
- d.a_codes=nvfp4_make_tma_2d((void*)a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"dual A gate");
- d.a_scales=nvfp4_make_tma_2d((void*)(a+std::int64_t(t)*kt/2),CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"dual A up");
+ d.a_codes=make_tma_2d((void*)a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"dual A gate");
+ d.a_scales=make_tma_2d((void*)(a+std::int64_t(t)*kt/2),CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"dual A up");
  d.b_codes=shi_weight_tma(w,NK,2*NR,S::kBlockRows/2,"dual W",tiled);
- d.b_scales=nvfp4_make_tma_2d((void*)wc,CU_TENSOR_MAP_DATA_TYPE_UINT8,kc,2*NR,kc,64,S::kBlockRows/2,CU_TENSOR_MAP_SWIZZLE_64B,"dual WC");
+ d.b_scales=make_tma_2d((void*)wc,CU_TENSOR_MAP_DATA_TYPE_UINT8,kc,2*NR,kc,64,S::kBlockRows/2,CU_TENSOR_MAP_SWIZZLE_64B,"dual WC");
  CUDA_CHECK(cudaFuncSetAttribute(dual_kernel<S>,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(DualShared<S>)));
  dual_kernel<S><<<dim3(NR/(S::kBlockRows/2),(t+S::kBlockTokens-1)/S::kBlockTokens),S::kThreads,sizeof(DualShared<S>),stream>>>(d,sa,sw,out,t,kc);
 }

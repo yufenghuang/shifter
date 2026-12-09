@@ -120,7 +120,7 @@ template <class Output>
 __global__ void causal_conv1d_smallt_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                             const __nv_bfloat16* conv_state_in,
                                             __nv_bfloat16* conv_state_out, Output out,
-                                            std::int32_t C, std::int32_t T) {
+                                            std::int32_t C, std::int32_t T, bool save_prefixes = false) {
     __shared__ __nv_bfloat16 history[3][kCausalConvChannelTile];
     __shared__ __nv_bfloat16 weights[4][kCausalConvChannelTile];
 
@@ -161,7 +161,12 @@ __global__ void causal_conv1d_smallt_kernel(const __nv_bfloat16* x, const __nv_b
         __bfloat162float(x0), __bfloat162float(x1), __bfloat162float(x2), __bfloat162float(x3));
     *out.column(c64).at(t) = result;
 
-    if (t == 0) {
+    if (save_prefixes) {
+        auto* state = conv_state_out + std::int64_t(t) * 3 * C64 + c64;
+        state[0] = x1;
+        state[C64] = x2;
+        state[2 * C64] = x3;
+    } else if (t == 0) {
         for (std::int32_t s = 0; s < 3; ++s) {
             const std::int32_t pos = T - 3 + s;
             conv_state_out[static_cast<std::int64_t>(s) * C64 + c64] =

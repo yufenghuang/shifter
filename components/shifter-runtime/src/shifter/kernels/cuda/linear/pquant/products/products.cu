@@ -97,7 +97,7 @@ bool launch_rtx4090_product(const ProductProblem& p, const bf* scales, int count
 template<int K>
 bool launch_cutlass_product(const ProductProblem& p, const bf* scales, int count, bool compact,
                             SignedProductSchedule schedule, cudaStream_t stream) {
-    if (schedule == SignedProductSchedule::Rtx4090 &&
+    if (schedule == SignedProductSchedule::WideTiles &&
         launch_rtx4090_product<K>(p, scales, count, compact, stream))
         return true;
     if (p.tokens < 512 || p.tokens % 128 || p.rows % 128 || !p.output ||
@@ -127,7 +127,7 @@ bool launch_cutlass_g4(const ProductProblem& p, const bf* scales,
         reinterpret_cast<std::uintptr_t>(p.output) % 4)
         return false;
     const auto launch = [&]<int Mode>() {
-        if (schedule == SignedProductSchedule::Rtx4090) {
+        if (schedule == SignedProductSchedule::WideTiles) {
             if (p.tokens % 256 == 0 && p.rows == 3072) {
                 compact_mainloop::launch<K,1,256,64,64,32,128,3,128,3,4,true,Mode,1>(p, scales, stream);
                 return;
@@ -185,7 +185,7 @@ void launch_cutlass_pair(const Tensor& x, const Weight& w, Tensor& y,
         steps, nullptr, scales, nullptr, n, t, kc};
     const cutlass_pair::PackedProduct u{up_activation, up_codes, steps + 2*t, up_ratios,
         up_scales, static_cast<bf*>(y.data), n, t, kc};
-    if (gate.schedule == SignedProductSchedule::Rtx4090) {
+    if (gate.schedule == SignedProductSchedule::WideTiles) {
         if constexpr (UpTerms == 2) {
             if (t % 256 == 0) {
                 cutlass_pair::launch<k,256,64,64,32,128,3,8,3,2>(g, u, stream);
@@ -238,7 +238,7 @@ void launch_cutlass_g4_pair(const Tensor& x, const Weight& w, Tensor& y,
         steps, nullptr, scales, nullptr, n, t, kc};
     const cutlass_pair::PackedProduct u{up_activation, up_codes, up_steps, up_ratios,
         up_scales, static_cast<bf*>(y.data), n, t, kc};
-    if (gate.schedule == SignedProductSchedule::Rtx4090) {
+    if (gate.schedule == SignedProductSchedule::WideTiles) {
         if constexpr (UpTerms == 1) {
             if (t % 256 == 0) {
                 cutlass_pair::launch<k,256,64,64,32,128,3,8,1,1,1,false,true>(g, u, stream);
@@ -261,7 +261,7 @@ void launch_cutlass_g4_pair(const Tensor& x, const Weight& w, Tensor& y,
 
 } // namespace products
 
-SignedProductSchedule select_signed_product_schedule(int capability, std::string_view name,
+SignedProductSchedule select_signed_product_schedule(const DeviceCapabilities& device,
                                                        std::string_view requested) {
 #if SHIFTER_NATIVE_HAS_CUTLASS_PRODUCTS
     constexpr bool cutlass_available = true;
@@ -269,7 +269,7 @@ SignedProductSchedule select_signed_product_schedule(int capability, std::string
     constexpr bool cutlass_available = false;
 #endif
     return signed_product_schedule_for(
-        cutlass_available, capability, name, requested, SHIFTER_NATIVE_HAS_E0M3);
+        cutlass_available, device.capability, requested, SHIFTER_NATIVE_HAS_E0M3);
 }
 
 bool supports_signed_products(int columns) {
@@ -438,13 +438,13 @@ bool run_paired_signed_products(const Tensor& x, const Weight& w, Tensor& y,
     }
     PairedProductDescriptors desc{};
     const auto activation_map = [&](unsigned char* data, const char* label) {
-        return nvfp4_make_tma_2d(data, CU_TENSOR_MAP_DATA_TYPE_UINT8, kt / 2, t, kt / 2,
-                                 64, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_64B, label);
+        return make_tma_2d(data, CU_TENSOR_MAP_DATA_TYPE_UINT8, kt / 2, t, kt / 2,
+                           64, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_64B, label);
     };
     const auto weight_map = [&](void* data, int stride, const char* label) {
-        return nvfp4_make_tma_2d(data, CU_TENSOR_MAP_DATA_TYPE_UINT8, stride, n, stride, 64,
-                                 Schedule::kBlockRows / 2, CU_TENSOR_MAP_SWIZZLE_64B,
-                                 label, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+        return make_tma_2d(data, CU_TENSOR_MAP_DATA_TYPE_UINT8, stride, n, stride, 64,
+                           Schedule::kBlockRows / 2, CU_TENSOR_MAP_SWIZZLE_64B,
+                           label, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
     };
     const auto main_bytes = std::size_t(n) * k / 2;
     auto* gate_codes = static_cast<unsigned char*>(gate.codes);

@@ -63,7 +63,7 @@ class CudaExecution:
         self.vocabulary=self.program.public_vocabulary
         self.device_scores=True
         from shifter.processing.cuda.scores import NativeScorePool
-        self._score_pool = NativeScorePool(c['device'], program.cuda_stream, self.vocabulary)
+        self._score_pool = NativeScorePool(c['device'], program.cuda_stream, self.vocabulary, getattr(program, '_allocation_budget', None))
         self.resources=SequenceResources(self.program,c['capacity'],self.context_size,c['batch_size'])
         self.resources._lock=self._lock
         if c.get('mtp_depth',0):
@@ -78,7 +78,7 @@ class CudaExecution:
 
     def create_sampler(self, policy):
         from shifter.processing.cuda.native_sampling import NativeGenerationSampler
-        return NativeGenerationSampler(policy, self.cuda_graphs)
+        return NativeGenerationSampler(policy, self.cuda_graphs, getattr(self.program, "_allocation_budget", None))
 
     def tokenize(self,text):return self.tokenizer.encode(text,add_special_tokens=False).ids
     def detokenize(self,tokens):return self.tokenizer.decode(list(tokens),skip_special_tokens=False)

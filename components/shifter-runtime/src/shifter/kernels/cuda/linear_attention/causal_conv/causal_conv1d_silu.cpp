@@ -89,7 +89,10 @@ detail::CausalConvSplitGeometry require_split_geometry(const Tensor& x, const Te
     if (x.ne[0] == 5120 && out0.ne[0] == 1024 && out1.ne[0] == 1024 && out2.ne[0] == 3072) {
         return detail::CausalConvSplitGeometry::Rows1024x1024x3072;
     }
-    throw std::invalid_argument("causal_conv1d: split received an unregistered row profile");
+    if (out0.ne[0] <= 0 || out1.ne[0] <= 0 || out2.ne[0] <= 0 ||
+        std::int64_t(out0.ne[0]) + out1.ne[0] + out2.ne[0] != x.ne[0])
+        throw std::invalid_argument("causal_conv1d: split rows must partition the input rows");
+    return detail::CausalConvSplitGeometry::Generic;
 }
 
 // The prefill split route reads and writes __nv_bfloat162. The requirement is stated uniformly for
@@ -209,7 +212,11 @@ void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tenso
     require_x_shape(x);
     require_weight_shape(weight, x.ne[0]);
     require_state_shape(conv_state_in, x.ne[0]);
-    require_state_shape(conv_state_out, x.ne[0]);
+    if (conv_state_out.ne[2] > 1) {
+        if (x.ne[1] > 32 || conv_state_out.ne[2] != x.ne[1] || conv_state_in.data == conv_state_out.data)
+            throw std::invalid_argument("causal_conv1d: prefix output requires disjoint storage and a window of 2..32");
+        require_snapshot_state_shape(conv_state_out, x.ne[0], x.ne[1], 1);
+    } else require_state_shape(conv_state_out, x.ne[0]);
     const detail::CausalConvSplitGeometry geometry = require_split_geometry(x, out0, out1, out2);
 
     const std::int64_t n = common::operand::numel(x, "causal_conv1d");
@@ -231,7 +238,8 @@ void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tenso
     for (const auto& operand : operands) {
         common::operand::contiguous_nonnull(*operand.first, "causal_conv1d", operand.second,
                                             execution.device());
-        require_pair_aligned(*operand.first, operand.second);
+        if (geometry != detail::CausalConvSplitGeometry::Generic)
+            require_pair_aligned(*operand.first, operand.second);
     }
     require_state_alias_rule(conv_state_in, conv_state_out);
     require_split_nonoverlap(x, weight, conv_state_in, conv_state_out, out0, out1, out2);

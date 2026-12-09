@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
 #include "shifter/kernels/cuda/linear_attention/gated_delta_net/kernels/transition.cuh"
 
@@ -124,7 +125,20 @@ struct BatchUpdateAccess {
     }
 };
 
-template <bool NormalizeInputs>
+// Checkpoint each transition while keeping the live tile in registers.
+struct PrefixOutputs : OutputEffects {
+    template<bool NormalizeInputs>
+    __device__ static void publish_output(float (&state)[kDvPerWarp][kQkPerLane],
+                                          const DirectAccess& access,
+                                          const RecurrentCoordinates& coord, int token) {
+        OutputEffects::publish_output<NormalizeInputs>(state, access, coord, token);
+        auto* dest = access.state_write_base(coord) +
+                     std::int64_t(token) * access.heads.H_v * kStateDim * kStateDim;
+        store_state_tile(state, dest, coord);
+    }
+};
+
+template <bool NormalizeInputs, bool SavePrefixes = false>
 __global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
     recurrent_bf16_direct_kernel(const __nv_bfloat16* __restrict__ q,
                                  const __nv_bfloat16* __restrict__ k,
@@ -136,9 +150,15 @@ __global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
     const DirectAccess access{q, k, v, g, beta, state_read, state_write, out, heads, width, scale};
     const RecurrentCoordinates coord = access.coordinates();
     __align__(16) float state[kDvPerWarp][kQkPerLane];
+    // Launched as a programmatic dependent; a state copy or reset may precede it, so wait first.
+    pdl::wait_for_dependencies();
     load_state_tile(state, access.state_read_base(coord), coord);
-    run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, width);
-    store_state_tile(state, access.state_write_base(coord), coord);
+    if constexpr (SavePrefixes) {
+        run_recurrent_sequence<NormalizeInputs, PrefixOutputs>(state, access, coord, width);
+    } else {
+        run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, width);
+        store_state_tile(state, access.state_write_base(coord), coord);
+    }
 }
 
 template <bool NormalizeInputs>

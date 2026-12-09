@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Preserve exact FP32 software scaling at the base/correction boundary.
 #pragma once
-#include "shifter_quant/cuda/nvfp4_tma_primitives.cuh"
+#include "shifter_quant/cuda/e0m3_tma.cuh"
 namespace shifter_native::ops::detail {
 template <class Schedule, class Epilogue, class OutputPolicy, class Rows, int Terms>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void folded_g8_product_kernel(
-    const __grid_constant__ Nvfp4A4TmaDescriptors descriptors, float alpha,
+    const __grid_constant__ E0m3TmaDescriptors descriptors, float alpha,
     const __grid_constant__ Epilogue epilogue, const __grid_constant__ OutputPolicy output,
     int token_count, int output_rows, int input_rows, int token_offset, const float* software_scales, int group, int main_k_unused, const float* weight_scales,const float* group_scales,int activation_group) {
     constexpr int main_k=Schedule::kMainK;
@@ -17,10 +17,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void folded_g8_
 
     extern __shared__ __align__(128) unsigned char shared_bytes[];
     auto& shared =
-        *reinterpret_cast<Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>*>(shared_bytes);
+        *reinterpret_cast<E0m3TmaSharedStorage<Schedule, Rows, Epilogue>*>(shared_bytes);
     int block_x = 0;
     int block_y = 0;
-    nvfp4_tma_raster_blocks(block_x, block_y);
+    tma_raster_blocks(block_x, block_y);
     const int token_begin = token_offset + block_y * Schedule::kBlockTokens;
     const int row_begin   = block_x * loaded_rows;
 
@@ -136,7 +136,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void folded_g8_
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_m][0], a_fragments[mma_m][1], a_fragments[mma_m][2],
@@ -207,7 +207,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void folded_g8_
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_m][0], a_fragments[mma_m][1], a_fragments[mma_m][2],

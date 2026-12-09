@@ -81,11 +81,6 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
     if (out->config.mtp) {
         out->weights.mtp = loading::bind_mtp(bindings, text, out->weights.text);
     }
-    if (out->config.draft) {
-        out->weights.draft =
-            loading::bind_draft(bindings, *out->config.draft, text, out->weights.text,
-                                std::string(options.speculative_component()));
-    }
     if (options.proposal_enabled()) {
         const auto& proposal = reader.directory().component("text").proposal;
         if (!proposal) {
@@ -93,27 +88,13 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
         }
         out->weights.proposal = loading::bind_proposal(bindings, *proposal, text, options,
                                                        out->resources.text.public_token_count);
-        if (out->config.draft && out->config.draft->dflash2) {
-            const auto domain =
-                proposal->indexed ? proposal->rows : out->resources.text.public_token_count;
-            if (out->config.draft->dflash2->selector_top_k > domain) {
-                throw artifact::ArtifactError(
-                    "proposal domain is smaller than DFlash2 selector_top_k");
-            }
-        }
         if (out->weights.mtp) { out->weights.mtp->output_head = out->weights.proposal->head; }
-        if (out->weights.draft) { out->weights.draft->output_head = out->weights.proposal->head; }
     }
     out->weights.text.output_head_use =
         bindings.use(out->weights.text.output_head, "text/final_hidden");
     if (out->weights.mtp) {
         out->weights.mtp->output_head_use =
             bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
-    }
-    if (out->weights.draft) {
-        out->weights.draft->output_head_use =
-            bindings.use(out->weights.draft->output_head,
-                         std::string(options.speculative_component()) + "/final_hidden");
     }
     for (const auto& [role, mode] : limits) {
         auto parameter = std::find_if(bindings.weights.begin(), bindings.weights.end(),

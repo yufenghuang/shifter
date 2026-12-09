@@ -23,7 +23,7 @@ def blackwell_members(wheel, metadata_path):
     if declaration.get("cuda_architectures") not in (["120a"], ["120a-real"]):
         raise ValueError("Blackwell backend requires a dedicated SM120a build")
     features = declaration.get("features", {})
-    if not all(features.get(name) is True for name in ("tma", "fp8_mma", "e0m3")):
+    if not all(features.get(name) is True for name in ("tma", "e0m3")):
         raise ValueError("Blackwell backend is missing optimized CUDA features")
     names = set(wheel.namelist())
     bindings = {name for name in names if name.startswith(BLACKWELL_DIR + "_cuda.") and name.endswith(".so")}
@@ -66,6 +66,9 @@ def check_wheel(path: Path, *, cuda: bool, blackwell: bool = False, runtime_only
             "shifter_quant/_binding.py",
             "shifter_quant/include/shifter_quant/shifter_quant.h",
             info + "licenses/LICENSE",
+            info + "licenses/THIRD_PARTY_NOTICES",
+            info + "licenses/components/shifter-runtime/third_party/attribution/basalt-LICENSE",
+            info + "licenses/components/shifter-runtime/third_party/attribution/strata-LICENSE",
             info + "licenses/components/shifter-runtime/NOTICE",
             info + "licenses/components/shifter-quant/NOTICE",
             info + "licenses/components/shifter-runtime/third_party/attribution/native-cuda-LICENSE",

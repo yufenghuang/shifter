@@ -1,7 +1,9 @@
 #pragma once
 #include "shifter/kernels/cuda/common/quant/channel_bf16.cuh"
 #include "shifter/kernels/cuda/linear/pquant/a8.cuh"
-#include "shifter/kernels/cuda/linear/kernels/q4/q4_a16_mma.cuh"
+#include "shifter/kernels/cuda/common/cuda/pipeline.cuh"
+#include "shifter/kernels/cuda/common/cuda/mma.cuh"
+#include "shifter/kernels/cuda/linear/pquant/native_g64_schedule.cuh"
 namespace shifter_native::ops::detail {
 // clang-format off
 template <class Schedule, bool Full, class Output, class Epilogue>
@@ -33,10 +35,10 @@ void g16_native_q4_mma_kernel(
     __shared__ __align__(16) __nv_bfloat16 As[BM * BK];
     __shared__ __align__(16) __nv_bfloat16 Bs[BS][BN * BK];
     __shared__ __align__(16)
-        std::uint8_t Cr[S][BM * GPB * common::Q4RowSplitStorage::kCodeBytesPerGroup];
+        std::uint8_t Cr[S][BM * GPB * Int4G64Storage::kCodeBytesPerGroup];
     __shared__ __align__(16) std::uint8_t Sr[S][BM * GPB * SB];
 
-    const int groups_per_row = padded_k / common::Q4RowSplitStorage::kGroupK;
+    const int groups_per_row = padded_k / Int4G64Storage::kGroupK;
     const int tid            = static_cast<int>(threadIdx.x);
     const int warp           = tid >> 5;
     const int lane           = tid & 31;
@@ -78,7 +80,7 @@ void g16_native_q4_mma_kernel(
             const int k8        = item - local_col * (BK / 8);
             const int kk        = k0 + k8 * 8;
             const int col       = col0 + local_col;
-            auto* dst = &Bs[stage][local_col * BK + q4_mma_swizzle_k64(local_col, k8 * 8)];
+            auto* dst = &Bs[stage][local_col * BK + int4_mma_swizzle_k64(local_col, k8 * 8)];
             if constexpr (kFull) {
                 common::cp_async<16, Schedule::kActivationCache>(
                     dst, &x[static_cast<std::int64_t>(col) * k + kk]);
@@ -94,7 +96,7 @@ void g16_native_q4_mma_kernel(
     };
 
     auto stage_quant = [&](int stage, int k_tile) {
-        const int group0 = (k_tile * BK) / common::Q4RowSplitStorage::kGroupK;
+        const int group0 = (k_tile * BK) / Int4G64Storage::kGroupK;
 #pragma unroll 1
         for (int item = tid; item < BM * GPB * 2; item += Schedule::kThreads) {
             const int row_group = item >> 1;
@@ -103,19 +105,19 @@ void g16_native_q4_mma_kernel(
             const int group     = row_group - local_row * GPB;
             const int row       = row0 + local_row;
             auto* dst =
-                &Cr[stage][row_group * common::Q4RowSplitStorage::kCodeBytesPerGroup + half * 16];
+                &Cr[stage][row_group * Int4G64Storage::kCodeBytesPerGroup + half * 16];
             if constexpr (kFull) {
                 const std::int64_t group_index =
                     static_cast<std::int64_t>(row) * groups_per_row + group0 + group;
                 common::cp_async<16, Schedule::kWeightCache>(
-                    dst, &codes[group_index * common::Q4RowSplitStorage::kCodeBytesPerGroup +
+                    dst, &codes[group_index * Int4G64Storage::kCodeBytesPerGroup +
                                 half * 16]);
             } else {
                 if (row < rows) {
                     const std::int64_t group_index =
                         static_cast<std::int64_t>(row) * groups_per_row + group0 + group;
                     common::cp_async<16, Schedule::kWeightCache>(
-                        dst, &codes[group_index * common::Q4RowSplitStorage::kCodeBytesPerGroup +
+                        dst, &codes[group_index * Int4G64Storage::kCodeBytesPerGroup +
                                     half * 16]);
                 } else {
                     common::store_vec(dst, make_int4(0, 0, 0, 0));
@@ -133,55 +135,55 @@ void g16_native_q4_mma_kernel(
             if constexpr (kFull) {
                 const std::int64_t group_index =
                     static_cast<std::int64_t>(row) * groups_per_row + scale_group;
-                if constexpr (Schedule::kScaleLoadMode == Q4ScaleLoad::Pair32) {
+                if constexpr (Schedule::kScaleLoadMode == Int4ScaleLoad::Pair32) {
                     const int aligned_group = scale_group & ~1;
                     const std::int64_t aligned_index =
                         static_cast<std::int64_t>(row) * groups_per_row + aligned_group;
                     if (aligned_group + 1 < groups_per_row) {
                         common::cp_async<4>(
                             dst, &scales[aligned_index *
-                                         common::Q4RowSplitStorage::kScaleBytesPerGroup]);
+                                         Int4G64Storage::kScaleBytesPerGroup]);
                     } else {
                         *reinterpret_cast<std::uint16_t*>(dst) =
                             *reinterpret_cast<const std::uint16_t*>(
                                 &scales[group_index *
-                                        common::Q4RowSplitStorage::kScaleBytesPerGroup]);
+                                        Int4G64Storage::kScaleBytesPerGroup]);
                         *reinterpret_cast<std::uint16_t*>(dst + 2) = 0;
                     }
                 } else {
                     *reinterpret_cast<std::uint16_t*>(dst) =
                         *reinterpret_cast<const std::uint16_t*>(
-                            &scales[group_index * common::Q4RowSplitStorage::kScaleBytesPerGroup]);
+                            &scales[group_index * Int4G64Storage::kScaleBytesPerGroup]);
                 }
             } else {
                 if (row < rows) {
                     const std::int64_t group_index =
                         static_cast<std::int64_t>(row) * groups_per_row + scale_group;
-                    if constexpr (Schedule::kScaleLoadMode == Q4ScaleLoad::Pair32) {
+                    if constexpr (Schedule::kScaleLoadMode == Int4ScaleLoad::Pair32) {
                         const int aligned_group = scale_group & ~1;
                         const std::int64_t aligned_index =
                             static_cast<std::int64_t>(row) * groups_per_row + aligned_group;
                         if (aligned_group + 1 < groups_per_row) {
                             common::cp_async<4>(
                                 dst, &scales[aligned_index *
-                                             common::Q4RowSplitStorage::kScaleBytesPerGroup]);
+                                             Int4G64Storage::kScaleBytesPerGroup]);
                         } else {
                             *reinterpret_cast<std::uint16_t*>(dst) =
                                 *reinterpret_cast<const std::uint16_t*>(
                                     &scales[group_index *
-                                            common::Q4RowSplitStorage::kScaleBytesPerGroup]);
+                                            Int4G64Storage::kScaleBytesPerGroup]);
                             *reinterpret_cast<std::uint16_t*>(dst + 2) = 0;
                         }
                     } else {
                         *reinterpret_cast<std::uint16_t*>(dst) =
                             *reinterpret_cast<const std::uint16_t*>(
                                 &scales[group_index *
-                                        common::Q4RowSplitStorage::kScaleBytesPerGroup]);
+                                        Int4G64Storage::kScaleBytesPerGroup]);
                     }
                 } else {
                     dst[0] = 0;
                     dst[1] = 0;
-                    if constexpr (Schedule::kScaleLoadMode == Q4ScaleLoad::Pair32) {
+                    if constexpr (Schedule::kScaleLoadMode == Int4ScaleLoad::Pair32) {
                         dst[2] = 0;
                         dst[3] = 0;
                     }
@@ -199,9 +201,9 @@ void g16_native_q4_mma_kernel(
         const int scale_group=k_tile*GPB;
         for(int item=tid;item<BM*GPB*8;item+=Schedule::kThreads){
             const int local_row=item/(GPB*8),group=item/8%GPB,col=item%8*8,staged_group=local_row*GPB+group;
-            const auto* state=&Sr[stage][staged_group*SB+(Schedule::kScaleLoadMode==Q4ScaleLoad::Pair32?((scale_group+group)&1)*2:0)];
+            const auto* state=&Sr[stage][staged_group*SB+(Schedule::kScaleLoadMode==Int4ScaleLoad::Pair32?((scale_group+group)&1)*2:0)];
             const uint4 values=channel_g16_bf16_eight<4>(Cr[stage]+staged_group*32,state,0,col,64);
-            common::store_vec(&As[local_row*BK+q4_mma_swizzle_k64(local_row,group*64+col)],values);
+            common::store_vec(&As[local_row*BK+int4_mma_swizzle_k64(local_row,group*64+col)],values);
         }
     };
 
@@ -246,7 +248,7 @@ void g16_native_q4_mma_kernel(
                 const int col = k_step + a_col_offset;
                 common::ldmatrix_x4(
                     a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                    common::smem_addr(&As[row * BK + q4_mma_swizzle_k64(row, col)]));
+                    common::smem_addr(&As[row * BK + int4_mma_swizzle_k64(row, col)]));
             }
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
@@ -255,11 +257,11 @@ void g16_native_q4_mma_kernel(
                 common::ldmatrix_x2(
                     b_frag[ni][0], b_frag[ni][1],
                     common::smem_addr(
-                        &Bs[BS == 1 ? 0 : stage][row * BK + q4_mma_swizzle_k64(row, col)]));
+                        &Bs[BS == 1 ? 0 : stage][row * BK + int4_mma_swizzle_k64(row, col)]));
             }
         };
 
-        if constexpr (Schedule::kFragmentPipeline == Q4MmaFragmentPipeline::PingPong) {
+        if constexpr (Schedule::kFragmentPipeline == Int4MmaFragmentPipeline::PingPong) {
             unsigned a_frag[2][MT][4];
             unsigned b_frag[2][NT][2];
             load_fragments(0, a_frag[0], b_frag[0]);

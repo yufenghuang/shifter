@@ -47,12 +47,12 @@ int main() {
     preference.kernels["shi4_3p_gate_up"] = "shifter/kernels/cuda/shi4-3p-rtx5090-v1";
     validate_recipe_options(preference); // Applicability is checked during preparation.
     using namespace shifter_native::ops::detail;
-    if (!prefer_balanced_tiles(120, true, 4, 3, {}) ||
-         prefer_balanced_tiles(120, true, 8, 3, {}) ||
-         prefer_balanced_tiles(120, false, 4, 3, {}) ||
-         prefer_balanced_tiles(86, false, 4, 3, shi4_general) ||
-        !prefer_balanced_tiles(86, false, 4, 3, shi4_rtx5090_tiled) ||
-         prefer_balanced_tiles(120, true, 2, 3, shi4_rtx5090))
+    if (!prefer_balanced_tiles({120}, true, 4, 3, {}) ||
+         prefer_balanced_tiles({120}, true, 8, 3, {}) ||
+         prefer_balanced_tiles({120}, false, 4, 3, {}) ||
+         prefer_balanced_tiles({86}, false, 4, 3, shi4_general) ||
+        !prefer_balanced_tiles({86}, false, 4, 3, shi4_three_plane_tiled) ||
+         prefer_balanced_tiles({120}, true, 2, 3, shi4_three_plane))
         throw std::runtime_error("packed layout selection ignored device, width or preference");
     static_assert(prefer_append_shift_tiles(1, 2));
     static_assert(prefer_append_shift_tiles(2, 3));
@@ -65,30 +65,24 @@ int main() {
     static_assert(direct_packed_verifier_width(3) && direct_packed_verifier_width(8));
     static_assert(!direct_packed_verifier_width(2) && !direct_packed_verifier_width(9));
     using shifter_native::SignedProductSchedule;
-    static_assert(signed_product_schedule_for(true, 89, "NVIDIA GeForce RTX 4090", {}) ==
-                  SignedProductSchedule::Rtx4090);
-    static_assert(signed_product_schedule_for(true, 86, "NVIDIA GeForce RTX 3090", {}) ==
+    static_assert(signed_product_schedule_for(true, 89, {}) ==
+                  SignedProductSchedule::WideTiles);
+    static_assert(signed_product_schedule_for(true, 86, {}) ==
                   SignedProductSchedule::CutlassSm8x);
-    static_assert(signed_product_schedule_for(true, 86, "NVIDIA RTX A6000", {}) ==
+    static_assert(signed_product_schedule_for(true, 86, signed_product_wide_tiles) ==
                   SignedProductSchedule::CutlassSm8x);
-    static_assert(signed_product_schedule_for(true, 89, "Other Ada GPU", {}) ==
-                  SignedProductSchedule::CutlassSm8x);
-    static_assert(signed_product_schedule_for(true, 86, "NVIDIA RTX A6000", signed_product_rtx4090) ==
-                  SignedProductSchedule::CutlassSm8x);
-    static_assert(signed_product_schedule_for(true, 86, "NVIDIA RTX A6000", signed_product_general) ==
+    static_assert(signed_product_schedule_for(true, 86, signed_product_general) ==
                   SignedProductSchedule::General);
-    static_assert(signed_product_schedule_for(false, 89, "NVIDIA GeForce RTX 4090", {}) ==
+    static_assert(signed_product_schedule_for(false, 89, {}) ==
                   SignedProductSchedule::General);
-    static_assert(signed_product_schedule_for(true, 120, "NVIDIA GeForce RTX 5090", {}) ==
+    static_assert(signed_product_schedule_for(true, 120, {}) ==
                   SignedProductSchedule::General);
-    static_assert(signed_product_schedule_for(false, 120, "NVIDIA GeForce RTX 5080", signed_product_e0m3, true) ==
+    static_assert(signed_product_schedule_for(false, 120, signed_product_e0m3, true) ==
                   SignedProductSchedule::E0M3);
-    static_assert(signed_product_schedule_for(false, 120, "NVIDIA RTX PRO 6000 Blackwell", signed_product_e0m3, true) ==
-                  SignedProductSchedule::E0M3);
-    static_assert(signed_product_schedule_for(false, 120, {}, signed_product_e0m3) == SignedProductSchedule::General);
+    static_assert(signed_product_schedule_for(false, 120, signed_product_e0m3) == SignedProductSchedule::General);
     static_assert([] {
         for (int capability : {89, 100, 103, 110, 121}) {
-            if (signed_product_schedule_for(true, capability, {}, signed_product_e0m3, true) !=
+            if (signed_product_schedule_for(true, capability, signed_product_e0m3, true) !=
                 SignedProductSchedule::General)
                 return false;
         }

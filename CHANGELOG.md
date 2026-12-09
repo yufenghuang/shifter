@@ -1,5 +1,13 @@
 # Shifter changelog
 
+## 0.2.0
+
+- Add Qwen4-35B-A3B serving with SQ and SIQ quantization and MTP decoding.
+- Select a quantized GGUF directly from a Hugging Face repository.
+- Support memory limits and RAM or file-backed offloading for larger models.
+- Improve inference across NVIDIA Ampere, Ada, and Blackwell GPUs.
+- Add llama.cpp-compatible spellings for MTP options.
+
 ## 0.1.0
 
 Shifter runs SQ and SHI quantized language models on local NVIDIA GPUs and

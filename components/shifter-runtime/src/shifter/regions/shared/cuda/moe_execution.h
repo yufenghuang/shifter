@@ -9,7 +9,6 @@ struct Parameters {
     Weight control;
     ops::SwiGLUWeights shared;
     ExpertBankId bank;
-    ops::ExpertActivationDivisors activation_divisors;
     ExpertBankDeviceView resident;
     ops::ExpertSubset subset;
 };

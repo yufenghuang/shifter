@@ -106,6 +106,11 @@ class _StoreOnce(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+class _SpecType(_StoreOnce):
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, "mtp" if values == "draft-mtp" else values, option_string)
+
+
 class _StoreTrueOnce(_StoreOnce):
     def __init__(self, option_strings, dest, **kwargs):
         super().__init__(option_strings, dest, nargs=0, **kwargs)
@@ -140,6 +145,12 @@ def _direct_profile(args):
     }
     fields = {group: {key: values[flag] for flag, key in mapping.items() if flag in values}
               for group, mapping in groups.items()}
+    memory = {name: values[name] for name in ("vram_limit_gib", "ram_limit_gib", "ssd_offload") if name in values}
+    backing = {resource: values[resource + "_backing"] for resource in ("experts", "kv", "engram", "mtp_experts")
+               if resource + "_backing" in values}
+    if backing:
+        memory["backing"] = backing
+    fields["memory"] = memory
     if "no_chunked_prefill" in values:
         fields["scheduling"]["chunked_prefill"] = False
     fields.update({name: values[name] for name in
@@ -159,7 +170,7 @@ def _launch_configuration(args):
     if "model" in values and "model_option" in values:
         raise ValueError("positional model and --model are mutually exclusive")
     if "profiles" in values:
-        extras = values.keys() - {"command", "run", "profiles", *_SERVER_FLAGS}
+        extras = values.keys() - {"command", "run", "profiles", "export_profile", *_SERVER_FLAGS}
         if extras:
             names = ", ".join(sorted({"model": "positional model", "model_option": "--model",
                                       "max_tokens": "--max-output-tokens"}.get(
@@ -170,6 +181,8 @@ def _launch_configuration(args):
         if "model" not in values and "model_option" not in values:
             raise ValueError("serve requires a model path, Hugging Face repository ID, or --profile")
         profiles = [_direct_profile(args)]
+    if "export_profile" in values and len(profiles) != 1:
+        raise ValueError("--export-profile requires a single profile")
     settings = merge_server_settings(profiles, {name: values[name] for name in _SERVER_FLAGS
                                                 if name in values})
     if settings.trust_remote_code:
@@ -207,6 +220,34 @@ def _serve(args):
         elif model is not None:
             profiles[0].model = Path(model).expanduser()
         service = prepare_profiles(profiles, startup=startup, resolved_model=hub)
+        if path := getattr(args, "export_profile", None):
+            try:
+                profile = profiles[0]
+                export = profile.model_dump(mode="json", exclude_unset=True, exclude={"server"})
+                export["model"] = str(profile.model.resolve())
+                records = service.models()
+                export["expected_bindings"] = {
+                    row["id"]: row["pquant"].get("bindings", {}) for row in records
+                }
+                from shifter.weights.identity import artifact_identity
+
+                placement = records[0]["pquant"].get("placement", {})
+                effective = placement.get("resolved_placements", {})
+                export["prepared_deployment"] = {
+                    "version": 1,
+                    "artifact_identity": artifact_identity(profile.model),
+                    "placements": {row["resource"]: row["binding"] for row in placement.get("placements", [])
+                                   if row["binding"] != "automatic"} if effective else {},
+                    "resolved_placements": effective,
+                    "caches": placement.get("caches", {}) if effective else {},
+                    "cache_targets": placement.get("cache_targets", {}) if effective else {},
+                }
+                with path.open("x", encoding="utf-8") as destination:
+                    json.dump(export, destination, indent=2)
+                    destination.write("\n")
+            except BaseException:
+                service.close()
+                raise
         serve(service, settings, startup=startup, console=console)
     return 0
 
@@ -257,6 +298,7 @@ def parser(prog="shifter"):
     servep.add_argument("--served-model-name",
                         help="API model ID (defaults to the supplied repository ID or local path)")
     servep.add_argument("--profile", dest="profiles", nargs="+")
+    servep.add_argument("--export-profile", type=Path, help="write a replayable profile with prepared bindings")
     servep.add_argument("--recipe")
     servep.add_argument("--recipe-revision", help=argparse.SUPPRESS)
     servep.add_argument("--logical-model-prefix")
@@ -287,12 +329,22 @@ def parser(prog="shifter"):
     servep.add_argument("--recurrent-checkpoint-boundaries", type=json.loads, help=argparse.SUPPRESS)
     servep.add_argument("--speculative", metavar="{mtp,none}",
                         help="use MTP when the checkpoint supports it (default), or disable it with none")
-    servep.add_argument("--speculative-tokens", type=int, help="MTP draft depth (default: 3)")
+    servep.add_argument("--spec-type", dest="speculative", action=_SpecType, choices=("draft-mtp", "none"),
+                        help="speculative method (llama.cpp spelling)")
+    servep.add_argument("--speculative-tokens", "--spec-draft-n-max", dest="speculative_tokens",
+                        type=int, help="maximum MTP draft depth (default: 3)")
     servep.add_argument("--mtp-draft-head",
                         help="auto (default, use the GGUF declaration or LM head), full (reuse the LM head), "
                              "SQx-GyAmSn or INTx-Hy (default H512)")
     servep.add_argument("--mtp-draft-arithmetic", choices=("int8", "bf16"),
                         help="arithmetic for a generated MTP proposal head (default: int8)")
+    servep.add_argument("--vram-limit-gib", type=int)
+    servep.add_argument("--ram-limit-gib", type=int)
+    servep.add_argument("--ssd-offload", action="store_true")
+    servep.add_argument("--experts-backing", choices=("auto", "device", "ram", "file"))
+    servep.add_argument("--kv-backing", choices=("auto", "device", "ram"))
+    servep.add_argument("--engram-backing", choices=("auto", "ram", "file"))
+    servep.add_argument("--mtp-experts-backing", choices=("auto", "device", "ram"))
     servep.add_argument("--temperature", type=float)
     servep.add_argument("--top-k", type=int)
     servep.add_argument("--top-p", type=float)

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "shifter/kernels/cuda/linear/kernels/nvfp4/nvfp4_a4_tma.cuh"
+#include "shifter/kernels/cuda/linear/kernels/e0m3/e0m3_tma.cuh"
 #include "shifter/kernels/cuda/linear/pquant/balanced_tile.cuh"
 
 namespace shifter_native::ops::detail {
 
-struct ShiTmaDescriptors : Nvfp4A4TmaDescriptors {
+struct ShiTmaDescriptors : E0m3TmaDescriptors {
     bool tiled_base = false;
 };
 
@@ -19,8 +19,8 @@ inline CUtensorMap shi_weight_tma(const unsigned char* weights, int columns, int
     constexpr auto promotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
     auto* address = const_cast<unsigned char*>(weights);
     if (!tiled)
-        return nvfp4_make_tma_2d(address, CU_TENSOR_MAP_DATA_TYPE_UINT8, columns / 2, rows,
-                                columns / 2, tile_row_bytes, block_rows, swizzle, label, promotion);
+        return make_tma_2d(address, CU_TENSOR_MAP_DATA_TYPE_UINT8, columns / 2, rows,
+                           columns / 2, tile_row_bytes, block_rows, swizzle, label, promotion);
 
     if (columns % tile_columns || rows % tile_rows || block_rows % tile_rows)
         throw std::invalid_argument("SHI tiled base geometry does not fit the TMA descriptor");
@@ -33,7 +33,7 @@ inline CUtensorMap shi_weight_tma(const unsigned char* weights, int columns, int
                                  static_cast<std::uint32_t>(block_rows / tile_rows)};
     const std::uint32_t steps[] = {1, 1, 1, 1};
     CUtensorMap map{};
-    nvfp4_check_driver(cuTensorMapEncodeTiled(
+    check_cu_result(cuTensorMapEncodeTiled(
         &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 4, address, dimensions, strides, box, steps,
         CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, promotion, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE), label);
     return map;

@@ -8,22 +8,12 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace shifter_native::ops {
 namespace {
 namespace kernels = detail::embedding;
-
-std::int32_t align_up_i32(std::int32_t x, std::int32_t m) {
-    const std::int64_t y =
-        common::round_up(static_cast<std::int64_t>(x), static_cast<std::int64_t>(m));
-    if (y > std::numeric_limits<std::int32_t>::max()) {
-        throw std::overflow_error("embedding: padded shape overflows int32");
-    }
-    return static_cast<std::int32_t>(y);
-}
 
 void require_ids_shape(const Tensor& ids) {
     if (ids.ne[1] != 1 || ids.ne[2] != 1 || ids.ne[3] != 1) {

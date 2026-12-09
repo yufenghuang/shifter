@@ -1,6 +1,5 @@
 """Grouped expert tiles preserve protected integer products and channel domains."""
 import importlib.util
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +11,7 @@ native=pytest.importorskip('shifter._cuda')
 pytestmark=pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA required')
 
 @pytest.fixture(scope='module')
-def probe(tmp_path_factory, quant_cuda_include):
+def probe(tmp_path_factory, quant_cuda_include, native_platform_include):
     if not native.device_capabilities(0)['compatible']:
         pytest.skip('compatible native build required')
     from torch.utils.cpp_extension import CUDA_HOME
@@ -27,12 +26,8 @@ def probe(tmp_path_factory, quant_cuda_include):
     architecture = f'{major}{minor}'
     if any(target.split('-')[0] == architecture + 'a' for target in targets):
         architecture += 'a'
-    build_dir = os.environ.get('SHIFTER_NATIVE_BUILD_DIR')
-    generated = []
-    if build_dir:
-        generated = ['-I'+str(Path(build_dir)/'cuda/generated')]
     subprocess.run([str(Path(CUDA_HOME)/'bin/nvcc'),'-O3','-std=c++20',f'-arch=sm_{architecture}','-shared','-Xcompiler=-fPIC',
-        *generated,'-I'+str(root/'src'),quant_cuda_include,*includes,str(root/'tests/native/moe_projection_probe.cu'),
+        native_platform_include,'-I'+str(root/'src'),quant_cuda_include,*includes,str(root/'tests/native/moe_projection_probe.cu'),
         '-L'+str(library),'-lshifter_native_core','-lshifter_native_ops','-Xlinker=-rpath,'+str(library),'-o',str(output)],check=True,capture_output=True,text=True)
     spec=importlib.util.spec_from_file_location('_moe_projection_probe',output)
     result=importlib.util.module_from_spec(spec);spec.loader.exec_module(result)

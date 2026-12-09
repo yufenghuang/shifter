@@ -8,8 +8,6 @@ namespace shifter_native::ops::detail {
 using LinearPairLaunch = void (*)(const Tensor&, const Weight&, const Weight&, Tensor&, Tensor&,
                                   cudaStream_t);
 
-LinearPairLaunch select_q8_pair_n1024_k2048(int tokens);
-LinearPairLaunch select_q8_pair_n1024_k5120(int tokens);
 LinearPairLaunch select_linear_pair(int k, int tokens);
 void launch_bf16_pair(const Tensor&, const Tensor&, const Weight&, const Weight&, Tensor&, Tensor&,
                       cudaStream_t);

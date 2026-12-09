@@ -122,7 +122,7 @@ class Completion:
 class InferenceService:
     """Own loaded executions, virtual bindings, lifecycle and public counters."""
 
-    def __init__(self, deployments: Iterable[ModelDeployment], *, resources=(), owners=()):
+    def __init__(self, deployments: Iterable[ModelDeployment], *, resources=(), owners=(), placements=None, bindings=None):
         rows = tuple(deployments)
         if not rows:
             raise ValueError("at least one model deployment is required")
@@ -133,6 +133,9 @@ class InferenceService:
             raise ValueError("every deployment requires a prepared model processor")
         self.resources = list(resources)
         self.owners = list(owners)
+        # The engine's structured placement record per model: resource, binding, reason, bytes.
+        self.placements = dict(placements or {})
+        self.bindings = dict(bindings or {})
         self.run_id = "run-" + uuid.uuid4().hex
         self.started = time.monotonic()
         self.created = int(time.time())
@@ -183,11 +186,16 @@ class InferenceService:
             inspect_health = getattr(row.execution, "health", None)
             health = inspect_health() if callable(inspect_health) else {"status": "ready"}
             model_status = self.status if health.get("status") == "ready" else health["status"]
+            observe = getattr(row.execution, "observed_bindings", None)
+            observed = observe() if callable(observe) and model_status == "ok" else []
             result.append(dict(id=row.id, object="model", created=self.created, owned_by="pquant",
                 pquant=dict(logical_model=row.logical_model, physical_model=row.physical_model,
                     recipe=dict(id=row.recipe_id), status=model_status, health=health,
                     context_size=row.context_size,
-                    defaults=dict(row.defaults), locked_fields=sorted(row.locks), capabilities=caps)))
+                    defaults=dict(row.defaults), locked_fields=sorted(row.locks), capabilities=caps,
+                    **({"placement": self.placements[row.id]} if row.id in self.placements else {}),
+                    **({"binding_observations": observed} if observed else {}),
+                    **({"bindings": self.bindings[row.id]} if row.id in self.bindings else {}))))
         return result
 
     def _tokenize(self, row, prompt, *, chat=False, messages=None, options=None):

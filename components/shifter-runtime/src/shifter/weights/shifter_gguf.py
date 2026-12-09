@@ -19,8 +19,16 @@ DENSE_TYPES = {
 }
 TYPE_BITS = {SQ_TYPE_IDS[4]: 4, SQ_TYPE_IDS[5]: 5, CHANNEL_INT8_TYPE_ID: 8}
 GROUP_TYPES = {4: 0x7f010004, 5: 0x7f010005, 6: 0x7f010006, 8: 0x7f010008}
+# Groupwise FP16-scale integer codecs lie outside Shifter's tensor types. They stay recognized so
+# that an artifact carrying them is told to convert offline instead of being misread.
+GROUPED_CODECS = frozenset(f"int{b}-g{32 if b == 8 else 64}-fp16-v1" for b in GROUP_TYPES)
 REQUIRED_FEATURES = ("channel-scales-v1", "signed-h512-v1", "row-domains-v1")
 
+
+
+def groupwise_conversion_error(name, codec):
+    return ValueError(f"groupwise integer weights require offline conversion before serving: "
+                      f"{name} ({codec})")
 
 
 def read_json_object(value):

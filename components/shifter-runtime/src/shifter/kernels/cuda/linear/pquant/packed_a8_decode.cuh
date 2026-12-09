@@ -7,9 +7,9 @@
 #include "shifter/kernels/cuda/linear/pquant/a8.h"
 #include "shifter/kernels/cuda/linear/pquant/packed_channel.cuh"
 #include "shifter/kernels/cuda/linear/pquant/products/products.h"
+#include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/platform.h"
 
-#include <string_view>
 #include <type_traits>
 
 namespace shifter_native::ops::detail {
@@ -58,9 +58,11 @@ bool launch_packed_a8_decode_mma(PquantOperands p, PquantA8Workspace a, PquantDo
         for (int domain = 1; domain < domains.count; ++domain)
             if (domains.begin[domain] % Rows) return false;
 
-        if constexpr (std::string_view{SHIFTER_NATIVE_COMPILED_ARCHITECTURE} == "89" &&
+        if constexpr (SHIFTER_NATIVE_HAS_SM8X_TARGET &&
                       std::is_same_v<Epilogue, LinearResidualAddEpilogue>) {
-            if (p.tokens == 4 && output_rows <= 8192) {
+            if (p.tokens == 4 && output_rows <= 8192 &&
+                (p.k == 6144 || (p.k == 17408 && p.balanced_tiled)) &&
+                current_cuda_capability() == 89) {
                 if (p.k == 6144) {
                     constexpr int ShortWarps = 8;
                     packed_a8_decode_mma<ShortWarps, false><<<output_rows / Rows, ShortWarps * 32, 0, stream>>>(
@@ -77,16 +79,23 @@ bool launch_packed_a8_decode_mma(PquantOperands p, PquantA8Workspace a, PquantDo
             }
         }
 
-        constexpr std::string_view architecture{SHIFTER_NATIVE_COMPILED_ARCHITECTURE};
-        if constexpr ((architecture == "86" || architecture == "89") && !Paired &&
+        if constexpr (SHIFTER_NATIVE_HAS_SM8X_TARGET && !Paired &&
                       std::is_same_v<Epilogue, LinearIdentityEpilogue>) {
             // Select the five-bit decoder before contraction on wide output matrices.
             // SM89 benefits from a larger split-K block. SM86 retains the base size.
             if (p.tokens == 4 && p.k == 5120 && output_rows >= 131072) {
-                constexpr int WideWarps = architecture == "89" ? 20 : Warps;
-                packed_a8_decode_mma<WideWarps, false, 1, true><<<output_rows / Rows, WideWarps * 32, 0, stream>>>(
-                    p, a, domains, out, ep);
-                return true;
+                const auto capability = current_cuda_capability();
+                if (capability == 89) {
+                    constexpr int WideWarps = 20;
+                    packed_a8_decode_mma<WideWarps, false, 1, true><<<output_rows / Rows, WideWarps * 32, 0, stream>>>(
+                        p, a, domains, out, ep);
+                    return true;
+                }
+                if (capability == 86) {
+                    packed_a8_decode_mma<Warps, false, 1, true><<<output_rows / Rows, Warps * 32, 0, stream>>>(
+                        p, a, domains, out, ep);
+                    return true;
+                }
             }
         }
 

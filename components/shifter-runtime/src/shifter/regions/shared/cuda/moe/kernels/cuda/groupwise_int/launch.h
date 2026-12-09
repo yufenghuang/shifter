@@ -5,7 +5,7 @@
 namespace shifter_native::ops::detail::moe_cuda::groupwise_int {
 
 bool prepare_expert_tiles(ExpertMatrixDeviceView&, int count, int rows, int columns,
-                          cudaStream_t);
+                          CudaExecutionView);
 
 
 inline constexpr int channel_group_columns(int tokens) { return tokens < 1024 ? 32 : 64; }
@@ -78,6 +78,8 @@ struct ExpertStorage {
     GroupedStorage groups;
 };
 
+void launch_group_narrow(const ExpertRoutes& routes, int columns, const GroupedStorage& storage,
+                         CudaExecutionView execution);
 void launch_group_count(const ExpertRoutes& routes, ExpertSubset subset,
                         const GroupedStorage& storage, CudaExecutionView execution);
 void launch_group_scan(const ExpertRoutes& routes, const GroupedPlan& plan,

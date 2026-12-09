@@ -82,8 +82,13 @@ void prefill_down(int tile_tokens, bool tiled, py::dict pointers, int tokens, st
     bank.format = QType::PQ_INT5_G8_A1S1_BF16;
 
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-    if (tiled && !prepare_expert_tiles(bank, 1, rows, columns, cuda_stream))
-        throw std::runtime_error("could not prepare the expert weight tiles");
+    if (tiled) {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        DeviceContext context(device);
+        if (!prepare_expert_tiles(bank, 1, rows, columns, context.execution_view(cuda_stream)))
+            throw std::runtime_error("could not prepare the expert weight tiles");
+    }
 
     GroupedStorage groups{};
     groups.offsets = ptr.template operator()<int>("offsets");

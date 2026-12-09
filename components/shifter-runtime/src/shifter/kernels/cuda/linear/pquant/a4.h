@@ -45,7 +45,7 @@ void shi4_static_projection(const Tensor&,const Weight&,Tensor&,MemoryArena&,cud
 }
 
 namespace shifter_native::ops::detail {
-bool shi4_rtx5090_3p_operands(const Weight&, int operation);
+bool shi4_three_plane_operands(const Weight&, int operation);
 std::size_t shi4_three_workspace_bytes(int,int,int);
 void shi4_three_projection(const Tensor&,const Weight&,Tensor&,MemoryArena&,cudaStream_t,int);
 }

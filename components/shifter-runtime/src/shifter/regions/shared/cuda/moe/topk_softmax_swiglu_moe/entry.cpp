@@ -1,3 +1,4 @@
+#include "shifter/regions/shared/cuda/expert_slots.h"
 #include "shifter/recipes/types/cuda/native/core/nvtx.h"
 #include "shifter/native/include/shifter_native/ops/moe.h"
 #include "shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/workspace.h"
@@ -36,8 +37,7 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, const Moe
         return out;
     }
     out.experts = plan.integer.grouped
-                      ? integer::allocate_grouped(arena, tokens, plan.integer.group, true,
-                                                  p.ffn.gate_up_type == QType::Q8_G32_FP16)
+                      ? integer::allocate_grouped(arena, tokens, plan.integer.group, true)
                       : integer::allocate_token(arena, tokens, true, true,
                                                 plan.integer.token.channel, expert_reuse,
                                                 p.ffn.gate_up_type == QType::PQ_INT8_CHANNEL_BF16);
@@ -112,6 +112,11 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
         routing::launch_route(input, weights.control, storage.routes, storage.shared, plan.router,
                               storage.route, count == 1 ? shared_prefetch : MoeExecutionHints{},
                               execution);
+        if (weights.routed.bank.cache) {
+            const auto* ids = static_cast<const int*>(storage.routes.ids.data);
+            CUDA_CHECK(cuda_slots::resolve_expert_slots(weights.routed.bank.cache, nullptr, 0,
+                ids, count * p.top_k, p.experts, nullptr, true, execution.stream()));
+        }
         if (plan.integer.grouped) {
             if (!plan.router.count_assignments) {
                 integer::launch_group_count(storage.routes, subset, storage.experts.groups,

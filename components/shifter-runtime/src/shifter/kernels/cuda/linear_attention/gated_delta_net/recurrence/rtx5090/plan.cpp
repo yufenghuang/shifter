@@ -1,31 +1,38 @@
 #include "shifter/kernels/cuda/linear_attention/gated_delta_net/recurrence/plan.h"
 #include <climits>
 
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
 namespace shifter_native::ops::detail::gated_delta_net {
 RecurrenceRoute select_recurrence_route(int /*qk_heads*/, int /*value_heads*/, int tokens) {
     return tokens < 16 ? RecurrenceRoute::Recurrent : RecurrenceRoute::Chunked;
 }
 
-int select_value_tile(int /*qk_heads*/, int value_heads, int /*tokens*/, int multiprocessor_count) {
-    // Small grids need the narrowest stripe. Otherwise use fixed relative tile costs
-    // to weight the SM-wave count. These are launch-heuristic weights, not measured latency.
-    // Wider stripes reduce replicated packet reads but retain more state per CTA.
-    if (static_cast<std::int64_t>(value_heads) * 16 <= multiprocessor_count) return 8;
-    int best               = 64;
-    std::int64_t best_work = INT64_MAX;
-
-    struct Choice {
-        int tile, cost;
-    };
-
-    for (const auto [tile, cost] : {Choice{64, 34}, Choice{32, 20}, Choice{16, 13}}) {
-        const auto blocks = static_cast<std::int64_t>(value_heads) * (kStateDim / tile);
-        const auto waves  = (blocks + multiprocessor_count - 1) / multiprocessor_count;
-        const auto work   = waves * cost;
-        if (work < best_work) {
-            best      = tile;
-            best_work = work;
+int select_value_tile(int /*qk_heads*/, int value_heads, int tokens, int multiprocessor_count) {
+    // RTX 5090 stripe model of the ported four-stage packet recurrence: residency is limited by
+    // shared memory; service times (ns per 16-token chunk, one and two CTAs per SM) measured at T=1024.
+    struct Stripe { int width, resident, one_ns, full_ns; };
+    constexpr std::array stripes{Stripe{8, 2, 463, 621}, Stripe{16, 2, 486, 812},
+                                 Stripe{32, 2, 530, 912}, Stripe{64, 1, 884, 884}};
+    const auto time = [multiprocessor_count](double blocks, Stripe stripe) {
+        const auto capacity  = double(std::int64_t(multiprocessor_count) * stripe.resident);
+        const auto remainder = std::fmod(blocks, capacity);
+        double ns            = std::floor(blocks / capacity) * stripe.full_ns;
+        if (remainder) {
+            ns += stripe.one_ns;
+            if (remainder > multiprocessor_count)
+                ns += (remainder - multiprocessor_count) / multiprocessor_count * (stripe.full_ns - stripe.one_ns);
         }
+        return ns;
+    };
+    int best = 32;
+    double lowest = std::numeric_limits<double>::infinity();
+    for (const Stripe stripe : stripes) {
+        const double work = time(double(value_heads) * (kStateDim / stripe.width), stripe) * chunked::chunk_count(tokens);
+        if (work < lowest) { best = stripe.width; lowest = work; }
     }
     return best;
 }

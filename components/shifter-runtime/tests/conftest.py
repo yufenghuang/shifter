@@ -23,3 +23,22 @@ def quant_cuda_sdk():
 @pytest.fixture(scope="session")
 def quant_cuda_include(quant_cuda_sdk):
     return "-I" + str(quant_cuda_sdk)
+
+
+@pytest.fixture(scope="session")
+def native_platform_include():
+    configured = os.environ.get("SHIFTER_NATIVE_BUILD_DIR")
+    if configured:
+        build = Path(configured)
+    else:
+        native = find_spec("shifter._cuda")
+        if not native or not native.origin:
+            pytest.skip("CUDA build required for source-level probes")
+        build = Path(native.origin).parent
+    for component in (build, build / "components/shifter-runtime"):
+        generated = component / "cuda/generated"
+        if (generated / "shifter/recipes/types/cuda/native/core/platform.h").is_file():
+            return "-I" + str(generated)
+    if configured:
+        pytest.fail("SHIFTER_NATIVE_BUILD_DIR does not contain the CUDA platform header")
+    pytest.skip("Set SHIFTER_NATIVE_BUILD_DIR to the CUDA build used by the installed extension")

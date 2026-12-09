@@ -54,6 +54,30 @@ def test_parallel_and_model_spellings_share_the_same_configuration():
     assert new[0].scheduling == {"max_sequences": 2}
 
 
+@pytest.mark.parametrize("method,llama_method", [("mtp", "draft-mtp"), ("none", "none")])
+def test_llama_spec_type_matches_existing_spelling(method, llama_method):
+    old, old_server = configuration("model.gguf", "--speculative", method)
+    new, new_server = configuration("model.gguf", "--spec-type", llama_method)
+    assert new == old
+    assert new_server == old_server
+
+
+def test_llama_draft_depth_matches_existing_spelling():
+    old, _ = configuration("model.gguf", "--speculative", "mtp", "--speculative-tokens", "3")
+    new, _ = configuration("model.gguf", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3")
+    assert new == old
+
+
+@pytest.mark.parametrize("args", [
+    ("--spec-type", "draft-mtp", "--speculative", "mtp"),
+    ("--speculative-tokens", "3", "--spec-draft-n-max", "3"),
+    ("--spec-type", "draft-simple"),
+])
+def test_invalid_or_duplicate_spec_aliases_are_rejected(args):
+    with pytest.raises(SystemExit):
+        configuration("model.gguf", *args)
+
+
 def test_prepared_cache_requires_explicit_opt_in(tmp_path):
     default, _ = configuration("model.gguf", "--cache-dir", str(tmp_path))
     enabled, _ = configuration("model.gguf", "--prepared-cache", "--cache-dir", str(tmp_path))
@@ -287,3 +311,92 @@ def test_serve_redacts_hub_transport_errors(monkeypatch, capsys):
     assert "1/5  Resolve model  Failed" in captured.err
     assert "Could not resolve Hugging Face model owner/example" in captured.err
     assert "credential" not in captured.err
+
+
+def test_dense_recipe_rejects_expert_offload_before_loading(monkeypatch):
+    from pathlib import Path
+
+    from shifter.configuration import Profile
+    from shifter.recipes.contracts import Artifact
+    from shifter.server import launch
+
+    artifact = Artifact(Path("model.gguf"), "qwen3_5", False, {"default": None}, {
+        "artifact_format": "shifter", "contract": {"required_features": []},
+    })
+    monkeypatch.setattr(launch, "inspect_artifact", lambda path: artifact)
+    with pytest.raises(ValueError, match="has no compatible expert placement"):
+        launch.prepare_profiles([Profile(model="model.gguf", memory={"backing": {"experts": "ram"}, "ram_limit_gib": 8})])
+
+
+def test_serving_rejects_conflicting_vram_limits_before_loading(monkeypatch):
+    from pathlib import Path
+
+    from shifter.configuration import Profile
+    from shifter.recipes.contracts import Artifact
+    from shifter.server import launch
+
+    def artifact(path):
+        return Artifact(Path(path), "qwen4_moe", False, {"default": None}, {
+            "artifact_format": "qwen4exp-mapped-sq",
+            "config": {"max_position_embeddings": 8192},
+        })
+
+    monkeypatch.setattr(launch, "inspect_artifact", artifact)
+    profiles = [
+        Profile(model="first", memory={"vram_limit_gib": 8}),
+        Profile(model="second", memory={"vram_limit_gib": 12}),
+    ]
+    with pytest.raises(ValueError, match=r"requires the same memory\.vram_limit_gib"):
+        launch.prepare_profiles(profiles)
+
+
+@pytest.mark.parametrize(("name", "value", "replacement"), [
+    ("experts", "slots", "memory.backing.experts"),
+    ("kv_placement", "streamed", "memory.backing.kv"),
+    ("expert_cache_mib", 4, "dev_overrides.expert_cache_mib"),
+])
+def test_obsolete_memory_fields_point_to_replacements(tmp_path, name, value, replacement):
+    from shifter.configuration import load_profile
+
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps({"model": "model.gguf", "memory": {name: value}}))
+    with pytest.raises(ValueError, match=replacement):
+        load_profile(path)
+
+
+def test_direct_cli_accepts_backing_and_capacity():
+    from shifter.cli import _launch_configuration, parser
+
+    args = parser().parse_args(["serve", "model.gguf", "--vram-limit-gib", "12",
+                                "--ram-limit-gib", "64", "--experts-backing", "ram",
+                                "--kv-backing", "ram"])
+    (profile,), _ = _launch_configuration(args)
+    assert profile.memory == {"vram_limit_gib": 12, "ram_limit_gib": 64,
+                              "backing": {"experts": "ram", "kv": "ram"}}
+
+
+def test_hub_quant_variant_selects_exact_file_and_passes_memory_options(monkeypatch):
+    from types import SimpleNamespace
+    import huggingface_hub
+    from shifter.cli import _launch_configuration, parser
+    from shifter.weights.hub import is_hub_model, resolve_model_argument
+
+    files = ["Qwen4-35B-A3B-SQ2_K_XL.gguf", "Qwen4-35B-A3B-SQ3_K_XL.gguf",
+             "Qwen4-35B-A3B-SQ4_K_S.gguf"]
+    calls = []
+    info = SimpleNamespace(sha="a" * 40, siblings=[SimpleNamespace(rfilename=f) for f in files])
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda: SimpleNamespace(
+        model_info=lambda repo: calls.append(repo) or info))
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda **kwargs: None)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **kwargs: calls.append(kwargs) or "/tmp/model.gguf")
+    model = "hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL"
+    assert is_hub_model(model)
+    assert str(resolve_model_argument(model)) == "/tmp/model.gguf"
+    assert calls[0] == "hif1000/qwen4-35b-a3b-gguf"
+    assert calls[1]["repo_id"] == calls[0]
+    assert calls[1]["filename"] == files[1]
+    args = parser().parse_args(["serve", model, "--ram-limit-gib", "24", "--engram-backing", "file"])
+    (profile,), _ = _launch_configuration(args)
+    assert profile.memory == {"ram_limit_gib": 24, "backing": {"engram": "file"}}
+    with pytest.raises(ValueError, match="no GGUF matching variant"):
+        resolve_model_argument("hif1000/qwen4-35b-a3b-gguf:SQ3")

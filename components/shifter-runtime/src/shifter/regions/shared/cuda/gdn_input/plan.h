@@ -5,8 +5,6 @@
 
 namespace shifter_native::ops::detail::gdn_input {
 
-inline constexpr int kQ8AggregateColumns = 32;
-
 using Compute = ProjectionActivation;
 enum class ConvKernel {
     Materialized,

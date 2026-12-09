@@ -43,8 +43,6 @@ inline constexpr runtime::KvPoolId kBackendKvPool{1};
 inline constexpr std::uint32_t kPrefillChunkAlignment     = 128;
 inline constexpr std::uint32_t kMtpDecodeMaximumDrafts    = 5;
 inline constexpr std::uint32_t kMtpDecodeMaximumWidth     = kMtpDecodeMaximumDrafts + 1;
-inline constexpr std::uint32_t kDFlashDecodeMaximumDrafts = 15;
-inline constexpr std::uint32_t kDFlashDecodeMaximumWidth  = kDFlashDecodeMaximumDrafts + 1;
 
 namespace execution {
 class Parameters;
@@ -73,8 +71,6 @@ struct SessionPlan {
     KvCacheStorage kv_storage  = KvCacheStorage::BFloat16;
     ProposalHead proposal_head = ProposalHead::Full;
     TransferWork state_transfer;
-    std::optional<LayoutRegion> dflash_local_group;
-    std::optional<TransferWork> dflash_local_transfer;
     std::uint32_t vision_max_features = 0;
     bool causal_scoring               = false;
 };

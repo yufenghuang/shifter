@@ -5,7 +5,7 @@ target_sources(shifter_native_ops PRIVATE
 )
 
 
-if(SHIFTER_NATIVE_TARGET STREQUAL "dgx_spark")
+if(SHIFTER_NATIVE_TARGET_SPARK)
   target_sources(shifter_native_ops_non_rdc PRIVATE
     "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/swiglu/bf16/dgx_spark/shapes/n8192_k1024_bias.cu"
     "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/swiglu/bf16/dgx_spark/shapes/n20480_k4096.cu")

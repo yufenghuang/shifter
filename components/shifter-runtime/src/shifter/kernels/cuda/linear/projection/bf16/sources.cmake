@@ -5,4 +5,4 @@ target_sources(shifter_native_ops PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/projection/bf16/shapes/n256_k5120.cu"
 )
 
-include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/projection/bf16/${SHIFTER_NATIVE_TARGET}/sources.cmake")
+include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/projection/bf16/rtx5090/sources.cmake")

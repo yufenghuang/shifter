@@ -170,31 +170,10 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
     require(w.bank.count == std::uint32_t(p.experts) &&
                 bool(w.bank.gate_up.offsets) == bool(w.bank.down.offsets),
             "MoE: expert bank count or addressing differs");
-    for (const auto divisor : {w.activation_divisors.gate_up, w.activation_divisors.down}) {
-        require(!divisor || (std::isfinite(*divisor) && *divisor > 0),
-                "MoE: activation divisor must be finite and positive");
-    }
-    if (p.ffn.gate_up_type == QType::NVFP4) {
-        require(w.activation_divisors.gate_up && w.activation_divisors.down,
-                "MoE: NVFP4 A4 requires both activation divisors");
-    } else if (p.ffn.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16 ||
-               p.ffn.gate_up_type == QType::FP8_E4M3FN_BLOCK64X64_BF16) {
-        require(!w.activation_divisors.gate_up && !w.activation_divisors.down,
-                "MoE: block FP8 has no activation divisors");
-    }
     const auto matrix = [&](const ExpertMatrixDeviceView& view, QType type, QuantLayout layout,
                             int n, int k) {
         const auto bytes = matrix_bytes(type, layout, n, k);
         if(view.rotation_signs){require(operand::aligned(view.rotation_signs,16), "MoE: unaligned H512 sign domain");read(view.rotation_signs,std::size_t(k)*2);}
-        if (type == QType::NVFP4) {
-            require(operand::aligned(view.divisors, alignof(float)) &&
-                        view.divisor_stride <= (SIZE_MAX / sizeof(float) - 1) / (p.experts - 1),
-                    "MoE: invalid NVFP4 matrix divisors");
-            read(view.divisors, ((p.experts - 1) * view.divisor_stride + 1) * sizeof(float));
-        } else {
-            require(!view.divisors && view.divisor_stride == 0,
-                    "MoE: this weight format has no matrix divisors");
-        }
         if (view.offsets) {
             require(operand::aligned(view.offsets, 8), "MoE: unaligned expert offsets");
             read(view.offsets, std::size_t(p.experts) * 8);
@@ -225,11 +204,7 @@ void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile&
         };
         plane(view.codes, bytes.codes, view.code_stride);
         plane(view.high, bytes.high, view.high_stride);
-        plane(view.scales, bytes.scales, view.scale_stride,
-              type == QType::FP8_E4M3FN_BLOCK128X128_BF16 ||
-                      type == QType::FP8_E4M3FN_BLOCK64X64_BF16
-                  ? 2
-                  : 16);
+        plane(view.scales, bytes.scales, view.scale_stride);
     };
     matrix(w.bank.gate_up, p.ffn.gate_up_type, p.ffn.gate_up_layout, 2 * p.ffn.intermediate,
            p.ffn.hidden);
@@ -246,17 +221,13 @@ void MoeOperands::matrix(const Weight& w, int rows, int columns, QType type) {
         read(w.qdata,bytes.codes);read(w.scales,bytes.scales);
         return;
     }
-    require((type == QType::BF16 || type == QType::Q8_G32_FP16) && w.qtype == type && w.n == rows &&
+    require(type == QType::BF16 && w.qtype == type && w.n == rows &&
                 w.k == columns && w.ndim == 2 && w.shape[0] == rows && w.shape[1] == columns &&
                 w.shape[2] == 1 && w.shape[3] == 1 && w.padded_shape[0] == rows &&
                 w.padded_shape[1] == columns && !w.qhigh && !w.high_plane_bytes &&
                 operand::aligned(w.qdata, 16),
             "MoE: invalid shared matrix");
-    require(type == QType::BF16
-                ? w.layout == QuantLayout::Contiguous && !w.scales
-                : w.layout == QuantLayout::RowSplit && w.group_size == 32 && w.group == 32 &&
-                      w.scale_dtype == DType::FP16 && operand::aligned(w.scales, 16),
-            "MoE: invalid shared matrix encoding");
+    require(w.layout == QuantLayout::Contiguous && !w.scales, "MoE: invalid shared matrix encoding");
     const auto bytes = matrix_bytes(type, w.layout, rows, columns);
     require(w.payload_bytes >= bytes.codes + bytes.scales, "MoE: truncated shared matrix");
     read(w.qdata, bytes.codes);

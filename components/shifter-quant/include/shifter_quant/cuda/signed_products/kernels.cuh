@@ -199,7 +199,7 @@ void launch_prepare_one(const bf* input, const bf* signs, const bf* pre, const b
                         SignedProductSchedule schedule, cudaStream_t stream) {
 #if SHIFTER_NATIVE_HAS_CUTLASS_PRODUCTS
     if constexpr (K == 5120 || K == 17408) {
-        if (schedule == SignedProductSchedule::Rtx4090 && tokens == 2048) {
+        if (schedule == SignedProductSchedule::WideTiles && tokens == 2048) {
             constexpr int threads = 320;
             constexpr int codes_per_store = K == 5120 ? 8 : 4;
             prepare_one<K, threads, codes_per_store><<<tokens, threads, 0, stream>>>(

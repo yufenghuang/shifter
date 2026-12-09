@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shifter/recipes/shifter/qwen3_5/native/execution/parameters.h"
+#include "shifter/regions/shifter/qwen3_5/cuda/operands.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/record_view.h"
 

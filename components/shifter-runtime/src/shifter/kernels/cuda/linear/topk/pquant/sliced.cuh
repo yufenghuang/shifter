@@ -1,5 +1,4 @@
 #pragma once
-#include "shifter/kernels/cuda/common/quant/fp8.cuh"
 #include "shifter/kernels/cuda/common/cuda/pipeline.cuh"
 #include "shifter/kernels/cuda/common/cuda/mma.cuh"
 #include "shifter/kernels/cuda/common/cuda/memory.cuh"
@@ -7,7 +6,7 @@
 #include "shifter/kernels/cuda/linear/topk/dispatch.h"
 
 #include "shifter/recipes/types/cuda/native/core/device.h"
-#include "shifter/kernels/cuda/linear/kernels/fp8/fp8_schedule.cuh"
+#include "shifter_quant/cuda/mma_schedule.cuh"
 #include "shifter/kernels/cuda/linear/topk/grouped_ksplit_topk.cuh"
 
 #include <array>
@@ -32,7 +31,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void pquant_gro
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows,
     std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns, const signed char* a8_codes = nullptr, const float* a8_scales = nullptr) {
-    constexpr int kHidden    = Fp8N248320K5120::kInputRows;
+    constexpr int kHidden    = 5120;
     constexpr int kTileK     = Schedule::kTileKPerWarp;
     constexpr int kWarps     = Schedule::kKWarps;
     constexpr int kRows      = Schedule::kBlockRows;

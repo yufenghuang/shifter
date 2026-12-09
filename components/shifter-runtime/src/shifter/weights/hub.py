@@ -7,11 +7,15 @@ import re
 from shifter.startup import startup_byte_progress
 
 _REPO_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_VARIANT = re.compile(r"[A-Za-z0-9_]+")
 
 
 def is_hub_model(value: str) -> bool:
+    repository, separator, variant = value.partition(":")
+    if separator and not _VARIANT.fullmatch(variant):
+        return False
     path = Path(value).expanduser()
-    return (bool(_REPO_ID.fullmatch(value)) and not path.exists()
+    return (bool(_REPO_ID.fullmatch(repository)) and not path.exists()
             and not value.startswith(("./", "../")) and path.suffix.lower() != ".gguf")
 
 
@@ -25,6 +29,9 @@ def _hub_error(action, repository, error):
 def resolve_hub_file(repository):
     from huggingface_hub import HfApi
 
+    repository, separator, variant = repository.partition(":")
+    if separator and not _VARIANT.fullmatch(variant):
+        raise ValueError("invalid Hugging Face quantization variant")
     try:
         info = HfApi().model_info(repository)
     except Exception as error:
@@ -33,9 +40,14 @@ def resolve_hub_file(repository):
                    if PurePosixPath(entry.rfilename).suffix.lower() == ".gguf")
     if not files:
         raise ValueError(f"Hugging Face model {repository} has no GGUF file")
+    if separator:
+        files = [name for name in files if re.search(
+            rf"(?:^|[-_.]){re.escape(variant)}$", PurePosixPath(name).stem, re.IGNORECASE)]
+        if not files:
+            raise ValueError(f"Hugging Face model {repository} has no GGUF matching variant {variant}")
     if len(files) != 1:
         raise ValueError(f"Hugging Face model {repository} has multiple GGUF files: {', '.join(files)}. "
-                         "Use a repository with one GGUF or pass a local GGUF path.")
+                         "Specify a variant using owner/repository:QUANT or pass a local GGUF path.")
     if not info.sha:
         raise ValueError(f"Hugging Face did not return a revision for {repository}")
     return files[0], info.sha
@@ -44,6 +56,7 @@ def resolve_hub_file(repository):
 def acquire_hub_file(repository, filename, revision, startup=None):
     from huggingface_hub import hf_hub_download, try_to_load_from_cache
 
+    repository = repository.partition(":")[0]
     args = dict(repo_id=repository, filename=filename, revision=revision)
     cached = try_to_load_from_cache(**args)
     if isinstance(cached, str):

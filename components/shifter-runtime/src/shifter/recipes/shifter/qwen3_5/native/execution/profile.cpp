@@ -98,17 +98,6 @@ public:
         return qwen::describe_vision(weights, [&](WeightId id) { return plan_.input(id); });
     }
 
-    DraftProfile draft(const DraftWeights& w) const {
-        DraftProfile out;
-        out.feature_projection = linear(w.feature_projection);
-        out.output_head        = linear(w.output_head_use);
-        for (const auto& layer : w.layers) {
-            out.layers.push_back({linear(layer.attention.output), dense(layer.mlp)});
-        }
-        if (w.selector) out.selector = SelectorProfile{linear(w.selector->hidden_projection)};
-        return out;
-    }
-
 private:
     const ModelDefinition& plan_;
 };
@@ -125,7 +114,6 @@ std::shared_ptr<const ModelProfile> describe_model_impl(const ModelDefinition& p
     for (const auto& layer : w.text.layers) out->text.layers.push_back(describe.block(layer));
     if (w.mtp) out->mtp = describe.mtp(*w.mtp);
     if (w.vision) out->vision = describe.vision(*w.vision);
-    if (w.draft) out->draft = describe.draft(*w.draft);
     if (w.proposal)
         out->proposal = ProposalProfile{describe.linear(w.proposal->head), w.proposal->rows};
     return out;

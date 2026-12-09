@@ -17,15 +17,13 @@ import numpy as np
 from shifter.startup import startup_progress
 from shifter.weights.ggml_codecs import Codec
 from shifter.weights.gguf import Directory
-from shifter.weights.shifter_gguf import GROUP_TYPES, read_metadata
+from shifter.weights.shifter_gguf import GROUPED_CODECS, groupwise_conversion_error, read_metadata
 from .ggml_mapped import FEATURES, Plane, codec_layout, read_map, validate_planes
 from .native_artifact.cache import CACHE_NAME
-from .native_artifact.formats import get_format
-from .native_artifact.layouts import pquant_geometry, row_split_geometry
+from .native_artifact.layouts import pquant_geometry
 from .native_artifact.schema import ResourceSpec, TensorSpec, plan_objects
 from .native_artifact.writer import ArtifactWriter, layout_directory
 from .shi4.clipping import STATIC_3P, clipping_table
-from .shi4.prepare import restore_groups
 from .sq.deferred_cache import fingerprint_file
 
 PROFILE = "qwen35-mapped-shi4"
@@ -33,10 +31,7 @@ VERSION = "ggml-qwen35-mapped-shi4-0.1"
 FEATURES = (*FEATURES, "shi4-balanced-scales-v1", "static-3p-clipping-v1")
 SHI4 = Codec(4, 8, 4)
 INT8 = Codec(8, grouped=False)
-_GROUP = {f"int{bits}-g{32 if bits == 8 else 64}-fp16": bits for bits in GROUP_TYPES}
-_TYPES = {0: (1, 4), 24: (1, 1), 30: (1, 2)} | {
-    GROUP_TYPES[b]: (32, 34) if b == 8 else (64, 2 + 8*b) for b in GROUP_TYPES
-}
+_TYPES = {0: (1, 4), 24: (1, 1), 30: (1, 2)}
 
 
 @dataclass(frozen=True)
@@ -60,6 +55,8 @@ def bank_for(record):
         raise ValueError("invalid SHI4 bank geometry or digest")
     shape = tuple(shape)
     name = oid.replace("/", ".")
+    if kind + "-v1" in GROUPED_CODECS:
+        raise groupwise_conversion_error(oid, kind)
     if kind == "resource":
         if len(shape) != 1 or domains:
             raise ValueError("invalid resource extent")
@@ -92,16 +89,7 @@ def bank_for(record):
         spec = TensorSpec(oid, shape, "pq_int8_channel_bf16",
                           "pq_channel_m128_h512_v1" if rotated else "pq_channel_m128_v1")
     else:
-        bits = _GROUP.get(kind)
-        if bits is None:
-            raise ValueError(f"unsupported SHI4 bank kind: {kind}")
-        dtype = GROUP_TYPES[bits]
-        group, size = _TYPES[dtype]
-        if domains:
-            raise ValueError("invalid auxiliary group geometry")
-        groups = (k + group - 1) // group
-        planes = (Plane(name + ".weight", (n, groups*group), dtype, n*groups*size),)
-        spec = TensorSpec(oid, shape, f"q{bits}_g{group}_fp16", "row_split_k128_v1")
+        raise ValueError(f"unsupported SHI4 bank kind: {kind}")
     return Bank(spec, kind, domains, planes, digest)
 
 
@@ -126,16 +114,7 @@ def canonical_planes(bank, native):
         scale = data[g["scale_offset"]:g["sign_offset"]].reshape(bank.domains, 2*(128+k))
         parts = (data[:g["code_bytes"]], scale[:, :256].copy(), scale[:, 256:].copy())
         return parts + ((data[g["sign_offset"]:],) if kind.endswith("h512") else ())
-    fmt = get_format(spec.format)
-    g = row_split_geometry(fmt, spec.shape)
-    n_groups = (k + fmt.group_size - 1) // fmt.group_size
-    base = data[:g.base_bytes].reshape(n, g.groups_per_row, -1)
-    scales = data[g.scale_offset:g.scale_offset+g.scale_bytes].reshape(n, g.groups_per_row, 2)
-    parts = (scales[:, :n_groups], base[:, :n_groups])
-    if g.high_bytes:
-        hi = data[g.high_offset:g.high_offset+g.high_bytes].reshape(n, g.groups_per_row, -1)
-        parts += (hi[:, :n_groups],)
-    return (np.concatenate(parts, axis=-1),)
+    raise ValueError(f"unsupported SHI4 bank kind: {kind}")
 
 
 def native_chunks(bank, planes):
@@ -155,7 +134,7 @@ def native_chunks(bank, planes):
         co = np.frombuffer(out, "<u2").reshape(bank.domains, 128)
         ci = np.frombuffer(scales, "<u2").reshape(bank.domains, k)
         return weights, np.concatenate((co, ci), axis=1).tobytes(), *signs
-    return (restore_groups(planes[0], spec.format, bank.planes[0].shape),)
+    raise ValueError(f"unsupported SHI4 bank kind: {kind}")
 
 
 class Reader:

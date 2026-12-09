@@ -335,19 +335,37 @@ __global__ void pquant_s8_blas_finish(PquantOperands p,PquantA8Workspace a,Pquan
     }
 }
 
-template<bool CompactScales=false,class Output,class Ep>
+template<bool CompactScales=false, bool Protected=false,class Output,class Ep>
 __global__ void pquant_s8_flat_vector_finish(PquantOperands p,PquantA8Workspace a,PquantDomains ds,Output out,Ep ep) {
  const auto i=(std::int64_t(blockIdx.x)*128+threadIdx.x)*8;if(i>=std::int64_t(p.rows)*p.tokens)return;
  const int r=i%p.rows,t=i/p.rows;const float scale=a.scales[ds.index(r)*p.tokens+t];
  int4 acc[2]={reinterpret_cast<const int4*>(a.accum+i)[0],reinterpret_cast<const int4*>(a.accum+i)[1]};
+ float correction[8]{};
+ if constexpr (Protected) {
+     const int token=ds.index(r)*p.tokens+t;
+     for (int slot=0; slot<a.outliers.counts[token]; ++slot) {
+         const int index=token*kPquantOutlierSlots+slot;
+         const int col=a.outliers.columns[index];
+         const float val=a.outliers.values[index];
+         const uint2 pair=*reinterpret_cast<const uint2*>(a.transposed+std::int64_t(col)*p.rows+r);
+         const auto* weights=reinterpret_cast<const signed char*>(&pair);
+         #pragma unroll
+         for (int j=0;j<8;++j) correction[j]=fmaf(float(weights[j]), val, correction[j]);
+     }
+ }
  const uint4 c=*reinterpret_cast<const uint4*>(pquant_output_scales<CompactScales>(p,r));
  const unsigned cc[4]={c.x,c.y,c.z,c.w};unsigned packed[4];
  #pragma unroll
  for(int j=0;j<4;++j){
  const float2 co=common::bf16x2_bits_to_float2(cc[j]);
  const int* vals=reinterpret_cast<const int*>(acc);
- const float x=ep.apply(r+2*j,t,__fmul_rn(float(vals[2*j]),scale)*co.x);
- const float y=ep.apply(r+2*j+1,t,__fmul_rn(float(vals[2*j+1]),scale)*co.y);
+ float lo=__fmul_rn(float(vals[2*j]),scale);
+ float hi=__fmul_rn(float(vals[2*j+1]),scale);
+ if constexpr (Protected) {
+     lo=__fadd_rn(lo,correction[2*j]); hi=__fadd_rn(hi,correction[2*j+1]);
+ }
+ const float x=ep.apply(r+2*j,t,lo*co.x);
+ const float y=ep.apply(r+2*j+1,t,hi*co.y);
  const auto b=__floats2bfloat162_rn(x,y);packed[j]=*reinterpret_cast<const unsigned*>(&b);
  }
  out.store_vector(r,t,make_uint4(packed[0],packed[1],packed[2],packed[3]));

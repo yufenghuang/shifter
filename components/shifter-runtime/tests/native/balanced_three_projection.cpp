@@ -49,7 +49,7 @@ void check_projection(DeviceContext& device, int rows, int columns, int tokens) 
 
     DeviceBuffer payload(device.device(), raw.size());
     payload.copy_from_host(raw.data(), raw.size());
-    WeightParent parent{geometry, device.device(), static_cast<const std::byte*>(payload.data()), {}};
+    WeightParent parent{geometry, device.device(), static_cast<const std::byte*>(payload.data())};
     auto full = native_weight({{shape[0], shape[1]}, {{&parent, 0, shape[0] * shape[1]}}});
     full.shi_three_base_clip[0] = .625f;
     full.shi_three_base_clip[1] = .875f;
@@ -102,7 +102,7 @@ void check_projection(DeviceContext& device, int rows, int columns, int tokens) 
     auto relative = std::sqrt(error / reference);
     if (!std::isfinite(relative) || relative > .01 || arena.peak_used() > scratch_bytes)
         throw std::runtime_error("balanced fused projection differs from separate domains");
-    if (ops_detail::shi4_rtx5090_3p_operands(full, 2)) {
+    if (ops_detail::shi4_three_plane_operands(full, 2)) {
         auto tuned = full;
         auto tuned_aux = ops_detail::shi4_three_prepare(tuned, device.stream());
         tuned.shi_three_aux = tuned_aux.data();
@@ -175,9 +175,9 @@ void check_down_projection(DeviceContext& device, int tokens) {
     }
     DeviceBuffer payload(device.device(), raw.size());
     payload.copy_from_host(raw.data(), raw.size());
-    WeightParent parent{geometry, device.device(), static_cast<const std::byte*>(payload.data()), {}};
+    WeightParent parent{geometry, device.device(), static_cast<const std::byte*>(payload.data())};
     auto weight = native_weight({{rows, columns}, {{&parent, 0, std::uint64_t(rows) * columns}}});
-    const bool rtx5090 = ops_detail::shi4_rtx5090_3p_operands(weight, 1);
+    const bool rtx5090 = ops_detail::shi4_three_plane_operands(weight, 1);
     const auto properties = shifter_binding::device_properties(device.device().index());
     const bool three_stage = ops_detail::supports_balanced_three_stage_wide(weight, 1, tokens, properties);
     if (!rtx5090 && !three_stage) return;

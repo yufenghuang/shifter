@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from contextlib import nullcontext
 import logging
 import re
@@ -125,6 +127,11 @@ def _resolve_launches(profiles):
             overrides = validate_generation_defaults({
                 key.removeprefix("_"): value for key, value in values.items()})
             bindings[name] = (logical, overrides, locked)
+        if profile.prepared_deployment is not None:
+            from shifter.weights.identity import artifact_identity
+
+            if artifact_identity(profile.model) != profile.prepared_deployment.artifact_identity:
+                raise ValueError("prepared deployment belongs to a different artifact")
         artifact = inspect_artifact(profile.model)
         context = RecipeContext(artifact, profile.model_dump(exclude_unset=True),
                                 Path(__file__).parents[1])
@@ -159,6 +166,16 @@ def _resolve_launches(profiles):
         yield profile, plan, base, defaults, resolved
 
 
+def _replay_bindings_match(expected, resolved):
+    """Verify recorded fields, including the schema version when present."""
+    if expected == resolved:
+        return True
+    if isinstance(expected, dict) and isinstance(resolved, dict) and expected:
+        return all(key in resolved and _replay_bindings_match(value, resolved[key])
+                   for key, value in expected.items())
+    return False
+
+
 def prepare_profiles(profiles, *, startup=None, resolved_model=False):
     step = startup.step if startup is not None else lambda _: nullcontext()
     launches = None
@@ -170,14 +187,32 @@ def prepare_profiles(profiles, *, startup=None, resolved_model=False):
         with step("Prepare and load"):
             if launches is None:
                 launches = list(_resolve_launches(profiles))
+            devices = {}
+            for _, plan, _, _, _ in launches:
+                config = plan.configuration
+                if plan.runtime_type == "cuda" and "device" in config:
+                    devices.setdefault(config["device"], []).append(plan)
+            for device, plans in devices.items():
+                caps = {plan.memory_limits.device_bytes for plan in plans}
+                if len(caps) > 1:
+                    raise ValueError(f"GPU {device} requires the same memory.vram_limit_gib for all served recipes")
+
             from shifter.installation.native_components import activate_cuda_backend
 
             activate_cuda_backend(plan.configuration["device"] for _, plan, _, _, _ in launches
                                   if plan.runtime_type == "cuda" and "device" in plan.configuration)
-            for _, plan, base, _, _ in launches:
+            engine = None
+            if any(plan.runtime_type == "cuda" for _, plan, _, _, _ in launches):
+                from shifter import _cuda
+                from shifter.runtime.budgets import BudgetEngine
+
+                engine = BudgetEngine(_cuda, report=(startup.console.line if startup is not None else None))
+
+            def prepare_one(plan, index, budget=None):
                 if startup is not None:
                     config = plan.configuration
-                    fields = [f"Model {base}", f"Recipe {plan.recipe_id}", f"Backend {plan.runtime_type}"]
+                    fields = [f"Model {launches[index][2]}", f"Recipe {plan.recipe_id}",
+                              f"Backend {plan.runtime_type}"]
                     if version := config.get("gguf_format_version"):
                         fields.append(f"GGUF {version}")
                     if profile_name := config.get("artifact_execution_profile"):
@@ -185,10 +220,22 @@ def prepare_profiles(profiles, *, startup=None, resolved_model=False):
                     if limit := config.get("gguf_context_limit"):
                         fields.append(f"GGUF context limit {limit:,}")
                     startup.console.line(" | ".join(fields))
-                prepared.append(plan.recipe.prepare(plan))
+                return plan.recipe.prepare(plan) if budget is None else plan.recipe.prepare(plan, budget)
+
+            plans = [plan for _, plan, _, _, _ in launches]
+            if engine is None:
+                placed = [(plan, prepare_one(plan, index), {}) for index, plan in enumerate(plans)]
+            else:
+                # The engine derives each profile's memory requirements, then prepares each inside
+                # its own budget; recipes try their placement candidates within it.
+                placed = [(item.plan, item.owner, item.record()) for item in engine.prepare(plans, prepare_one)]
+            prepared.extend(owner for _, owner, _ in placed)
+            placements = [record for _, _, record in placed]
         with step("Initialize runtime"):
             settings = []
-            for (profile, plan, base, shared_defaults, bindings), owner in zip(launches, prepared):
+            model_placements = {}
+            model_bindings = {}
+            for (profile, plan, base, shared_defaults, bindings), owner, record in zip(launches, prepared, placements):
                 missing = [name for name in ("bind", "memory_statistics", "close")
                            if not callable(getattr(owner, name, None))]
                 if missing:
@@ -215,8 +262,25 @@ def prepare_profiles(profiles, *, startup=None, resolved_model=False):
                         raise RuntimeError(
                             f"loaded execution {mode} has no sequence state pool"
                         )
+                if replay := profile.prepared_deployment:
+                    effective = record.get("resolved_placements", {})
+                    if replay.resolved_placements and not _replay_bindings_match(replay.resolved_placements, effective):
+                        raise ValueError("replayed deployment resolved different resource backing")
+                    if replay.caches and replay.caches != record.get("caches", {}):
+                        raise ValueError("replayed deployment resolved different cache sizes")
+                    if replay.cache_targets and replay.cache_targets != record.get("cache_targets", {}):
+                        raise ValueError("replayed deployment resolved different cache targets")
+                if profile.expected_bindings and set(profile.expected_bindings) != {row[0] for row in bindings}:
+                    raise ValueError("replayed profile resolved a different set of model identifiers")
                 for public, target, mode, overrides, locked in bindings:
                     execution = executions[mode]
+                    inspect_bindings = getattr(execution, "component_bindings", None)
+                    if callable(inspect_bindings) and (resolved := inspect_bindings()):
+                        model_bindings[public] = resolved
+                    if profile.expected_bindings and not _replay_bindings_match(
+                        profile.expected_bindings[public], model_bindings.get(public, {})
+                    ):
+                        raise ValueError(f"replayed bindings differ for {public}")
                     defaults = {**shared_defaults, **overrides}
                     locks = frozenset("max_tokens" if key == "max_output_tokens" else key
                                       for key in {*profile.locks, *locked})
@@ -238,10 +302,20 @@ def prepare_profiles(profiles, *, startup=None, resolved_model=False):
                     )
                     deployments.append(deployment)
                     settings.append((profile, plan, deployment))
+                    if record:
+                        model_placements[deployment.id] = record
             resources = []
-            for owner in {id(item):item for item in prepared}.values():
-                resources.append({"kind":"prepared_recipe", "memory":owner.memory_statistics()})
-            service = InferenceService(deployments, resources=resources, owners=prepared)
+            seen = set()
+            for owner, record in zip(prepared, placements):
+                if id(owner) in seen:
+                    continue
+                seen.add(id(owner))
+                entry = {"kind": "prepared_recipe", "memory": owner.memory_statistics()}
+                if record:
+                    entry["placement"] = record
+                resources.append(entry)
+            service = InferenceService(deployments, resources=resources, owners=prepared,
+                                       placements=model_placements, bindings=model_bindings)
             try:
                 if startup is not None:
                     for profile, plan, deployment in settings:
@@ -256,6 +330,10 @@ def prepare_profiles(profiles, *, startup=None, resolved_model=False):
                                 if key in memory
                             )
                             startup.console.line(f"GPU allocations | {sizes}")
+                        if "managed_host_bytes" in memory:
+                            startup.console.line(
+                                f"Managed host allocations {memory['managed_host_bytes'] / 2**30:.2f} GiB"
+                            )
                 return service
             except BaseException:
                 service.close()

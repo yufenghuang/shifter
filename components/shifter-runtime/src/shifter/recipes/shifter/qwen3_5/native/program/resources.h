@@ -17,35 +17,19 @@
 
 namespace shifter_native::models::qwen3_5 {
 
-struct DFlashPersistentSpec {
-    std::uint32_t full_layers = 0;
-    std::int32_t kv_heads     = 0;
-    std::int32_t head_dim     = 0;
-    std::int32_t feature_rows = 0;
-};
-
 struct ResourceSpec {
     DecoderStateSpec decoder;
     StateImageSpec state_images;
     std::optional<GdnReplayRecordSpec> replay_records;
-    std::optional<DFlashPersistentSpec> dflash;
     FrameSpec frame;
     std::size_t context_bytes      = 0;
     std::size_t host_context_bytes = 0;
-};
-
-struct DFlashPersistentLayout {
-    std::optional<PagedKVCacheLayout> full;
-    TensorRegion prefill_features;
-    TensorRegion prefill_positions;
-    TensorRegion pending_features;
 };
 
 struct ResourceLayout {
     DecoderStateLayout decoder;
     StateImageDeviceLayout state_images;
     std::optional<GdnReplayRecordLayout> replay_records;
-    std::optional<DFlashPersistentLayout> dflash;
     FrameLayout frame;
     std::optional<TensorRegion> token_counts;
     std::size_t context_bytes      = 0;
@@ -61,8 +45,6 @@ struct WorkspaceSpec {
     std::size_t ordinary_round   = 0;
     std::size_t mtp_prefill      = 0;
     std::size_t mtp_round        = 0;
-    std::size_t dflash_context   = 0;
-    std::size_t dflash_round     = 0;
     std::size_t causal_score     = 0;
     std::size_t general_capacity = 0;
     std::optional<vision::Capacity> vision;
@@ -70,19 +52,6 @@ struct WorkspaceSpec {
 };
 
 [[nodiscard]] ResourceLayout plan_resources(const ResourceSpec& spec);
-
-struct DFlashPersistentState {
-    CyclicKVCacheView& local;
-    std::optional<PagedKVCache> full;
-    Tensor prefill_features, prefill_positions, pending_features;
-
-    DFlashPersistentState(MemorySpan arena, MemorySpan backing,
-                          const DFlashPersistentLayout& layout, CyclicKVCacheView& local_state);
-
-    [[nodiscard]] CyclicKVCacheLayerView local_layer(std::uint32_t layer,
-                                                     const Tensor& offsets) const;
-    [[nodiscard]] PagedKVBatchLayerView full_batch_layer(std::uint32_t layer) const;
-};
 
 // Rank-owned arenas and execution storage; the Directory assigns each Context record.
 class Resources {
@@ -105,7 +74,6 @@ public:
     StateImageViews state_images;
     std::optional<GdnReplayRecords> replay_records;
     std::optional<ops::GdnReplayFoldPlan> replay_fold;
-    std::optional<DFlashPersistentState> dflash;
     Tensor token_counts;
     std::optional<vision::Storage> vision;
     ExecutionFrame frame;

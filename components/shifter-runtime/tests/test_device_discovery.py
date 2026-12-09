@@ -11,8 +11,11 @@ def test_combined_wheel_selects_cuda_backend_for_serving_devices(tmp_path, monke
     from shifter.installation import devices, native_components as components
 
     general = tmp_path / "general.json"
-    optimized = tmp_path / "optimized.json"
-    for path, architecture in ((general, "80"), (optimized, "120a")):
+    optimized = tmp_path / "_cuda_sm120a" / "component.json"
+    alternate = tmp_path / "_cuda_sm89" / "component.json"
+    optimized.parent.mkdir()
+    alternate.parent.mkdir()
+    for path, architecture in ((general, "80"), (optimized, "120a"), (alternate, "89-real")):
         path.write_text(json.dumps({
             "schema": 1, "id": "shifter/cuda/qwen", "backend": "cuda",
             "cuda_architectures": [architecture],
@@ -22,13 +25,15 @@ def test_combined_wheel_selects_cuda_backend_for_serving_devices(tmp_path, monke
     blackwell = ModuleType("shifter._cuda_sm120a._cuda")
     monkeypatch.setattr(devices, "cuda_devices", lambda: rows)
     monkeypatch.setattr(components, "_general_metadata", general)
-    monkeypatch.setattr(components, "_blackwell_metadata", optimized)
+    monkeypatch.setattr(components, "_package", tmp_path)
     monkeypatch.setattr(components, "_active_metadata", None)
     monkeypatch.setattr(components, "import_module", lambda name: blackwell)
     monkeypatch.delitem(sys.modules, "shifter._cuda", raising=False)
     monkeypatch.delattr(shifter, "_cuda", raising=False)
     assert component_availability(0)["cuda_architectures"] == ["80"]
     assert component_availability(1)["cuda_architectures"] == ["120a"]
+    assert component_availability(2, devices=[{"device": 2, "compute_capability": [8, 9]}])[
+        "cuda_architectures"] == ["89-real"]
 
     components.activate_cuda_backend([0, 1])
     assert components.active_cuda_availability(1)["cuda_architectures"] == ["80"]
@@ -101,8 +106,8 @@ def test_invalid_binary_target_rejected(target):
 def test_one_component_accepts_both_devices_without_claiming_same_features(tmp_path):
     path = tmp_path / 'component.json'
     devices = [{'device': 0, 'compute_capability': [8, 6]}, {'device': 1, 'compute_capability': [12, 0]}]
-    for architectures, features in [(['86'], {'tma': False, 'fp8_mma': False, 'e0m3': False}),
-                                    (['120a-real'], {'tma': True, 'fp8_mma': True, 'e0m3': True})]:
+    for architectures, features in [(['86'], {'tma': False, 'e0m3': False}),
+                                    (['120a-real'], {'tma': True, 'e0m3': True})]:
         path.write_text(json.dumps(dict(schema=1, id='shifter/cuda/qwen', backend='cuda',
             compute_capabilities=[[8, 6]], cuda_architectures=architectures, features=features)))
         result = component_availability(1, metadata=path, devices=devices)

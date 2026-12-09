@@ -78,3 +78,60 @@ def test_incomplete_preview_is_removed(tmp_path):
     with pytest.raises(ArtifactError, match='output coverage is incomplete'):
         writer.finish()
     assert not path.exists()
+
+
+def test_prepared_cache_keeps_p0_receipt_out_of_the_current_namespace(tmp_path):
+    from shifter.weights.adapters.sq.prepare import prepare
+
+    source = tmp_path / "checkpoint"
+    source.write_bytes(b"canonical weight")
+    metadata = {
+        "contract": {"required_features": [], "execution_profile": "test"},
+        "weights": [{"name": "weight", "codec": "resource", "core": "weight"}],
+        "model_components": {"text": {"config": {}}},
+        "parameters": {},
+        "projection_uses": [],
+        "model_metadata": {},
+    }
+
+    class Reader:
+        companions = ()
+        tensors = {"weight": {"bytes": source.stat().st_size}}
+        meta = metadata
+
+        def __init__(self, path):
+            self.f = path.open("rb")
+
+        def read(self, name):
+            assert name == "weight"
+            self.f.seek(0)
+            return self.f.read()
+
+        def close(self):
+            self.f.close()
+
+    cache = tmp_path / "cache"
+    encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode()
+    p0_identity = hashlib.sha256(b"shifter-cache-v2:" + encoded).hexdigest()
+    p0 = cache / p0_identity
+    p0.mkdir(parents=True)
+    (p0 / "receipt.json").write_text(json.dumps({
+        "adapter_version": 3, "complete": True, "identity": p0_identity,
+    }))
+
+    hits = []
+    prepared = prepare(source, cache, reader_factory=Reader, on_cache=hits.append)
+    assert prepared != p0
+    assert hits == [False]
+    with Artifact(prepared / "weights.cache") as artifact:
+        assert artifact.read_object("tensor/000000") == source.read_bytes()
+    assert prepare(source, cache, reader_factory=Reader, on_cache=hits.append) == prepared
+    assert hits == [False, True]
+
+    receipt = prepared / "receipt.json"
+    fields = json.loads(receipt.read_text())
+    assert fields["adapter_version"] == 4
+    fields["adapter_version"] = 3
+    receipt.write_text(json.dumps(fields))
+    with pytest.raises(ValueError, match="incomplete/mismatched cache"):
+        prepare(source, cache, reader_factory=Reader)

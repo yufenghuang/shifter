@@ -7,7 +7,5 @@ target_sources(shifter_native_model_loading PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/execution/profile.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/load/text.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/load/mtp.cpp"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/load/dflash.cpp"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/load/dflash2.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/load/resources.cpp"
 )

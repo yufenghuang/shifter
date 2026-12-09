@@ -17,7 +17,14 @@ from shifter.startup import startup_detail, startup_progress
 logger = logging.getLogger(__name__)
 
 
+SLOT_CACHE = 'routed expert slots'
+# Floating-point and block-scaled artifact codecs outside Shifter's integer tensor types.
+FLOATING_LOW_PRECISION_CODECS = frozenset(
+    ('nvfp4', 'fp8_e4m3fn_row_bf16', 'fp8_e4m3fn_block128x128_bf16', 'nf4_g16_e4m3fn'))
+
 class ShifterCudaRecipe:
+    supports_resource_limits = True
+    explicit_ram_cap_for_experts = True
     runtime_type='cuda'
     priority=100
     provenance={'project':'Shifter Engine','role':'Shifter-format CUDA model programs, regions and kernels'}
@@ -26,10 +33,18 @@ class ShifterCudaRecipe:
     def resolve(self,context):
         if not self.supports(context):raise ValueError('incompatible artifact architecture')
         from shifter_quant import Format
-        from shifter.weights.adapters.native_artifact.formats import (
-            FP8_BLOCK_FORMATS, FP8_ROW_FORMATS, NVFP4_FORMATS, QUANT_FORMATS,
-        )
+        from shifter.weights.shifter_gguf import GROUPED_CODECS, groupwise_conversion_error
         p = context.profile
+        if p.get('dev_overrides'):
+            raise ValueError('development overrides are supported by the Qwen4 CUDA recipe')
+        memory = p.get('memory', {})
+        backing = memory.get('backing', {})
+        experts = {'ram': 'slots'}.get(backing.get('experts'), backing.get('experts', 'auto'))
+        if backing.get('kv') not in (None, 'auto', 'device') or backing.get('engram') not in (None, 'auto'):
+            raise ValueError('the selected recipe has no compatible backing for this KV or Engram placement')
+        if backing.get('mtp_experts') not in (None, 'auto', 'device') or experts not in ('auto', 'device', 'slots') or (experts == 'slots' and self.architecture != 'qwen3_5_moe'):
+            raise ValueError('the selected recipe has no compatible expert placement')
+
         if p.get('packed_replay_inputs') is False:
             logger.warning("packed_replay_inputs=false is unavailable; the native recipe uses packed replay inputs")
         spec = native_speculation_settings(p)
@@ -50,18 +65,16 @@ class ShifterCudaRecipe:
                                "Using standard decode.", depth, context.artifact.path.name)
                 depth = 0
         by_weight = context.artifact.metadata.get('weight_components', {})
-        grouped_codecs = {'int4-g64-fp16-v1', 'int5-g64-fp16-v1',
-                          'int6-g64-fp16-v1', 'int8-g32-fp16-v1'}
         for record in context.artifact.metadata['weights']:
             families = by_weight.get(record.get('name'))
             if families and families <= {'text', 'mtp', 'proposal', 'vision', 'dflash2'} and not families & used_components:
                 continue
             codec = record['codec']
-            if codec in NVFP4_FORMATS or codec in FP8_ROW_FORMATS or codec in FP8_BLOCK_FORMATS:
+            # Shifter computes with INT4, INT8 and BF16 arithmetic only.
+            if codec in FLOATING_LOW_PRECISION_CODECS:
                 raise ValueError(f'native CUDA serving supports Shifter integer weights and BF16. Convert {codec} before serving.')
-            if codec in grouped_codecs or codec in QUANT_FORMATS:
-                raise ValueError(f'groupwise integer weights require offline conversion before serving: '
-                                 f'{record.get("name", codec)} ({codec})')
+            if codec in GROUPED_CODECS:
+                raise groupwise_conversion_error(record.get('name', codec), codec)
             if codec.startswith(('sq','shi')):
                 Format.parse(codec)
         regions=self.region_type().resolve(p.get('region_bindings'))
@@ -152,13 +165,73 @@ class ShifterCudaRecipe:
                 **configuration, 'verifier_activation': precision.get('verifier', 'auto'),
             }),
         ))
+        configuration.update(
+            expert_placement=experts,
+        )
         configuration["activation_controls"] = activation_controls
         configuration["activation_control_sources"] = activation_sources
         configuration["gguf_format_version"] = context.artifact.metadata['contract'].get('format_version')
         configuration["gguf_context_limit"] = context.artifact.metadata['config']['max_position_embeddings']
         configuration["gguf_mtp_proposal_format"] = proposal.get('format') if proposal else None
         return RecipePlan(self.id,self.runtime_type,self.architecture,context.artifact.modes,configuration,self.provenance,self)
-    def prepare(self, plan):
+    def declare_resources(self, plan):
+        """Weights from the artifact's tensor sizes; routed experts are movable on MoE models.
+
+        The sizes are those of the stored tensors, an estimate of the prepared layout. The
+        native preparation checks the granted budget and reports any shortfall.
+        """
+        from shifter.recipes.types.memory.planner import (
+            Backing, Bytes, CacheDemand, MovableResource, PlacementOption, ResourceDeclaration,
+        )
+        from shifter.weights.inspection import reader_for
+
+        c = plan.configuration
+        reader = reader_for(Path(c['artifact']))
+        try:
+            tensors = reader.tensors
+            weights = [info for name, info in tensors.items() if not name.startswith('resources.')]
+            expert_bytes = sum(info['bytes'] for info in weights if '.experts.' in info['name'])
+            weight_bytes = sum(info['bytes'] for info in weights)
+        finally:
+            reader.close()
+        placement = c.get('expert_placement', 'auto')
+        if self.architecture != 'qwen3_5_moe' or not expert_bytes:
+            return ResourceDeclaration(Bytes(weight_bytes, 0))
+        options = []
+        if placement != 'slots':
+            options.append(PlacementOption('resident', Backing.DEVICE, Bytes(expert_bytes, 0)))
+        if placement != 'device':
+            options.append(PlacementOption('slots', Backing.HOST, Bytes(0, expert_bytes), True))
+        experts = MovableResource('routed weights', expert_bytes, 0, False, tuple(options), placement != 'auto')
+        # RAM slots keep a device cache of routed weights, sized once at preparation.
+        slots = CacheDemand(SLOT_CACHE, 0, expert_bytes, serves='routed weights', idle_bindings=('resident',))
+        return ResourceDeclaration(Bytes(weight_bytes - expert_bytes, 0), (experts,), caches=(slots,))
+
+    def prepare(self, plan, budget=None):
+        if budget is None:
+            if plan.memory_limits.constrained or plan.configuration['expert_placement'] == 'slots':
+                # Direct use with memory settings: prepared inside a budget as the server would.
+                from shifter import _cuda
+                from shifter.runtime.budgets import prepare_standalone
+                return prepare_standalone(_cuda, plan)
+            return self._prepare_with_cache(plan)
+        from dataclasses import replace
+
+        from shifter import _cuda
+        from shifter.recipes.types.memory.planner import prepare_first_fitting
+        from shifter.runtime.budgets import budget_limits
+
+        def attempt(candidate):
+            configured = replace(plan, configuration={**plan.configuration, 'memory_budget': budget,
+                                                      'placements': candidate.bindings()})
+            return self._prepare_with_cache(configured)
+
+        prepared, placed = prepare_first_fitting(self.declare_resources(plan), budget_limits(budget), attempt,
+                                                 errors=(_cuda.CapacityError,))
+        prepared.placement = placed
+        return prepared
+
+    def _prepare_with_cache(self, plan):
         if plan.configuration.get('prepared_cache', False):
             return self._prepare(plan, Path(plan.configuration['cache']), persistent=True)
         with TemporaryDirectory(prefix='shifter-weights-') as directory:
@@ -220,7 +293,10 @@ class ShifterCudaRecipe:
                 architecture, conf['capacity'], conf['mtp_depth'], conf['kernel_bindings'])
             prepare_options = dict(compact_products=prefer_compact_signed_products(architecture),
                                    product_roles=products, interleave_packed=interleave_packed)
-            prepare_options['defer_sq'] = hasattr(_cuda, 'DirectSqUnavailable')
+            budget = conf.get('memory_budget')
+            prepare_options['defer_sq'] = hasattr(_cuda, 'DirectSqUnavailable') and not (
+                budget is not None and budget.host_offload
+            )
             prepare_options['reader_factory'] = type(r)
         from shifter.weights.adapters.native_artifact.cache import prepared_artifact
         from shifter.recipes.shifter.qwen3_5.cuda_program import prepare_program

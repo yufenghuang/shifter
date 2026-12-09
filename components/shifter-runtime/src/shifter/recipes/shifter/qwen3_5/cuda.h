@@ -2,8 +2,10 @@
 #pragma once
 #include <optional>
 #include "shifter/recipes/shifter/qwen3_5/components.h"
+#include "shifter/recipes/types/cuda/native/core/allocation_budget.h"
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -11,7 +13,7 @@
 #include <utility>
 #include <tuple>
 
-namespace shifter_native { struct StartupObserver; }
+namespace shifter_native { struct StartupObserver; struct AllocationBudget; }
 
 namespace shifter_native::artifact { struct DirectSqInputs; }
 
@@ -31,6 +33,10 @@ struct RecipeOptions {
     bool int8_hadamard_kv = false; // Full-vector K/V scales; normalized Q/K/V basis.
     bool protect_int8_query = false;
     std::string architecture;
+    bool serving_resources = false;
+    std::map<std::string, std::string> placements;  // the engine's placement per declared resource
+    std::shared_ptr<shifter_native::AllocationBudget> budget;  // the engine's budget for this profile when serving
+    std::string expert_placement = "auto";
     std::string shi_execution = "artifact";
     std::map<std::string, std::string> regions = region_components();
     std::map<std::string, std::string> kernels = projection_components();
@@ -62,6 +68,7 @@ class PreparedRecipe {
     PreparedRecipe(const PreparedRecipe &) = delete;
     PreparedRecipe &operator=(const PreparedRecipe &) = delete;
 
+    std::shared_ptr<shifter_native::AllocationBudget> allocation_budget() const;
     int reserve();
     void release(int slot);
     Scores execute(const std::vector<int> &ids, const std::vector<int> &positions, int slot,
