@@ -463,12 +463,15 @@ class Qwen4MoeRecipe:
         decode = precision.get('decode', activation)
         if any(value not in ('bf16', 'a16', 'int8', 'a8') for value in (prefill, decode)):
             raise ValueError('Qwen4 phase activation precision requires BF16 or INT8')
-        speculative = {'method': 'none', **profile.get('speculative', {})}
-        spec = native_speculation_settings({**profile, 'speculative': speculative}, supports_recurrent_checkpoints=True,
+        spec = native_speculation_settings(profile, supports_recurrent_checkpoints=True,
                                            supports_adaptive_depth=True)
         depth = spec.get('max_tokens', 3) if spec['method'] == 'mtp' else 0
         if spec['method'] == 'mtp' and (type(depth) is not int or not 1 <= depth <= 8):
             raise ValueError('Qwen4 MTP requires a proposal depth of 1 through 8')
+        if depth and not text.get('mtp_draft_layers', 0):
+            if profile.get('speculative', {}).get('method') == 'mtp':
+                logger.warning('MTP unavailable: the GGUF has no MTP draft block. Using standard decode.')
+            depth = 0
         if (spec['method'] not in (None, 'none', 'mtp')
                 or spec.get('mtp_draft_arithmetic') is not None
                 or spec.get('mtp_draft_head') not in (None, 'auto', 'full', 'optimized')
