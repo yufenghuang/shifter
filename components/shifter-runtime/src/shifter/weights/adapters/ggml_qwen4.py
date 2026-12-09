@@ -31,9 +31,16 @@ def _geometry(kv, source):
 
     layers = value("attention.recurrent_layers")
     ratios = value("attention.compress_ratios")
+    draft_layers = kv.get("qwen4exp.nextn_predict_layers", 0)
+    if type(draft_layers) is not int or draft_layers not in (0, 1):
+        raise ValueError("unsupported Qwen4 MTP draft layer count")
+    target_layers = layers[:-draft_layers] if draft_layers else layers
+    target_ratios = ratios[:-draft_layers] if draft_layers else ratios
+    attention_ratios = [ratio for recurrent, ratio in zip(target_layers, target_ratios) if not recurrent]
     if (len(layers) != value("block_count") or len(layers) != len(ratios)
-            or value("nextn_predict_layers") != 1 or layers[-1] or not ratios[-1]
-            or any(ratio != (0 if recurrent else ratios[-1]) for recurrent, ratio in zip(layers, ratios))):
+            or not target_layers or not attention_ratios or not attention_ratios[-1]
+            or (draft_layers and (layers[-1] or ratios[-1] != attention_ratios[-1]))
+            or any(ratio != (0 if recurrent else attention_ratios[-1]) for recurrent, ratio in zip(layers, ratios))):
         raise ValueError("unsupported Qwen4 GGUF mixer layout")
     if kv.get("shifter.qwen4.gdn_output_input_order") != "grouped":
         raise ValueError("Qwen4 GGUF requires grouped GDN value inputs")
@@ -56,14 +63,15 @@ def _geometry(kv, source):
         "ple_embed_dim": value("embedding_length_per_layer_input") * (value("ple.ngram_size")-1) * value("ple.heads_per_ngram"),
         "ngram_size": value("ple.ngram_size"), "heads_per_ngram": value("ple.heads_per_ngram"),
         "ple_conv_kernel_size": value("ple.conv_kernel"), "split_ngram_parts": len(shards),
-        "indexer_budget": value("attention.indexer.top_k"), "indexer_compress_ratio": ratios[-1],
+        "indexer_budget": value("attention.indexer.top_k"), "indexer_compress_ratio": attention_ratios[-1],
         "indexer_head_dim": value("attention.indexer.key_length"), "indexer_n_heads": value("attention.indexer.head_count"),
         "indexer_kv_heads": 1,
         "rms_norm_eps": value("attention.layer_norm_rms_epsilon"), "eos_token_id": value("ple.eos_token_id"),
         "rope_parameters": {"rope_theta": value("rope.freq_base"),
                             "partial_rotary_factor": value("rope.dimension_count") / value("attention.key_length")},
-        "ple_layer_ids": [ple[0]+1], "num_hidden_layers": len(layers)-1,
-        "layer_types": ["linear_attention" if r else "full_attention" for r in layers[:-1]],
+        "ple_layer_ids": [ple[0]+1], "num_hidden_layers": len(target_layers),
+        "mtp_draft_layers": draft_layers,
+        "layer_types": ["linear_attention" if r else "full_attention" for r in target_layers],
     }
 
 
