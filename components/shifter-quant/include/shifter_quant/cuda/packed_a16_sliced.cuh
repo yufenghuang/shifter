@@ -6,7 +6,6 @@
 
 #include "shifter_quant/cuda/memory.cuh"
 #include "shifter_quant/cuda/mma.cuh"
-#include "shifter_quant/cuda/fp8.cuh"
 #include "shifter_quant/cuda/convert.cuh"
 
 // Small-T channel-scaled INT8 or assembled S6 weights x BF16 Tensor Core mainloop.
@@ -15,7 +14,7 @@
 // integer codes are widened exactly to BF16 MMA operands; the BF16 channel multiplier is applied
 // once to the complete FP32 dot product. The public activation is never quantized.
 
-#include "shifter_quant/cuda/fp8_schedule.cuh"
+#include "shifter_quant/cuda/mma_schedule.cuh"
 #include "shifter_quant/cuda/linear_epilogue.cuh"
 
 #include <cuda_bf16.h>
@@ -39,13 +38,12 @@ __device__ __forceinline__ unsigned pquant_offset_pair_to_bf16(unsigned bits) {
 
 template <bool Compact, class Schedule, class Output, class Epilogue, class RowPolicy,
           int ChannelBits=0, bool G8Append=false, bool PackedStage=false, bool TiledWeight=false,
-          bool OffsetBytes=false, bool ExternalStorage=false>
+          bool OffsetBytes=false, bool ExternalStorage=false, bool GroupFour=false>
 __device__ __forceinline__ void pquant_a16_sliced_body(
     PquantOperands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
     int token_offset, int block_row, unsigned char* external_storage = nullptr) {
     const auto* __restrict__ x            = operands.x;
     const auto* __restrict__ weight_codes = operands.codes;
-    const auto* __restrict__ row_scales   = operands.scales;
     const int kHidden                     = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
     constexpr int ActiveTokens =
         Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kBlockTokens;
@@ -58,7 +56,7 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
     constexpr int kBlockTokens   = Schedule::kBlockTokens;
     constexpr int kTokenMmas     = kBlockTokens / 8;
     constexpr bool kCompactStage = Schedule::kExactTokens &&
-        Schedule::kActivationStage == Fp8ActivationStage::ActiveOnly;
+        Schedule::kActivationStage == SlicedActivationStage::ActiveOnly;
     constexpr int kStagedTokens  = kCompactStage ? ActiveTokens : kBlockTokens;
     static_assert(ActiveTokens >= 1 && ActiveTokens <= kBlockTokens);
     static_assert((kWarps & 1) == 0);
@@ -74,7 +72,7 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
         float partial[kWarps * kTokenMmas * 32 * 4];
     };
 
-    static_assert(sizeof(SharedStorage)+(PackedStage?Schedule::kStages*kBlockRows*(kBlockK*ChannelBits/8+((kBlockK/32+15)/16)*16):0) == Schedule::kSharedBytes);
+    static_assert(sizeof(SharedStorage)+(PackedStage?Schedule::kStages*kBlockRows*(kBlockK*ChannelBits/8+((kBlockK/(GroupFour ? 16 : 32)+15)/16)*16):0) == Schedule::kSharedBytes);
     const auto storage = [&] {
         if constexpr (ExternalStorage) return external_storage;
         else return common::shared_storage<Schedule::kSharedBytes>();
@@ -95,7 +93,7 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
 
     const auto stage_activation = [&](int stage, int group_k0) {
         constexpr auto kActivationCache = Schedule::kActivationCache;
-        constexpr bool kPadded     = Schedule::kActivationStage == Fp8ActivationStage::PaddedZero;
+        constexpr bool kPadded     = Schedule::kActivationStage == SlicedActivationStage::PaddedZero;
         constexpr int kStageTokens = kPadded ? kBlockTokens : ActiveTokens;
         constexpr int kItems       = kStageTokens * (kTileK / 8);
         for (int item = lane; item < kItems; item += 32) {
@@ -134,7 +132,7 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
             return;
         } else if constexpr(PackedStage){
             static_assert(G8Append && ChannelBits>=4 && ChannelBits<=6);
-            constexpr int PackedBytes=kBlockK*ChannelBits/8,HighBytes=kBlockK/32,Stride=PackedBytes+((HighBytes+15)/16)*16;
+            constexpr int PackedBytes=kBlockK*ChannelBits/8,HighBytes=kBlockK/(GroupFour ? 16 : 32),Stride=PackedBytes+((HighBytes+15)/16)*16;
             #pragma unroll
             for(int item=0;item<Schedule::kRowsPerLoaderWarp;++item){
                 const int row=warp*Schedule::kRowsPerLoaderWarp+item;
@@ -143,7 +141,7 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
                 for(int byte=lane*16;byte<PackedBytes;byte+=512)
                     common::cp_async<16,kWeightCache>(packed+byte,weight_codes+std::int64_t(parent)*kHidden*ChannelBits/8+group_k0*ChannelBits/8+byte);
                 for(int byte=lane*8;byte<HighBytes;byte+=256)
-                    common::cp_async<8,Cache::ca>(packed+PackedBytes+byte,operands.high+std::int64_t(parent)*kHidden/32+group_k0/32+byte);
+                    common::cp_async<8,Cache::ca>(packed+PackedBytes+byte,operands.high+std::int64_t(parent)*kHidden/(GroupFour ? 16 : 32)+group_k0/(GroupFour ? 16 : 32)+byte);
             }
             return;
         }
@@ -203,16 +201,52 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
             common::cp_wait<0>();
         __syncthreads();
         if constexpr(PackedStage){
-            constexpr int PackedBytes=kBlockK*ChannelBits/8,Stride=PackedBytes+((kBlockK/32+15)/16)*16;
+            constexpr int PackedBytes=kBlockK*ChannelBits/8,Stride=PackedBytes+((kBlockK/(GroupFour ? 16 : 32)+15)/16)*16;
             #pragma unroll
             for(int item=0;item<Schedule::kRowsPerLoaderWarp;++item){
                 const int row=warp*Schedule::kRowsPerLoaderWarp+item;
                 const auto* packed=reinterpret_cast<const unsigned char*>(&shared)+sizeof(SharedStorage)+(stage*kBlockRows+row)*Stride;
                 for(int chunk=lane;chunk<kBlockK/16;chunk+=32){
                     constexpr int center = OffsetBytes ? 64 : 128;
-                    const auto a=channel_eight<center>(packed,packed+PackedBytes,0,chunk*16,kBlockK,ChannelBits,true,false);
-                    const auto b=channel_eight<center>(packed,packed+PackedBytes,0,chunk*16+8,kBlockK,ChannelBits,true,false);
-                    common::store_vec(&code_shared[stage][row][(chunk^(row&7))*16],make_uint4(a.x,a.y,b.x,b.y));
+                    if constexpr (GroupFour && ChannelBits == 4) {
+                        static_assert(!TiledWeight && !OffsetBytes);
+                        const auto words = *reinterpret_cast<const uint2*>(packed + chunk * 8);
+                        const unsigned states = packed[PackedBytes + chunk];
+                        const uint4 codes = make_uint4(
+                            channel_append_four(words.x, states & 3, 4),
+                            channel_append_four(words.x >> 16, (states >> 2) & 3, 4),
+                            channel_append_four(words.y, (states >> 4) & 3, 4),
+                            channel_append_four(words.y >> 16, states >> 6, 4));
+                        common::store_vec(&code_shared[stage][row][(chunk^(row&7))*16], codes);
+                    } else if constexpr (GroupFour && ChannelBits == 5) {
+                        static_assert(!TiledWeight && !OffsetBytes);
+                        // Sixteen 5-bit codes: 80 bits at a 2-byte-aligned offset, four 20-bit groups.
+                        const auto* half = reinterpret_cast<const unsigned short*>(packed + chunk * 10);
+                        const unsigned a = half[0] | unsigned(half[1]) << 16, b = half[2] | unsigned(half[3]) << 16;
+                        const unsigned c = half[4];
+                        const unsigned states = packed[PackedBytes + chunk];
+                        const uint4 codes = make_uint4(
+                            channel_append_four(a, states & 3, 5),
+                            channel_append_four((a >> 20) | (b << 12), (states >> 2) & 3, 5),
+                            channel_append_four(b >> 8, (states >> 4) & 3, 5),
+                            channel_append_four((b >> 28) | (c << 4), states >> 6, 5));
+                        common::store_vec(&code_shared[stage][row][(chunk^(row&7))*16], codes);
+                    } else if constexpr (GroupFour) {
+                        static_assert(ChannelBits == 6 && !TiledWeight && !OffsetBytes);
+                        const auto* base = reinterpret_cast<const unsigned*>(packed + chunk * 12);
+                        const unsigned a = base[0], b = base[1], c = base[2];
+                        const unsigned states = packed[PackedBytes + chunk];
+                        const uint4 codes = make_uint4(
+                            channel_append_four(a, states & 3, 6),
+                            channel_append_four((a >> 24) | (b << 8), (states >> 2) & 3, 6),
+                            channel_append_four((b >> 16) | (c << 16), (states >> 4) & 3, 6),
+                            channel_append_four(c >> 8, states >> 6, 6));
+                        common::store_vec(&code_shared[stage][row][(chunk^(row&7))*16], codes);
+                    } else {
+                        const auto a=channel_eight<center>(packed,packed+PackedBytes,0,chunk*16,kBlockK,ChannelBits,true,false);
+                        const auto b=channel_eight<center>(packed,packed+PackedBytes,0,chunk*16+8,kBlockK,ChannelBits,true,false);
+                        common::store_vec(&code_shared[stage][row][(chunk^(row&7))*16],make_uint4(a.x,a.y,b.x,b.y));
+                    }
                 }
             }
             __syncthreads();
@@ -305,8 +339,8 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
             linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
         unsigned lane_scale = 0;
         if (lid < 2) {
-            lane_scale = static_cast<unsigned>(reinterpret_cast<const std::uint16_t*>(
-                row_scales)[(row_policy.weight_row(row0,gid+lid*8,operands.rows)/128)*(128+kHidden)+row_policy.weight_row(row0,gid+lid*8,operands.rows)%128]);
+            lane_scale = static_cast<unsigned>(__bfloat16_as_ushort(*pquant_output_scales<GroupFour>(operands,
+                    row_policy.weight_row(row0,gid+lid*8,operands.rows))));
         }
         const unsigned top_scale_bits    = __shfl_sync(kMask, lane_scale, lane & ~3);
         const unsigned bottom_scale_bits = __shfl_sync(kMask, lane_scale, (lane & ~3) + 1);
@@ -332,7 +366,12 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
             const int token0      = token_begin + local_token;
             const int row_a       = row_policy.weight_row(row0, gid, operands.rows);
             const int row_b       = row_policy.weight_row(row0, gid + 8, operands.rows);
-            if constexpr (RowPolicy::kPaired) {
+            if constexpr (requires { epilogue.store_parts(destination, row_a, token0, sum.x, sum.y, top_scale); }) {
+                if (local_token < live_columns) {
+                    epilogue.store_parts(destination, row_a, token0, sum.x, sum.y, top_scale);
+                    epilogue.store_parts(destination, row_b, token0, sum.z, sum.w, bottom_scale);
+                }
+            } else if constexpr (RowPolicy::kPaired) {
                 if (local_token < live_columns)
                     epilogue.apply_pair(destination, row_a, token0, sum.x * top_scale,
                                         sum.z * bottom_scale);
@@ -359,11 +398,11 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
 
 template <bool Compact, class Schedule, class Output, class Epilogue, class RowPolicy,
           int ChannelBits=0, bool G8Append=false, bool PackedStage=false, bool TiledWeight=false,
-          bool OffsetBytes=false>
+          bool OffsetBytes=false, bool GroupFour=false>
 __global__ __launch_bounds__(Schedule::kThreads,Schedule::kMinBlocksPerSm)
 void pquant_a16_sliced_kernel(PquantOperands p,Output out,Epilogue ep,RowPolicy rows,int token_offset){
     pquant_a16_sliced_body<Compact, Schedule, Output, Epilogue, RowPolicy,
-                           ChannelBits, G8Append, PackedStage, TiledWeight, OffsetBytes>(
+                           ChannelBits, G8Append, PackedStage, TiledWeight, OffsetBytes, false, GroupFour>(
         p, out, ep, rows, token_offset, int(blockIdx.x));
 }
 

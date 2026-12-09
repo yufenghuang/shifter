@@ -26,12 +26,9 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * Vector codecs and K/V profile composition are defined in shifter_native/kv_cache_format.h.
  * BF16 cache mode copies K bit-for-bit and stores V as FP16_RNE(BF16 input). Quantized
  * int8-hadamard uses one FP16 scale over the full H256-transformed K or V head.
- * Other quantized code and scale groups run along contiguous features: INT8 G64/FP16, FP8 G128/UE8M0,
- * NVFP4 G16/UE4M3. One FP8 D256 vector occupies 256 code bytes and two scale bytes;
- * one NVFP4 vector occupies 128 code bytes and sixteen scale bytes. K8V4 composes
- * the same FP8 K codec and NVFP4 V codec.
+ * INT8 G64 code and FP16 scale groups run along contiguous features.
  *
- * INT8 and FP8 apply the fixed normalized D256 Hadamard preparation to K; NVFP4 and K8V4 apply it
+ * INT8 G64 applies the fixed normalized D256 Hadamard preparation to K; int8-hadamard applies it
  * to both K and V. Every transform is evaluated in FP32 from represented BF16 source values. The
  * paired Q and output interpretation belongs to the causal softmax_attention contract. Transform
  * results and raw code/scale bytes are not standalone mathematical outputs. Standalone and fused

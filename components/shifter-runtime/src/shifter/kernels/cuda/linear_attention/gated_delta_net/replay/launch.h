@@ -6,13 +6,16 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <stdexcept>
+#include <optional>
+#include "shifter/kernels/cuda/linear_attention/gated_delta_net/operands.h"
 
 namespace shifter_native::ops::detail::gated_delta_net {
-inline constexpr std::int32_t kMaximumReplayRows = 8;
+inline constexpr std::int32_t kMaximumReplayRows = 32;
 
 enum class FoldGeometryId { Layers48Heads48, Layers30Heads32, Layers36Heads48, Layers36Heads24 };
 
-inline FoldGeometryId select_fold_geometry(const GdnReplayRecordSpec& spec) {
+inline std::optional<FoldGeometryId> find_fold_geometry(const GdnReplayRecordSpec& spec) {
+    if (spec.key_dim != kStateDim || spec.value_dim != kStateDim) return std::nullopt;
     if (spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240) {
         if (spec.layers == 48) return FoldGeometryId::Layers48Heads48;
         if (spec.layers == 36) return FoldGeometryId::Layers36Heads48;
@@ -23,6 +26,11 @@ inline FoldGeometryId select_fold_geometry(const GdnReplayRecordSpec& spec) {
     if (spec.layers == 36 && spec.qk_heads == 8 && spec.value_heads == 24 &&
         spec.conv_channels == 5120)
         return FoldGeometryId::Layers36Heads24;
+    return std::nullopt;
+}
+
+inline FoldGeometryId select_fold_geometry(const GdnReplayRecordSpec& spec) {
+    if (const auto geometry = find_fold_geometry(spec)) return *geometry;
     throw std::invalid_argument("gdn_replay_fold: unsupported record geometry");
 }
 

@@ -15,10 +15,16 @@ __global__ void gdn_projected_conv_kernel(
     const __nv_bfloat16* state_read, const std::int32_t* __restrict__ valid_columns,
     const std::int64_t* __restrict__ source_offsets, __nv_bfloat16* __restrict__ query,
     __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t width,
-    Publish publish) {
+    Publish publish, int channels, int query_rows, int key_rows, int value_rows) {
     static_assert(Channels == QueryRows + KeyRows + ValueRows);
+    if constexpr (Channels != 0) {
+        channels = Channels;
+        query_rows = QueryRows;
+        key_rows = KeyRows;
+        value_rows = ValueRows;
+    }
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= Channels) { return; }
+    if (row >= channels) { return; }
     const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
     if constexpr (StaticWidth != 0) { width = StaticWidth; }
 
@@ -26,34 +32,34 @@ __global__ void gdn_projected_conv_kernel(
     valid                           = valid < 0 ? 0 : (valid > width ? width : valid);
     const std::int64_t initial_base = source_offsets[batch] / 2;
     float s0                        = __bfloat162float(state_read[initial_base + row]);
-    float s1                        = __bfloat162float(state_read[initial_base + Channels + row]);
-    float s2       = __bfloat162float(state_read[initial_base + 2LL * Channels + row]);
+    float s1                        = __bfloat162float(state_read[initial_base + channels + row]);
+    float s2       = __bfloat162float(state_read[initial_base + 2LL * channels + row]);
     const float w0 = __bfloat162float(conv_weight[row]);
-    const float w1 = __bfloat162float(conv_weight[Channels + row]);
-    const float w2 = __bfloat162float(conv_weight[2LL * Channels + row]);
-    const float w3 = __bfloat162float(conv_weight[3LL * Channels + row]);
+    const float w1 = __bfloat162float(conv_weight[channels + row]);
+    const float w2 = __bfloat162float(conv_weight[2LL * channels + row]);
+    const float w3 = __bfloat162float(conv_weight[3LL * channels + row]);
 
     for (std::int32_t token = 0; token < width; ++token) {
         const std::int64_t column = static_cast<std::int64_t>(batch) * width + token;
         if (token >= valid) {
-            if (row < QueryRows) {
-                query[column * QueryRows + row] = __float2bfloat16_rn(0.0F);
-            } else if (row < QueryRows + KeyRows) {
-                key[column * KeyRows + row - QueryRows] = __float2bfloat16_rn(0.0F);
+            if (row < query_rows) {
+                query[column * query_rows + row] = __float2bfloat16_rn(0.0F);
+            } else if (row < query_rows + key_rows) {
+                key[column * key_rows + row - query_rows] = __float2bfloat16_rn(0.0F);
             } else {
-                value[column * ValueRows + row - QueryRows - KeyRows] = __float2bfloat16_rn(0.0F);
+                value[column * value_rows + row - query_rows - key_rows] = __float2bfloat16_rn(0.0F);
             }
             continue;
         }
 
-        const float p              = __bfloat162float(projected[column * Channels + row]);
+        const float p              = __bfloat162float(projected[column * channels + row]);
         const __nv_bfloat16 output = causal_conv4_silu(w0, w1, w2, w3, s0, s1, s2, p);
-        if (row < QueryRows) {
-            query[column * QueryRows + row] = output;
-        } else if (row < QueryRows + KeyRows) {
-            key[column * KeyRows + row - QueryRows] = output;
+        if (row < query_rows) {
+            query[column * query_rows + row] = output;
+        } else if (row < query_rows + key_rows) {
+            key[column * key_rows + row - query_rows] = output;
         } else {
-            value[column * ValueRows + row - QueryRows - KeyRows] = output;
+            value[column * value_rows + row - query_rows - key_rows] = output;
         }
         publish.publish(token, batch, row, s1, s2, p);
         s0 = s1;
@@ -84,12 +90,14 @@ void launch(const Tensor& projected, const Tensor& conv_weight,
                         : static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
                     static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-                    static_cast<__nv_bfloat16*>(value.data), width, publish);
+                    static_cast<__nv_bfloat16*>(value.data), width, publish,
+                    Channels, QueryRows, KeyRows, ValueRows);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
-    const dim3 grid((Channels + kDefaultThreads - 1) / kDefaultThreads,
+    const int channels = Channels ? Channels : projected.ne[0];
+    const dim3 grid((channels + kDefaultThreads - 1) / kDefaultThreads,
                     static_cast<unsigned>(batch));
     gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0>
         <<<grid, kDefaultThreads, 0, stream>>>(
@@ -102,7 +110,8 @@ void launch(const Tensor& projected, const Tensor& conv_weight,
                                           : static_cast<const std::int32_t*>(valid_columns.data),
             static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
             static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), width, publish);
+            static_cast<__nv_bfloat16*>(value.data), width, publish, channels,
+            query.ne[0], key.ne[0], value.ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -130,7 +139,11 @@ void dispatch(const Tensor& projected, const Tensor& conv_weight,
         return;
     }
 #endif
-    throw std::invalid_argument("GDN projected-conv received an unregistered geometry");
+    if (query.ne[0] <= 0 || key.ne[0] <= 0 || value.ne[0] <= 0 ||
+        std::int64_t(query.ne[0]) + key.ne[0] + value.ne[0] != projected.ne[0])
+        throw std::invalid_argument("GDN projected-conv split rows must partition the input");
+    launch<0, 0, 0, 0>(projected, conv_weight, state_read, valid_columns, query,
+                       key, value, publish, stream);
 }
 
 } // namespace

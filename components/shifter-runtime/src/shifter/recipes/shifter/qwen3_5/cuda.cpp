@@ -1,3 +1,6 @@
+#include "shifter/recipes/types/cuda/native/core/memory_plan.h"
+#include "shifter/recipes/types/cuda/native/core/serving_memory.h"
+#include "shifter/regions/shared/cuda/moe/mapped_expert_slots.h"
 #include "shifter/kernels/cuda/linear/pquant/products/products.h"
 #include "shifter/kernels/cuda/linear/pquant/packed_tiling.h"
 #include "shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/launch.h"
@@ -8,6 +11,7 @@
 #include "shifter/native/include/shifter_native/ops/projection_phase.h"
 #include "shifter/native/include/shifter_native/ops/sequence.h"
 #include "shifter/native/include/shifter_native/ops/indexing.h"
+#include "shifter/native/include/shifter_native/ops/gdn_replay.h"
 #include "shifter/recipes/shifter/qwen3_5/native/execution/linear.h"
 #include "shifter/recipes/shifter/qwen3_5/native/execution/mtp.h"
 #include "shifter/recipes/shifter/qwen3_5/native/execution/profile.h"
@@ -47,6 +51,8 @@ DeviceBuffer shi4_three_prepare(const Weight &, cudaStream_t);
 #include <vector>
 namespace shifter::recipes::qwen35 {
 using namespace shifter_native;
+// Adaptive expert-slot decay and promotion limit.
+constexpr cuda_slots::SlotPolicy kExpertSlotPolicy{0.85f, 96};
 namespace {
 constexpr auto moe_experts_pin = "moe_experts";
 constexpr auto moe_per_token = "shifter/kernels/cuda/moe-expert-per-token-v1";
@@ -93,7 +99,7 @@ bool valid_projection_components(std::map<std::string, std::string> selected) {
         selected.erase(pin);
     }
     if (const auto pin = selected.find(signed_product_role); pin != selected.end()) {
-        if (pin->second != signed_product_general && pin->second != signed_product_rtx4090 &&
+        if (pin->second != signed_product_general && pin->second != signed_product_wide_tiles &&
             pin->second != signed_product_e0m3) return false;
         selected.erase(pin);
     }
@@ -101,7 +107,7 @@ bool valid_projection_components(std::map<std::string, std::string> selected) {
         auto pin = selected.find(role);
         if (pin == selected.end()) continue;
         if (pin->second != shi4_general && pin->second != shi4_three_stage_wide &&
-            !rtx5090_shi4_binding(pin->second)) return false;
+            !shi4_three_plane_binding(pin->second)) return false;
         selected.erase(pin);
     }
     return selected == projection_components();
@@ -161,6 +167,9 @@ struct PreparedRecipe::Impl {
     std::unique_ptr<q::ModelShard> model;
     std::shared_ptr<const q::execution::ModelProfile> profile;
     std::unique_ptr<q::execution::Parameters> parameters;
+    std::shared_ptr<AllocationBudget> allocation_budget;
+    std::vector<std::unique_ptr<models::moe::MappedExpertSlots>> mapped_expert_slots;
+    std::size_t slot_payload_bytes = 0;
     std::unique_ptr<ops::library::Owner> library_plans;
     std::unique_ptr<q::detail::SequencePlanImpl> plan;
     std::unique_ptr<q::Resources> resources;
@@ -339,7 +348,7 @@ struct PreparedRecipe::Impl {
             verifying && selected_kernels.contains(moe_verifier_gate_role),
             verifying && binding_request(selected_kernels, sq_verifier_role) == sq_wide_tiled_schedule,
             verifying && selected_kernels.contains(signed_product_verifier_role),
-            verifying && device.compute_capability() >= 80 &&
+            verifying && supports_joint_qkv_verifier(device.capabilities()) &&
                 selected_kernels.contains(qkv_verifier_role),
             verifying && selected_kernels.contains(gdn_record_role),
         });
@@ -434,7 +443,11 @@ struct PreparedRecipe::Impl {
         selected_kernels = selected;
     }
     std::map<std::string, std::string> kernel_bindings() const { return selected_kernels; }
-    std::map<std::string, std::string> component_bindings() const { return selected_regions; }
+    std::map<std::string, std::string> component_bindings() const {
+        auto bindings = selected_regions;
+        if (!mapped_expert_slots.empty()) bindings["expert_weights"] = "slots";
+        return bindings;
+    }
     Impl(const artifact::Reader &reader, int ordinal, int max_context, int max_chunk, int capacity,
          int output_capacity, bool cuda_graphs, bool protected_a8, int mtp_depth,
          bool optimized_head, bool int8_hadamard_kv, bool protect_query,
@@ -445,7 +458,8 @@ struct PreparedRecipe::Impl {
          std::string_view vocabulary_binding = {},
          bool wide_tiled_verifier = false, bool deferred_replay = false,
          const artifact::DirectSqInputs* direct_sq = nullptr,
-         const StartupObserver* startup_observer = nullptr)
+         const StartupObserver* startup_observer = nullptr,
+         const RecipeOptions* serving = nullptr)
         : device(shifter_binding::checked_device(ordinal)), blas(ordinal), context(max_context), chunk(max_chunk),
           slots(capacity), max_outputs(output_capacity), depth(mtp_depth),
           optimized_proposal(optimized_head), graphs(cuda_graphs), protect(protected_a8),
@@ -493,12 +507,41 @@ struct PreparedRecipe::Impl {
             std::max(std::min(chunk, context), slots * (depth + 1)));
         // 2. Bind weights to prepared projection/region operands.
         auto weights = q::resolve_load(reader, definition, device.device());
-        const auto initial_memory = device_memory_snapshot(device.device());
-        const auto limit = runtime::device_budget(initial_memory.available_bytes());
-        runtime::StartupMemoryBudget budget(initial_memory, limit,
-                                            0, weights.materialization().host_capacity_bytes);
+        const auto available_at_start = device_available();
+        bool host_experts = false;
+        if (serving && serving->serving_resources) {
+            std::optional<q::ResolvedLoadPlan> host_weights;
+            bool slot_capable = std::holds_alternative<q::MoeConfig>(profile->config.text.ffn);
+            for (const auto& layer : definition->weights().text.layers)
+                if (const auto* moe = std::get_if<q::MoeWeights>(&layer.ffn)) {
+                    const auto& bank = definition->expert_banks()[moe->bank.index];
+                    slot_capable &= models::moe::MappedExpertSlots::supported(bank.gate_up.layout) &&
+                                    models::moe::MappedExpertSlots::supported(bank.down.layout);
+                }
+            // The engine chose the placement from the recipe's declaration
+            // (recipes/shifter/cuda.py); a refusal here lets it try the next plan.
+            const auto found = serving->placements.find("routed weights");
+            const std::string binding = found == serving->placements.end() ? "resident" : found->second;
+            if (binding == "slots") {
+                if (!slot_capable)
+                    throw runtime::CapacityError("routed weights: this artifact's expert layouts do not support RAM slots", 0);
+                host_weights.emplace(q::resolve_load(reader, definition, device.device(), Device::cpu()));
+                if (host_weights->materialization().host_capacity_bytes > host_available())
+                    throw runtime::CapacityError("routed weights: RAM slots exceed the profile's host budget", 0);
+                weights = std::move(*host_weights);
+                host_experts = true;
+            } else if (binding != "resident") {
+                throw std::invalid_argument("Qwen3.5 has no binding " + binding + " for routed weights");
+            }
+            const auto device_bytes = weights.materialization().device_capacity_bytes;
+            if (device_bytes > available_at_start)
+                throw runtime::CapacityError("Qwen3.5 weights need " + std::to_string((device_bytes - available_at_start + 1048575) >> 20) +
+                                             " MiB more device memory", device_bytes - available_at_start);
+        }
+        const auto budget = runtime::StartupMemoryBudget::observe(
+            device.device(), 0, weights.materialization().host_capacity_bytes);
         const auto check_budget = [&](std::size_t bytes, const char* feature) {
-            const auto available = budget.allocation_available(device_memory_snapshot(device.device()));
+            const auto available = budget.allocation_available(device.device());
             if (bytes > available)
                 throw std::runtime_error(std::string("CUDA memory budget for ") + feature +
                     ": " + std::to_string(bytes) + " bytes required, " +
@@ -535,7 +578,7 @@ struct PreparedRecipe::Impl {
         const auto base_bytes = plan->persistent.bytes + plan->persistent.context_bytes +
                                 plan->workspace.capacity + output_bytes;
         check_budget(base_bytes, depth ? "request state, workspace and MTP" : "request state and workspace");
-        const auto available = budget.allocation_available(device_memory_snapshot(device.device()));
+        const auto available = budget.allocation_available(device.device());
         available_preparation_bytes = available > base_bytes ? available - base_bytes : 0;
         if (chunk >= kPackedBalancedDenseMinTokens) {
             // One reused projection buffer. Device-resident model weights stay packed.
@@ -566,19 +609,18 @@ struct PreparedRecipe::Impl {
         packed_tiling_automatic = packed_binding.empty() && product_operands.empty() &&
             std::holds_alternative<q::DenseConfig>(profile->config.text.ffn) &&
             prefer_append_shift_tiles(slots, depth);
-        if (product_operands.empty() &&
+        if (!host_experts && product_operands.empty() &&
             (packed_binding == packed_tiling_binding || packed_tiling_automatic)) {
-            if (const auto* moe = std::get_if<q::MoeConfig>(&profile->config.text.ffn);
-                moe && device.compute_capability() >= 80) {
+            if (const auto* moe = std::get_if<q::MoeConfig>(&profile->config.text.ffn)) {
                 const int hidden_rows = profile->config.text.hidden_size;
                 const int expert_rows = moe->moe_intermediate_size;
                 using ops::detail::moe_cuda::groupwise_int::prepare_expert_tiles;
                 for (auto& layer : parameters->text.layers) {
                     auto& bank = std::get<models::moe::Parameters>(layer.ffn).resident;
                     tiled_expert_weights += prepare_expert_tiles(bank.gate_up, bank.count,
-                        2 * expert_rows, hidden_rows, device.stream());
+                        2 * expert_rows, hidden_rows, device.execution_view());
                     tiled_expert_weights += prepare_expert_tiles(bank.down, bank.count,
-                        hidden_rows, expert_rows, device.stream());
+                        hidden_rows, expert_rows, device.execution_view());
                 }
                 if (tiled_expert_weights) device.synchronize();
             } else {
@@ -604,10 +646,35 @@ struct PreparedRecipe::Impl {
             }
         }
         resources = std::make_unique<q::Resources>(device, plan->persistent, plan->workspace);
-        if (deferred_replay && device.compute_capability() >= 80 && depth == 3 && slots == 8 &&
-            resources->replay_records) {
+        if (host_experts) {
+            std::size_t bytes_per_slot = 0;
+            int max_slots = std::numeric_limits<int>::max();
+            for (auto& layer : parameters->text.layers) {
+                auto& ffn = std::get<models::moe::Parameters>(layer.ffn);
+                const auto& bank = model->expert_banks()[ffn.bank.index];
+                bytes_per_slot += models::moe::MappedExpertSlots::slot_bytes(bank.gate_up.layout) +
+                                  models::moe::MappedExpertSlots::slot_bytes(bank.down.layout);
+                max_slots = std::min(max_slots, int(bank.gate_up.layout.region.count));
+            }
+            const auto allowance = runtime::cache_allowance(0, available_preparation_bytes,
+                std::size_t(256) << 20, 0, bytes_per_slot * max_slots);
+            // The slot cache takes what preparation left within the budget; one slot per layer
+            // is the working minimum.
+            const int quota = int(allowance.bytes / bytes_per_slot);
+            if (!quota) throw DeviceAllocationError("routed expert slot cache", bytes_per_slot);
+            for (auto& layer : parameters->text.layers) {
+                auto& ffn = std::get<models::moe::Parameters>(layer.ffn);
+                const auto& bank = model->expert_banks()[ffn.bank.index];
+                auto cache = std::make_unique<models::moe::MappedExpertSlots>(bank, device.device(), quota, kExpertSlotPolicy);
+                ffn.resident = cache->view();
+                mapped_expert_slots.push_back(std::move(cache));
+            }
+            slot_payload_bytes = bytes_per_slot * quota;
+            available_preparation_bytes -= std::min(available_preparation_bytes, slot_payload_bytes);
+        }
+        if (deferred_replay && resources->replay_records) {
             const auto& spec = resources->replay_records->spec;
-            if (spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48) {
+            if (ops::supports_deferred_gdn_replay(device.capabilities(), spec, depth, slots)) {
                 LayoutBuilder builder;
                 const auto layout = plan_gdn_replay_records(builder, spec);
                 const auto bytes = builder.finish();
@@ -919,7 +986,6 @@ struct PreparedRecipe::Impl {
         head(parameters->text.output_head);
         if (parameters->mtp) head(parameters->mtp->output_head);
         if (parameters->proposal) head(parameters->proposal->head);
-        if (parameters->draft) head(parameters->draft->output_head);
         const auto a4 = [&](q::execution::LinearParameters& projection) {
             auto& w = projection.weight;
             if (!ops::allows_a4(projection.policy) || w.pre_rotation_scales || w.k != 5120 ||
@@ -959,8 +1025,7 @@ struct PreparedRecipe::Impl {
         };
         std::vector<Entry> entries;
         std::size_t maximum_upload = 0;
-        const auto gpu = shifter_binding::device_properties(device.device().index());
-        const auto schedule = select_signed_product_schedule(device.compute_capability(), gpu.name, requested);
+        const auto schedule = select_signed_product_schedule(device.capabilities(), requested);
         if (requested == signed_product_e0m3 && schedule != SignedProductSchedule::E0M3) {
             // An explicit symmetric operand range must not fall through to signed INT4.
             std::clog << "Warning: E0M3 signed products are unavailable on this CUDA build/device; using packed A8\n";
@@ -990,10 +1055,10 @@ struct PreparedRecipe::Impl {
             const auto first = table.front() >> 2;
             const bool compact = count == 2 && bound.layout == QuantLayout::PquantChannelM128CompactProductsH512 &&
                                  (table.front() & 3) == 2;
-            if (compact && device.compute_capability() / 10 != 8)
+            if (compact && !supports_compact_signed_products(device.capabilities()))
                 continue;
-            if (canonical_g4 && device.compute_capability() < 80)
-                throw std::invalid_argument("signed INT4 1P requires SM80 or newer for " + weight.name);
+            if (canonical_g4 && !supports_canonical_signed_product(device.capabilities()))
+                throw std::invalid_argument("signed INT4 1P has no compatible CUDA binding for " + weight.name);
             const bool canonical = canonical_g4 || compact;
             const std::uint32_t tag = canonical_g4 ? 1 : (compact ? 2 : 3);
             const bool from_core = !canonical && object.empty();
@@ -1188,7 +1253,7 @@ struct PreparedRecipe::Impl {
 
     bool tile_balanced(const Weight& weight, const char* role) const {
         return weight.shi_three_stage_wide ||
-            prefer_balanced_tiles(device.compute_capability(), weight.shi_three_rtx5090,
+            prefer_balanced_tiles(device.capabilities(), weight.shi_three_plane,
                                   slots, depth, binding_request(selected_kernels, role));
     }
 
@@ -1246,7 +1311,7 @@ struct PreparedRecipe::Impl {
                 auto& mixer = std::get<Prepared>(parameters->text.layers[i].mixer);
                 if (auto* pair = std::get_if<ops::PairedProjectionWeights>(&mixer.projection);
                     pair && ops::detail::supports_paired_tiled_verification(
-                        pair->first, pair->second, device.compute_capability(), depth + 1)) {
+                        pair->first, pair->second, device.capabilities(), depth + 1)) {
                     add(pair->first, {binding.query, binding.key});
                     if constexpr (std::is_same_v<Binding, q::AttentionWeights>)
                         add(pair->second, {binding.gate, binding.value});
@@ -1357,7 +1422,7 @@ struct PreparedRecipe::Impl {
         std::vector<Weight *> weights;
         if (three_product) {
             device.bind_to_current_thread();
-            const auto gpu = shifter_binding::device_properties(device.device().index());
+            const auto gpu = device.properties();
             for (std::size_t i = 0; i < parameters->text.layers.size(); ++i) {
                 auto& p = std::get<q::execution::DenseParameters>(parameters->text.layers[i].ffn);
                 const auto prepare_projection = [&](q::execution::LinearParameters& projection,
@@ -1371,11 +1436,11 @@ struct PreparedRecipe::Impl {
                                                      static_clipping, ops::allows_a4(projection.policy),
                                                      requested, gpu);
                     ++shi4_3p_projections[operation - 1];
-                    if (w.pre_rotation_scales && !w.shi_three_rtx5090)
+                    if (w.pre_rotation_scales && !w.shi_three_plane)
                         derived.push_back(ops::detail::balanced_three_prepare(w, device.stream()));
                     else
                         derived.push_back(ops::detail::shi4_three_prepare(w, device.stream()));
-                    tuned_count += w.shi_three_rtx5090;
+                    tuned_count += w.shi_three_plane;
                     weights.push_back(&w);
                 };
                 prepare_projection(p.gate_up, shi4_gate_pin, 2, tuned_shi4_gate_up);
@@ -1855,7 +1920,7 @@ struct PreparedRecipe::Impl {
             ? resources->persistent.size() + previous_replay_storage.size() : 0;
         d["output_bytes"] = logits_buffer.size() + selected_buffer.size();
         d["graph_oom_fallbacks"] = graph_oom_fallbacks;
-        d["device_compute_capability"] = device.compute_capability();
+        d["device_compute_capability"] = device.capabilities().capability;
         d["tiled_dense_weights"] = tiled_dense_weights;
         d["tiled_expert_weights"] = tiled_expert_weights;
         d["tiled_append_shift_weights"] = tiled_append_shift_weights;
@@ -1885,8 +1950,8 @@ struct PreparedRecipe::Impl {
             [](const auto& slice) { return slice.compact_sq2; });
         d["sm8x_cutlass_product_slices"] = std::count_if(signed_product_slices.begin(), signed_product_slices.end(),
             [](const auto& slice) { return slice.schedule == SignedProductSchedule::CutlassSm8x; });
-        d["rtx4090_product_slices"] = std::count_if(signed_product_slices.begin(), signed_product_slices.end(),
-            [](const auto& slice) { return slice.schedule == SignedProductSchedule::Rtx4090; });
+        d["wide_tile_product_slices"] = std::count_if(signed_product_slices.begin(), signed_product_slices.end(),
+            [](const auto& slice) { return slice.schedule == SignedProductSchedule::WideTiles; });
         d["e0m3_one_product_slices"] = std::count_if(signed_product_slices.begin(), signed_product_slices.end(),
             [](const auto& slice) { return slice.products == 1 && slice.schedule == SignedProductSchedule::E0M3; });
         d["head_int8_activations_bindings"] = head_activation_bindings;
@@ -1897,11 +1962,13 @@ struct PreparedRecipe::Impl {
             derived += b.size();
         d["vocabulary_transpose_bytes"] = blas.vocabulary_transpose_bytes();
         d["derived_projection_bytes"] = derived + blas.vocabulary_transpose_bytes();
-        d["shi4_3p_rtx5090_gate_up"] = tuned_shi4_gate_up;
-        d["shi4_3p_rtx5090_down"] = tuned_shi4_down;
+        d["shi4_three_plane_gate_up"] = tuned_shi4_gate_up;
+        d["shi4_three_plane_down"] = tuned_shi4_down;
         d["verifier_a4_min_columns"] = verifier_a4_min_columns;
         d["shi4_verifier_a4_gate_up"] = shi4_verifier_a4_gate_up;
         d["shi4_verifier_a4_down"] = shi4_verifier_a4_down;
+        d["expert_slot_payload_bytes"] = slot_payload_bytes;
+        d["managed_host_bytes"] = allocation_budget ? allocation_budget->host_used.load() : 0;
         d["library_weights_bytes"] = library_plans ? library_plans->resident_bytes() : 0;
         d["library_workspace_bytes"] = library_plans ? library_plans->workspace_bytes() : 0;
         return d;
@@ -1925,12 +1992,14 @@ struct PreparedRecipe::Impl {
         shi_three_buffers.clear();
         blas.clear_vocabulary_transpose();
         parameters.reset();
+        mapped_expert_slots.clear();
         library_plans.reset();
         model.reset();
         logits_buffer = DeviceBuffer();
         selected_buffer = DeviceBuffer();
         profile.reset();
         definition.reset();
+        allocation_budget.reset();
     }
 };
 
@@ -1985,6 +2054,12 @@ PreparedRecipe::PreparedRecipe(const std::string &path, const RecipeOptions &opt
     if (arch != (options.architecture == "qwen3_5_moe" ? models::Architecture::Qwen3_5Moe
                                                        : models::Architecture::Qwen3_5))
         throw std::invalid_argument("recipe architecture differs from artifact");
+    std::shared_ptr<AllocationBudget> resources;
+    if (options.serving_resources) {
+        if (!options.budget) throw std::invalid_argument("Qwen3.5 serving needs an engine memory budget");
+        resources = options.budget;
+    }
+    AllocationBudgetScope scope(resources);
     impl_ = std::make_unique<Impl>(reader, options.device, options.context, options.chunk,
                                    options.capacity, options.output_capacity, options.graphs,
                                    options.protected_a8, options.mtp_depth,
@@ -1996,7 +2071,8 @@ PreparedRecipe::PreparedRecipe(const std::string &path, const RecipeOptions &opt
                                    binding_request(options.kernels, vocabulary_projection_role),
                                    binding_request(options.kernels, sq_verifier_role) == sq_wide_tiled_schedule,
                                    binding_request(options.kernels, gdn_replay_role) == gdn_fused_replay,
-                                   direct_sq, startup_observer);
+                                   direct_sq, startup_observer, &options);
+    impl_->allocation_budget = std::move(resources);
     impl_->bind_regions(options.regions);
     impl_->bind_kernels(options.kernels);
     const bool three = options.shi_execution == "three-product-dynamic" || !options.three_product_clipping.empty();
@@ -2028,25 +2104,32 @@ PreparedRecipe::PreparedRecipe(const std::string &path, int device, int context,
     : impl_(std::make_unique<Impl>(artifact::Reader(path), device, context, chunk, capacity, outputs, graphs, protect,
                                    depth, optimized, false, false)) {}
 PreparedRecipe::~PreparedRecipe() = default;
+std::shared_ptr<AllocationBudget> PreparedRecipe::allocation_budget() const {
+    return impl_->allocation_budget;
+}
 int PreparedRecipe::reserve() { return impl_->reserve(); }
 void PreparedRecipe::release(int slot) { impl_->release(slot); }
 Scores PreparedRecipe::execute(const std::vector<int> &ids, const std::vector<int> &pos, int slot,
                                const std::vector<int> &outputs, bool padded,
                                std::uintptr_t device_output) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     return impl_->execute(ids, pos, slot, outputs, padded, device_output);
 }
 Scores PreparedRecipe::execute_decode_batch(const std::vector<int> &ids, const std::vector<int> &positions,
                                             const std::vector<int> &slots, std::uintptr_t output) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     return impl_->execute_decode_batch(ids, positions, slots, output);
 }
 std::vector<int> PreparedRecipe::draft(int slot, int pending, int count) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     return impl_->draft(slot, pending, count);
 }
 std::vector<std::vector<int>> PreparedRecipe::draft_batch(const std::vector<int> &slots,
                                                          const std::vector<int> &pending, int count) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     return impl_->draft_batch(slots, pending, count);
 }
@@ -2058,18 +2141,22 @@ std::pair<std::vector<std::vector<int>>, Scores> PreparedRecipe::propose_verify_
 }
 Scores PreparedRecipe::verify_batch(const std::vector<int> &slots,
                                     const std::vector<std::vector<int>> &ids, std::uintptr_t output) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     return impl_->verify_batch(slots, ids, output);
 }
 Scores PreparedRecipe::verify(int slot, const std::vector<int> &ids, std::uintptr_t output) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     return impl_->verify(slot, ids, output);
 }
 void PreparedRecipe::commit(int slot, int count) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     impl_->commit(slot, count);
 }
 void PreparedRecipe::commit_batch(const std::vector<int> &slots, const std::vector<int> &counts) {
+    AllocationBudgetScope allocation(impl_->allocation_budget);
     ops::detail::PquantBlasScope numerical(impl_->blas);
     impl_->commit_batch(slots, counts);
 }

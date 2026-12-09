@@ -57,34 +57,6 @@ struct MtpWeights {
     WeightUseId output_head_use;
 };
 
-struct DraftAttentionWeights {
-    WeightId query, key, value, context_key, context_value;
-    WeightId query_norm, key_norm, output;
-};
-
-struct DynamicConvWeights {
-    WeightId base_kernel, kernel_projection;
-};
-
-struct DraftBlockWeights {
-    WeightId input_norm, post_attention_norm;
-    DraftAttentionWeights attention;
-    DenseWeights mlp;
-    std::optional<DynamicConvWeights> attention_conv, mlp_conv;
-};
-
-struct SelectorWeights {
-    WeightId hidden_projection, predecessor_codebook, successor_codebook;
-};
-
-struct DraftWeights {
-    WeightId feature_projection, context_norm, final_norm;
-    std::vector<DraftBlockWeights> layers;
-    std::optional<SelectorWeights> selector;
-    WeightId token_embedding, output_head;
-    WeightUseId output_head_use;
-};
-
 struct ProposalWeights {
     WeightId head;
     std::optional<WeightId> token_ids;
@@ -97,7 +69,6 @@ struct ModelWeights {
     TextWeights text;
     std::optional<qwen::VisionWeights> vision;
     std::optional<MtpWeights> mtp;
-    std::optional<DraftWeights> draft;
     std::optional<ProposalWeights> proposal;
 };
 

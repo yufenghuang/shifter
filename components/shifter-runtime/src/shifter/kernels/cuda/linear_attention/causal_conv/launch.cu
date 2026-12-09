@@ -100,6 +100,45 @@ void launch_token_parallel(const Tensor& x, const Tensor& weight, const Tensor& 
     CUDA_CHECK(cudaGetLastError());
 }
 
+struct RuntimeSplit {
+    __nv_bfloat16 *out0, *out1, *out2;
+    int rows0, rows1, rows2;
+
+    __device__ CausalConvOutputColumn<__nv_bfloat16> column(std::int64_t row) const {
+        if (row < rows0) return {out0 + row, rows0};
+        row -= rows0;
+        if (row < rows1) return {out1 + row, rows1};
+        return {out2 + row - rows1, rows2};
+    }
+};
+
+void launch_generic_split(const Tensor& x, const Tensor& weight, const Tensor& state_in,
+                          Tensor& state_out, Tensor& out0, Tensor& out1, Tensor& out2,
+                          cudaStream_t stream) {
+    const int channels = x.ne[0], tokens = x.ne[1];
+    const auto* input = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* weights = static_cast<const __nv_bfloat16*>(weight.data);
+    const auto* source = static_cast<const __nv_bfloat16*>(state_in.data);
+    auto* destination = static_cast<__nv_bfloat16*>(state_out.data);
+    const RuntimeSplit split{static_cast<__nv_bfloat16*>(out0.data),
+                             static_cast<__nv_bfloat16*>(out1.data),
+                             static_cast<__nv_bfloat16*>(out2.data),
+                             out0.ne[0], out1.ne[0], out2.ne[0]};
+    if (tokens <= 32) {
+        const dim3 block(kCausalConvChannelTile, tokens);
+        causal_conv1d_smallt_kernel<<<grid_for(channels, kCausalConvChannelTile, "split"),
+                                     block, 0, stream>>>(
+            input, weights, source, destination, split, channels, tokens, state_out.ne[2] > 1);
+    } else {
+        constexpr int threads = 256;
+        causal_conv1d_prefill_kernel<<<prefill_output_grid_for(channels, tokens, threads),
+                                       threads, 0, stream>>>(
+            input, weights, source, split, channels, tokens);
+        launch_causal_conv_state(x, state_in, state_out, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <std::int32_t Rows0, std::int32_t Rows1, std::int32_t Rows2>
 void launch_token_parallel_split_geometry(const Tensor& x, const Tensor& weight,
                                           const Tensor& conv_state_in, Tensor& conv_state_out,
@@ -119,7 +158,7 @@ void launch_token_parallel_split_geometry(const Tensor& x, const Tensor& weight,
     causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
         static_cast<const __nv_bfloat16*>(conv_state_in.data),
-        static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T);
+        static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, conv_state_out.ne[2] > 1);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -139,6 +178,7 @@ void launch_token_parallel_split(const Tensor& x, const Tensor& weight, const Te
         launch_token_parallel_split_geometry<2048, 2048, 6144>(
             x, weight, conv_state_in, conv_state_out, out0, out1, out2, stream);
         return;
+    case CausalConvSplitGeometry::Generic: break;
     }
     throw std::logic_error("causal_conv1d: unhandled split geometry");
 }
@@ -180,6 +220,7 @@ void launch_prefill_split(const Tensor& x, const Tensor& weight, const Tensor& c
         launch_prefill_split_geometry<2048, 2048, 6144>(x, weight, conv_state_in, conv_state_out,
                                                         out0, out1, out2, stream);
         return;
+    case CausalConvSplitGeometry::Generic: break;
     }
     throw std::logic_error("causal_conv1d: unhandled split geometry");
 }
@@ -340,6 +381,11 @@ void launch_causal_conv(const Tensor& x, const Tensor& weight, const Tensor& sta
 void launch_causal_conv_split(const Tensor& x, const Tensor& weight, const Tensor& state_in,
                               Tensor& state_out, Tensor& out0, Tensor& out1, Tensor& out2,
                               CausalConvSplitGeometry geometry, cudaStream_t stream) {
+    if (geometry == CausalConvSplitGeometry::Generic)
+        return launch_generic_split(x, weight, state_in, state_out, out0, out1, out2, stream);
+    if (state_out.ne[2] > 1)
+        return launch_token_parallel_split(x, weight, state_in, state_out, out0, out1, out2,
+                                           geometry, stream);
 #if SHIFTER_NATIVE_TARGET_SPARK
     if (geometry == CausalConvSplitGeometry::Rows1024x1024x3072 &&
         (x.ne[1] > 16 || (x.ne[1] > 1 && state_in.data != state_out.data)))

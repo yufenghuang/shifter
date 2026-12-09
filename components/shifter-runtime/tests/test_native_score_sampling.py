@@ -1,3 +1,4 @@
+from array import array
 from types import SimpleNamespace
 
 import numpy as np
@@ -59,6 +60,20 @@ def test_cuda_unrestricted_draw_includes_vocab_tail_and_ignores_padding(cuda_sam
                   for position in range(64)]
     assert all(0 <= token < domain for token in tokens)
     assert len(set(tokens)) > 20 and any(token >= 1024 for token in tokens)
+
+
+@pytest.mark.parametrize("window", [-1, 0, 2])
+def test_cuda_packed_ordinary_sampling_matches_list_history(cuda_sampling, window):
+    native, buffer = cuda_sampling
+    words = bf16_words(np.array([1.0, 3.0, 2.0, 0.5], dtype=np.float32))
+    with buffer(words.nbytes, device=0) as data:
+        data.upload(words)
+        args = (0, len(words), 0.6, 3, 0.95, 0.0, 1.0, 0.75, 123)
+        ordinary = native.NativeSampler(*args)
+        packed = native.NativeSampler(*args)
+        for history in ([], [1], [1, 2], [1, 2, 2], [3, 2], [], [2, 0, 1]):
+            expected = ordinary.sample(data.address, len(words), history, window, 0)
+            assert packed.sample_packed(data.address, len(words), array("i", history), window, 0) == expected
 
 
 def test_cuda_unrestricted_mtp_keeps_prefix_and_draws_correction_or_bonus(cuda_sampling):

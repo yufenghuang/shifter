@@ -13,7 +13,6 @@ from shifter.host.platform import matches_host
 
 _package = Path(__file__).parents[1]
 _general_metadata = _package / "recipes/types/cuda/component.json"
-_blackwell_metadata = _package / "_cuda_sm120a/component.json"
 _backend_lock = Lock()
 _active_metadata = None
 logger = logging.getLogger(__name__)
@@ -44,15 +43,29 @@ def architecture_supports(architecture, capability):
             (has_ptx and device >= target))
 
 
+def _specialized_components():
+    """Discover build-isolated implementations shipped alongside the general library."""
+    components = []
+    for path in _package.glob("_cuda_*/component.json"):
+        data = json.loads(path.read_text())
+        priority = data.get("selection_priority", 0)
+        if type(priority) is not int:
+            raise ValueError("native component selection_priority must be an integer")
+        components.append((priority, path))
+    return [path for _, path in sorted(components, key=lambda entry: (-entry[0], entry[1]))]
+
+
 def component_availability(device=0, *, metadata=None, devices=None, host=None):
     """Check the bundled CUDA binary's host and device requirements."""
-    if metadata is None and _blackwell_metadata.is_file():
-        if devices is None:
+    if metadata is None:
+        candidates = _specialized_components()
+        if candidates and devices is None:
             from .devices import cuda_devices
             devices = cuda_devices()
-        optimized = component_availability(device, metadata=_blackwell_metadata, devices=devices, host=host)
-        if optimized['status'] == 'compatible':
-            return optimized
+        for path in candidates:
+            assessment = component_availability(device, metadata=path, devices=devices, host=host)
+            if assessment["status"] == "compatible":
+                return assessment
     path = Path(metadata) if metadata is not None else _general_metadata
     pending = ['model numerical profile', 'geometry and workspace', 'state/features']
     if not path.is_file():
@@ -96,32 +109,38 @@ def component_availability(device=0, *, metadata=None, devices=None, host=None):
 def activate_cuda_backend(ordinals):
     """Select one native CUDA backend for all devices used by this server."""
     global _active_metadata
-    if _active_metadata is not None or not _blackwell_metadata.is_file():
+    if _active_metadata is not None:
         return
-    ordinals = tuple(ordinals)
+    ordinals = frozenset(ordinals)
     if not ordinals:
         return
     with _backend_lock:
         if _active_metadata is not None:
             return
+        candidates = _specialized_components()
+        if not candidates:
+            return
         from .devices import cuda_devices
 
         devices = cuda_devices()
-        optimized = {
-            device for device in ordinals if component_availability(
-                device, metadata=_blackwell_metadata, devices=devices,
-            )["status"] == "compatible"
-        }
-        if optimized == set(ordinals) and "shifter._cuda" not in sys.modules:
-            module = import_module("shifter._cuda_sm120a._cuda")
-            sys.modules["shifter._cuda"] = module
-            setattr(sys.modules["shifter"], "_cuda", module)
-            _active_metadata = _blackwell_metadata
-        else:
-            _active_metadata = _general_metadata
-            if optimized:
-                logger.warning("Using the general CUDA backend for this process. The optimized Blackwell "
-                               "backend requires all serving devices to support SM120a and a fresh CUDA import.")
+        partially_compatible = False
+        for path in candidates:
+            compatible = {
+                ordinal for ordinal in ordinals if component_availability(
+                    ordinal, metadata=path, devices=devices,
+                )["status"] == "compatible"
+            }
+            if compatible == ordinals and "shifter._cuda" not in sys.modules:
+                module = import_module(f"shifter.{path.parent.name}._cuda")
+                sys.modules["shifter._cuda"] = module
+                setattr(sys.modules["shifter"], "_cuda", module)
+                _active_metadata = path
+                return
+            partially_compatible |= bool(compatible)
+        _active_metadata = _general_metadata
+        if partially_compatible:
+            logger.warning("Using the general CUDA backend for this process. Selecting an optimized "
+                           "component requires compatibility with every serving device and a fresh CUDA import.")
 
 
 def active_cuda_availability(device):

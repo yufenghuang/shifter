@@ -4,8 +4,6 @@
 
 namespace shifter_native::runtime {
 
-[[nodiscard]] std::size_t device_budget(std::size_t available);
-
 // Startup has one Device owner. Snapshots are taken with its transfers and work settled.
 // Re-read after destroying a candidate: retained driver storage is already charged.
 // Headroom cushions planning; the Host reservation must remain after initialization.
@@ -32,6 +30,10 @@ public:
 
     [[nodiscard]] std::size_t host_reservation() const noexcept { return host_reservation_; }
 
+    // The backend owns physical snapshots. Recipes consume the resulting allowance.
+    [[nodiscard]] static StartupMemoryBudget observe(Device device, std::size_t headroom,
+                                                      std::size_t host_reservation);
+    [[nodiscard]] std::size_t allocation_available(Device device) const;
 private:
     DeviceMemorySnapshot initial_;
     std::size_t limit_, headroom_, host_reservation_;

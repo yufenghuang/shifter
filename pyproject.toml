@@ -5,7 +5,7 @@ backend-path = ["tools"]
 
 [project]
 name = "shifter-runtime"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local inference engine and Shifter quantization library"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,6 +27,7 @@ base = [
   "PyYAML>=6,<7",
   "huggingface-hub>=1.1,<3",
   "tokenizers>=0.21,<1",
+  "tiktoken>=0.9,<1",
   "jinja2>=3.1.6,<4",
 ]
 cuda = [
@@ -54,6 +55,7 @@ wheel.exclude = [
 ]
 wheel.license-files = [
   "LICENSE",
+  "THIRD_PARTY_NOTICES",
   "components/*/LICENSE",
   "components/*/NOTICE",
   "components/shifter-runtime/third_party/**/LICENSE*",

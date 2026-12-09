@@ -16,7 +16,7 @@ struct OutlierShared {
 };
 // Bounded ELL correction for token outliers; the dense product remains S8.
 template<int K,bool GroupSums=false,bool Rotate=false,bool TriggerPdl=false>
-__device__ __forceinline__ void quantize_a8_outliers_body(PquantOperands p,PquantA8Workspace a,PquantDomains domains,short* group_sums,const __nv_bfloat16* signs,int token,int d) {
+__device__ __forceinline__ void quantize_a8_outliers_body(PquantOperands p,PquantA8Workspace a,PquantDomains domains,short* group_sums,const __nv_bfloat16* signs,int token,int d,const __nv_bfloat16* prepared_row=nullptr) {
 #if SHQ_CUDA_ENABLE_PDL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if constexpr(TriggerPdl) if(!threadIdx.x) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -40,19 +40,57 @@ __device__ __forceinline__ void quantize_a8_outliers_body(PquantOperands p,Pquan
         }
         __syncthreads();
     }
-    const auto* input=Rotate?rotated:p.x+std::int64_t(token)*k;
+    const auto* input=Rotate?rotated:(prepared_row?prepared_row:p.x+std::int64_t(token)*k);
     float cached[K?K/256:1];
     #pragma unroll
     for(int j=0;j<(K?K/256:0);++j){const int col=tid+j*256;cached[j]=__bfloat162float(input[col])*__bfloat162float(ci[col]);}
     const auto value=[&](int j){if constexpr(K)return cached[j];else {const int col=tid+j*256;return __bfloat162float(input[col])*__bfloat162float(ci[col]);}};
-    float energy=0.f;
+    constexpr bool check_peak = !GroupSums && (K == 2048 || K == 4096);
+    float energy=0.f, maximum=0.f;
     #pragma unroll
-    for(int j=0;j<(K?K/256:(k+255)/256);++j){const int col=tid+j*256;if(col>=k)continue;const float z=value(j);energy=fmaf(z,z,energy);}
-    for(int off=16;off;off/=2)energy+=__shfl_down_sync(0xffffffffu,energy,off);
-    if(!lane)sums[warp]=energy;
+    for(int j=0;j<(K?K/256:(k+255)/256);++j){
+        const int col=tid+j*256;
+        if(col>=k) continue;
+        const float z=value(j);
+        energy=fmaf(z,z,energy);
+        if constexpr(check_peak) maximum=fmaxf(maximum,fabsf(z));
+    }
+    for(int off=16;off;off/=2){
+        energy+=__shfl_down_sync(0xffffffffu,energy,off);
+        if constexpr(check_peak) maximum=fmaxf(maximum,__shfl_down_sync(0xffffffffu,maximum,off));
+    }
+    if(!lane){
+        sums[warp]=energy;
+        if constexpr(check_peak) peaks[warp]=maximum;
+    }
     __syncthreads();
-    if(!tid){float sum=0;for(int i=0;i<8;++i)sum+=sums[i];threshold=sum>=0x1p-117f?6.f*sqrtf(sum/k):__int_as_float(0x7f800000);}
+    if(!tid){
+        float sum=0;
+        for(int i=0;i<8;++i) sum+=sums[i];
+        threshold=sum>=0x1p-117f?6.f*sqrtf(sum/k):__int_as_float(0x7f800000);
+        if constexpr(check_peak){
+            float peak=0;
+            for(int i=0;i<8;++i) peak=fmaxf(peak,peaks[i]);
+            total=peak<=threshold?0:1;
+            if(!total) scale=fmaxf(peak/127.f,1.e-30f);
+        }
+    }
     __syncthreads();
+    // A peak below the protection threshold proves that the correction list is empty.
+    if constexpr(check_peak){
+        if(!total){
+            const float inv=1.f/scale;
+            #pragma unroll
+            for(int j=0;j<K/256;++j){
+                const int code=max(-127,min(127,__float2int_rn(value(j)*inv)));
+                a.codes[std::int64_t(at)*K+tid+j*256]=static_cast<signed char>(code);
+            }
+            if(!tid){a.outliers.counts[at]=0;a.scales[at]=scale;}
+            return;
+        }
+        // All warps must have consumed the predicate before the slow path reuses total.
+        __syncthreads();
+    }
     // Raising the threshold bounds the list without dropping any selected term.
     for(int iteration=0;iteration<32;++iteration) {
         int count=0;float peak=0.f;
@@ -71,6 +109,12 @@ __device__ __forceinline__ void quantize_a8_outliers_body(PquantOperands p,Pquan
         if(out){int slot=atomicAdd(&slots,1);a.outliers.columns[at*kPquantOutlierSlots+slot]=col;a.outliers.values[at*kPquantOutlierSlots+slot]=z;}
     }
     __syncthreads();
+    if constexpr(check_peak){
+        if(slots<=1){
+            if(!tid){a.outliers.counts[at]=slots;a.scales[at]=scale;}
+            return;
+        }
+    }
     // The bounded list has at most one entry per lane. Sort it in registers
     // across one warp instead of serial insertion through global memory.
     if(slots<=kPquantOutlierSlots){

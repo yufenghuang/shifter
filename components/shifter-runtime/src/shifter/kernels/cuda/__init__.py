@@ -141,7 +141,7 @@ def prepared_projection_bindings(program):
     requested_products = requested.get(SIGNED_PRODUCTS_ROLE)
     if product_count or requested_products:
         compact = memory.get('compact_sq2_product_slices', 0)
-        tuned = memory.get('rtx4090_product_slices', 0)
+        tuned = memory.get('wide_tile_product_slices', 0)
         shared = memory.get('sm8x_cutlass_product_slices', 0)
         e0m3 = memory.get('e0m3_one_product_slices', 0)
         if e0m3:
@@ -150,8 +150,8 @@ def prepared_projection_bindings(program):
             default_source = 'E0M3 backend'
         elif tuned:
             binding = SIGNED_PRODUCTS_RTX4090
-            reason = 'Qualified tiles use RTX 4090 presets with shared CUTLASS and signed MMA fallbacks'
-            default_source = 'RTX 4090 engine default'
+            reason = 'Wide Ada tiles use shared CUTLASS and signed MMA fallbacks'
+            default_source = 'Ada engine default'
         elif shared:
             binding = SIGNED_PRODUCTS_CUTLASS_SM8X
             reason = 'Compatible full-prefill tiles use shared CUTLASS schedules with signed MMA fallback'
@@ -161,7 +161,7 @@ def prepared_projection_bindings(program):
             reason = 'General signed-product execution'
             default_source = 'general backend default'
         if requested_products == SIGNED_PRODUCTS_RTX4090 and not tuned:
-            reason = 'RTX 4090 preset is unavailable; using the compatible signed-product binding'
+            reason = 'Wide Ada tile binding is unavailable; using a compatible signed-product binding'
         if requested_products == SIGNED_PRODUCTS_E0M3 and not e0m3:
             binding = KERNEL_BINDINGS['linear']
             reason = 'E0M3 one-product binding is unavailable for the prepared projections; using packed A8'
@@ -178,7 +178,7 @@ def prepared_projection_bindings(program):
         pin = requested.get(role)
         if not count and pin is None:
             continue
-        tuned_count = memory.get(f'shi4_3p_rtx5090_{part}', 0)
+        tuned_count = memory.get(f'shi4_three_plane_{part}', 0)
         tiled_count = memory.get(f'shi4_tiled_{part}', 0)
         three_stage_count = memory.get(f'shi4_3p_three_stage_wide_{part}', 0)
         # For SM8x the general binding can use balanced tiles too.
@@ -187,7 +187,7 @@ def prepared_projection_bindings(program):
                            tuned_tiled: tuned_tiles, three_stage: three_stage_count}
         effective = {key: n for key, n in implementations.items() if n}
         source = 'user specification' if pin and effective == {pin: count} else (
-            'RTX 5090 engine default' if tuned_count else
+            'SM120 engine default' if tuned_count else
             'SM8x engine default' if tiled_count and memory.get('device_compute_capability', 0) // 10 == 8 else
             'general backend default'
         )

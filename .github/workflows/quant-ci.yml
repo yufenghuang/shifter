@@ -1,7 +1,7 @@
 name: Quant native conformance
+# Automatic runs are off at the owner's request; start a run by hand from the Actions tab.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 defaults:

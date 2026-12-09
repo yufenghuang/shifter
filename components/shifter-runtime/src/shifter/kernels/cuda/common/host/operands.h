@@ -331,25 +331,3 @@ inline void slotted_tensor(const Tensor& value, DType dtype,
 }
 
 } // namespace shifter_native::ops::common::operand
-
-namespace shifter_native::ops::common {
-
-struct Fp8WeightGeometry {
-    std::uint64_t code_plane_bytes;
-    std::uint64_t scale_plane_offset;
-    std::uint64_t scale_plane_bytes;
-    std::uint64_t required_payload_bytes;
-};
-
-Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operation);
-
-struct Nvfp4WeightGeometry {
-    std::uint64_t code_plane_bytes;
-    std::uint64_t scale_plane_offset;
-    std::uint64_t scale_plane_bytes;
-    std::uint64_t required_payload_bytes;
-};
-
-Nvfp4WeightGeometry validate_nvfp4_weight(const Weight& weight, const char* operation);
-
-} // namespace shifter_native::ops::common

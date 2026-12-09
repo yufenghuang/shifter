@@ -9,15 +9,14 @@ add_library(shifter_native_core SHARED
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/arena.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/buffer.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/buffer.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/tiered.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/memory.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/transfer.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/transfer.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/device.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/device_memory.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/dtype.cpp"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/nf4.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/gdn_replay_records.cpp"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/kda_replay_records.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/cyclic_kv_cache.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/context_pool.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/paged_kv_cache.cpp"
@@ -35,3 +34,4 @@ shifter_native_internal_includes(shifter_native_core)
 shifter_cuda_library(shifter_native_core)
 target_link_libraries(shifter_native_core PUBLIC shifter_native_cpu CUDA::cudart CUDA::nvtx3 Threads::Threads)
 target_link_libraries(shifter_native_core PRIVATE shifter_native_host)
+target_link_libraries(shifter_native_core PRIVATE CUDA::cuda_driver)

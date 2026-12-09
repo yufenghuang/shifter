@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from shifter.recipes.contracts import BatchFailureScope, ExecutionBatch
+from shifter.recipes.contracts import BatchFailureScope, ExecutionBatch, DecodeToken
 from shifter.processing.sampling import GenerationSampler
 from .planning import Operation, StepPlan, WorkBatch, WorkItem
 from .requests import Request, RequestStatus, Started, Terminal, Token
@@ -33,6 +33,7 @@ class _Lane:
     prefix_identity: PrefixIdentity
     checkpoint_token_ids: frozenset[int]
     checkpoint_boundaries: frozenset[str]
+    checkpoint_interval: int
     waiting: deque = field(default_factory=deque)
     running: list = field(default_factory=list)
     iteration: int = 0
@@ -84,8 +85,9 @@ class ContinuousBatchScheduler:
                 expected = (
                     frozenset(deployment.recurrent_checkpoints.get("token_ids", [])),
                     frozenset(deployment.recurrent_checkpoints.get("boundaries", [])),
+                    deployment.recurrent_checkpoints.get("interval_tokens", 0),
                 )
-                if expected != (lane.checkpoint_token_ids, lane.checkpoint_boundaries):
+                if expected != (lane.checkpoint_token_ids, lane.checkpoint_boundaries, lane.checkpoint_interval):
                     raise ValueError(
                         "virtual models sharing one execution must use the same "
                         "recurrent checkpoint configuration"
@@ -102,20 +104,23 @@ class ContinuousBatchScheduler:
             physical_batch = int(getattr(resources, "batch_size", 1))
             batch = physical_batch if batch == "auto" else min(physical_batch, int(batch))
             chunk = settings.get("prefill_chunk_size", "auto")
-            chunk = None if chunk == "auto" else int(chunk)
+            chunk = (getattr(resources, "prefill_chunk_hint", 0) or None) if chunk == "auto" else int(chunk)
             if maximum < 1 or batch < 1 or (chunk is not None and chunk < 1):
                 raise ValueError("scheduler capacities must be positive")
+            if chunk is not None:
+                chunk = min(chunk, batch)
             pool = SequenceStatePool(resources)
             checkpoints = dict(getattr(deployment, "recurrent_checkpoints", {}) or {})
             token_ids = frozenset(checkpoints.get("token_ids", []))
             boundaries = frozenset(checkpoints.get("boundaries", []))
-            if (token_ids or boundaries) and not pool.supports_checkpoints:
+            interval = checkpoints.get("interval_tokens", 0)
+            if (token_ids or boundaries or interval) and not pool.supports_checkpoints:
                 raise ValueError(
                     f"recipe {deployment.recipe_id or '<unknown>'} does not support "
                     "the configured recurrent checkpoints"
                 )
             speculation = deployment.execution.speculation()
-            if ((token_ids or boundaries) and speculation is not None
+            if ((token_ids or boundaries or interval) and speculation is not None
                     and not bool(getattr(speculation, "checkpoint_support", False))):
                 raise ValueError(
                     "configured recurrent checkpoints require speculative state "
@@ -143,7 +148,7 @@ class ContinuousBatchScheduler:
                 deployment.execution, speculation,
                 min(maximum, capacity), batch,
                 chunk, bool(settings.get("chunked_prefill", True)),
-                pool, identity, token_ids, boundaries,
+                pool, identity, token_ids, boundaries, interval,
             )
             self._lanes[key] = lane
             self._lane_order.append(key)
@@ -271,6 +276,10 @@ class ContinuousBatchScheduler:
             if batch is None:
                 time.sleep(0)
                 continue
+            if (len(self._lanes) == 1 and isinstance(batch.execution_batch, DecodeToken)
+                    and not lane.checkpoint_token_ids and not lane.checkpoint_boundaries):
+                self._run_single_slot_decode(lane, batch)
+                continue
             operation = batch.plan.operation
             decoding = operation in (Operation.DECODE, Operation.VERIFY)
             if decoding:
@@ -305,6 +314,39 @@ class ContinuousBatchScheduler:
                     self._release_terminal(lane)
                     self._condition.notify_all()
 
+    def _run_single_slot_decode(self, lane, batch):
+        # Once this sole slot is admitted, it retains the same resources for
+        # successive one-token steps until the request ends or is cancelled. With
+        # several slots, a newly waiting request ends the run so it can be admitted.
+        request = batch.requests[0]
+        lease = None
+        try:
+            lease = self.resources.acquire(lane.execution, 1, 1, lane.execution.estimate(batch))
+            batch = replace(batch, plan=replace(batch.plan, lease=lease))
+            while not request.terminal and not request.cancelled:
+                previous = len(request.output_tokens)
+                self._execute_batch(batch)
+                with self._condition:
+                    self._decode += len(request.output_tokens) - previous
+                if request.terminal or request.cancelled:
+                    break
+                if lane.max_sequences > 1 and lane.waiting:
+                    break
+                position = request.history_length - 1
+                data = replace(batch.execution_batch, token=request.output_tokens[-1], position=position)
+                item = WorkItem(request.id, position, 1, True)
+                batch = WorkBatch(StepPlan(lane.execution, Operation.DECODE, (item,), 1, lease=lease),
+                                  data, batch.requests)
+        except BaseException as error:
+            self._fail_batch(batch, error)
+        finally:
+            self.resources.release(lease)
+            with self._condition:
+                if request.cancelled and not request.terminal:
+                    request.finish(RequestStatus.CANCELLED)
+                self._release_terminal(lane)
+                self._condition.notify_all()
+
     def _next_lane(self):
         for _ in range(len(self._lane_order)):
             key = self._lane_order[0]
@@ -313,6 +355,38 @@ class ContinuousBatchScheduler:
             if lane.waiting or lane.running:
                 return lane
         return None
+
+    def _park_for_admission(self, lane, request, tokens):
+        resources = lane.state_pool.resources
+        can_park = getattr(resources, "can_park_for", None)
+        if request.parked is not None or not callable(can_park):
+            return False
+        budget = getattr(resources, "checkpoint_byte_budget", None)
+        parked_bytes = sum(item.parked.size_bytes for item in lane.waiting if item.parked is not None)
+        if budget is not None and parked_bytes >= budget:
+            return False
+        # Let a new request proceed under page pressure while preserving the existing
+        # request's sampler and pending token. Each request is parked at most once.
+        for victim in reversed(lane.running):
+            if (victim.cancelled or victim.terminal or victim.finalize_turn or victim.preemptions
+                    or not victim.output_tokens or not can_park(victim.slot, tokens)):
+                continue
+            frontier = resources.frontiers()[victim.slot]
+            checkpoint = lane.state_pool.checkpoint(victim.slot, frontier)
+            if checkpoint is None or (budget is not None and parked_bytes + checkpoint.size_bytes > budget):
+                continue
+            if victim.speculative_session is not None:
+                victim.speculative_session.close()
+                victim.speculative_session = None
+            lane.state_pool.release(victim.slot)
+            victim.slot = None
+            victim.parked = checkpoint
+            victim.preemptions += 1
+            victim.status = RequestStatus.WAITING
+            lane.running.remove(victim)
+            lane.waiting.append(victim)
+            return True
+        return False
 
     def _admit(self, lane):
         while lane.waiting and len(lane.running) < lane.max_sequences:
@@ -338,33 +412,72 @@ class ContinuousBatchScheduler:
                 request.finish(RequestStatus.CANCELLED)
                 self._requests.pop(request.id, None)
                 continue
-            slot = lane.state_pool.allocate()
+            tokens = len(request.input_tokens) + request.policy.max_tokens
+            try:
+                slot = lane.state_pool.allocate(tokens)
+                if slot is None and self._park_for_admission(lane, request, tokens):
+                    slot = lane.state_pool.allocate(tokens)
+            except ValueError as error:
+                lane.waiting.popleft()
+                request.finish(RequestStatus.FAILED, error)
+                self._requests.pop(request.id, None)
+                continue
             if slot is None:
                 return
             lane.waiting.popleft()
             request.slot = slot
+            resuming = request.parked is not None
             try:
-                checkpoint = self.prefixes.lookup(lane.prefix_identity,
-                                                  request.input_tokens)
-                if checkpoint is not None:
-                    lane.state_pool.restore(slot, checkpoint)
-                    request.prompt_position = checkpoint.position
-                    request.cached_prompt_tokens = checkpoint.position
+                if resuming:
+                    lane.state_pool.restore(slot, request.parked)
+                    request.parked = None
+                else:
+                    checkpoint, divergence = self.prefixes.match(lane.prefix_identity, request.input_tokens)
+                    if lane.checkpoint_interval:
+                        request.checkpoint_branch = divergence
+                    if checkpoint is not None:
+                        lane.state_pool.restore(slot, checkpoint)
+                        request.prompt_position = checkpoint.position
+                        request.cached_prompt_tokens = checkpoint.position
                 speculation = lane.speculation
                 if speculation is not None:
                     request.speculative_session = speculation.admit(request.slot)
+                    if resuming and request.speculative_pending is not None:
+                        request.speculative_session.accept_initial(request.speculative_pending)
                     request.speculative_method = f"{getattr(speculation, 'method', 'mtp')}{int(speculation.depth)}"
             except BaseException as error:
-                lane.state_pool.release(request.slot)
+                try:
+                    if request.speculative_session is not None:
+                        request.speculative_session.close()
+                finally:
+                    request.speculative_session = None
+                    lane.state_pool.release(request.slot)
                 request.slot = None
                 request.finish(RequestStatus.FAILED, error)
                 self._requests.pop(request.id, None)
                 continue
-            self._reused += request.cached_prompt_tokens
             lane.running.append(request)
-            request.emit_started()
+            if resuming:
+                request.status = RequestStatus.RUNNING
+            else:
+                self._reused += request.cached_prompt_tokens
+                request.emit_started()
 
     def _plan(self, lane):
+        # A sole live request takes the single-token path. With several slots it yields
+        # to the batched path as soon as another request waits.
+        if len(lane.running) == 1 and (lane.max_sequences == 1 or not lane.waiting):
+            request = lane.running[0]
+            if (getattr(lane.execution, "supports_decode_token", False)
+                    and request.speculative_session is None and not request.finalize_turn
+                    and not request.cancelled and not request.terminal and request.output_tokens
+                    and request.prompt_position == len(request.input_tokens)):
+                position = request.history_length - 1
+                item = WorkItem(request.id, position, 1, True)
+                plan = StepPlan(lane.execution, Operation.DECODE, (item,), 1)
+                argmax = request.sampler.can_reuse_argmax
+                batch = DecodeToken(request.output_tokens[-1], position, request.slot, argmax, not argmax)
+                return WorkBatch(plan, batch, (request,))
         live = [x for x in lane.running if not x.terminal and not x.cancelled]
         if not live:
             return None
@@ -391,7 +504,7 @@ class ContinuousBatchScheduler:
                 decode_ready = any(x.speculative_pending is not None for x in speculative)
                 budget = self._prefill_budget(lane, decode_ready)
                 chunk = lane.prefill_chunk_size or budget
-                count = min(remaining, chunk, budget) if lane.chunked_prefill else remaining
+                count = self._checkpoint_chunk(lane, request, min(remaining, chunk, budget)) if lane.chunked_prefill else remaining
                 final = request.prompt_position + count == len(request.input_tokens)
                 operation, start = Operation.PREFILL, request.prompt_position
             else:
@@ -445,6 +558,16 @@ class ContinuousBatchScheduler:
             return min(_AUTO_MIXED_PREFILL_TOKENS, lane.max_batch_tokens)
         return lane.max_batch_tokens
 
+    @staticmethod
+    def _checkpoint_chunk(lane, request, count):
+        position = request.prompt_position
+        interval = lane.checkpoint_interval
+        if interval:
+            count = min(count, interval - position % interval)
+        if request.checkpoint_branch > position:
+            count = min(count, request.checkpoint_branch - position)
+        return count
+
     def _plan_prefill(self, lane, requests, budget):
         tokens, positions, sequences, outputs = [], [], [], []
         items, selected = [], []
@@ -458,7 +581,7 @@ class ContinuousBatchScheduler:
                         "unchunked prefill exceeds max_batch_tokens"
                     ))
                 continue
-            count = min(remaining, chunk, budget) if lane.chunked_prefill else remaining
+            count = self._checkpoint_chunk(lane, request, min(remaining, chunk, budget)) if lane.chunked_prefill else remaining
             if count <= 0:
                 break
             start = request.prompt_position
@@ -478,9 +601,13 @@ class ContinuousBatchScheduler:
             return None
         lane.cursor += len(selected)
         plan = StepPlan(lane.execution, Operation.PREFILL, tuple(items), len(tokens))
+        request_argmax = (len(items) == 1 and items[0].output
+                          and selected[0].speculative_session is None
+                          and selected[0].sampler.can_reuse_argmax)
         batch = ExecutionBatch(
             np.asarray(tokens, np.int32), np.asarray(positions, np.int32),
             np.asarray(sequences, np.int32), np.asarray(outputs, np.int8),
+            request_argmax=request_argmax, return_scores=not request_argmax,
         )
         return WorkBatch(plan, batch, tuple(selected))
 
@@ -521,6 +648,12 @@ class ContinuousBatchScheduler:
             proposal_count = min(request.speculative_session.depth,
                                  max(0, remaining - 1))
             count = proposal_count + 1
+            if count < 2:
+                # A request with one token left has nothing to draft. It takes the
+                # single-request path on its own turn instead of a batched window.
+                if request is requests[0]:
+                    return None
+                continue
             if window is not None and count != window:
                 continue
             if count > budget:
@@ -534,6 +667,11 @@ class ContinuousBatchScheduler:
                 break
         if len(selected) < 2:
             return None
+        # The queue rotates between steps. Slot order keeps the batch layout stable, so a
+        # backend that caches work per layout sees one layout instead of one per rotation.
+        order = sorted(range(len(selected)), key=lambda index: selected[index].slot)
+        selected = [selected[index] for index in order]
+        items = [items[index] for index in order]
         plan = StepPlan(lane.execution, Operation.VERIFY, tuple(items),
                         sum(item.token_count for item in items))
         return WorkBatch(plan, None, tuple(selected))
@@ -543,12 +681,14 @@ class ContinuousBatchScheduler:
         reservations = [lane.state_pool.reserve(request.slot, item.token_start,
                                                  item.token_count)
                         for request, item in zip(work.requests, work.plan.items)]
-        estimate = work.plan.execution.estimate(work) if callable(
-            getattr(work.plan.execution, "estimate", None)) else {
-                "tokens": work.plan.token_count, "sequences": len(work.requests),
-            }
-        lease = self.resources.acquire(work.plan.execution, len(work.requests),
-                                       work.plan.token_count, estimate)
+        lease = work.plan.lease
+        if lease is None:
+            estimate = work.plan.execution.estimate(work) if callable(
+                getattr(work.plan.execution, "estimate", None)) else {
+                    "tokens": work.plan.token_count, "sequences": len(work.requests),
+                }
+            lease = self.resources.acquire(work.plan.execution, len(work.requests),
+                                           work.plan.token_count, estimate)
         try:
             result = work.plan.execution.execute_batch(work.execution_batch)
             self._wait_completion(getattr(result, "completion", None))
@@ -559,7 +699,8 @@ class ContinuousBatchScheduler:
                 lane.state_pool.rollback(reservation)
             raise
         finally:
-            self.resources.release(lease)
+            if work.plan.lease is None:
+                self.resources.release(lease)
         expected = sum(item.output for item in work.plan.items)
         greedy = getattr(result, "greedy_tokens", None)
         batch = work.execution_batch
@@ -576,7 +717,9 @@ class ContinuousBatchScheduler:
                 score += int(item.output)
                 continue
             if work.plan.operation is Operation.PREFILL:
+                previous = request.prompt_position
                 request.prompt_position += item.token_count
+                self._publish_prefill_checkpoint(lane, request, previous, item.output)
             if work.plan.operation is Operation.FINALIZE:
                 self._publish_checkpoint(lane, request, request.history,
                                          request.history_length)
@@ -586,20 +729,17 @@ class ContinuousBatchScheduler:
             if item.output:
                 if work.plan.operation is Operation.PREFILL:
                     request.prefill_finished_at = time.monotonic()
-                    if "prefill_end" in lane.checkpoint_boundaries:
-                        self._publish_checkpoint(
-                            lane, request, request.input_tokens,
-                            len(request.input_tokens),
-                        )
                 elif (request.output_tokens
                       and request.output_tokens[-1] in lane.checkpoint_token_ids):
                     consumed = request.history
                     self._publish_checkpoint(lane, request, consumed,
                                              len(consumed))
+                elif work.plan.operation is Operation.DECODE:
+                    self._publish_periodic_decode(lane, request, request.history_length, 1)
                 if greedy is not None and request.sampler.can_reuse_argmax:
                     token = int(greedy[score])
                 else:
-                    token = request.sampler.sample(result.scores[score], request.history)
+                    token = request.sampler.sample(result.scores[score], request.verification_history)
                 score += 1
                 request.emit_token(token)
                 if self._token_stops(request, token):
@@ -677,6 +817,8 @@ class ContinuousBatchScheduler:
             if request.cancelled:
                 request.finish(RequestStatus.CANCELLED)
                 return
+            lane = self._lanes[id(request.deployment.execution)]
+            self._publish_prefill_checkpoint(lane, request, item.token_start, item.output)
             if not item.output:
                 return
             token = request.sampler.sample(scores, request.history)
@@ -687,9 +829,7 @@ class ContinuousBatchScheduler:
             request.emit_token(token)
             request.speculative_emitted += 1
             if self._token_stops(request, token):
-                self._complete_or_finalize(
-                    self._lanes[id(request.deployment.execution)], request
-                )
+                self._complete_or_finalize(lane, request)
             return
         remaining = policy.max_tokens - len(request.output_tokens)
         count = min(session.depth, max(0, remaining - 1))
@@ -761,12 +901,12 @@ class ContinuousBatchScheduler:
         for token in visible:
             request.emit_token(token)
         request.speculative_pending = visible[-1]
+        lane = self._lanes[id(request.deployment.execution)]
         if not continuing:
-            lane = self._lanes[id(request.deployment.execution)]
-            if "turn_end" in lane.checkpoint_boundaries:
-                self._publish_checkpoint(lane, request, request.history,
-                                         request.history_length)
-            request.finish()
+            self._complete_or_finalize(lane, request)
+        elif lane.checkpoint_interval:
+            # The last emitted token is pending for the next verifier call.
+            self._publish_periodic_decode(lane, request, request.history_length - 1, len(visible))
 
     @staticmethod
     def _wait_completion(completion):
@@ -779,13 +919,32 @@ class ContinuousBatchScheduler:
                 return
         raise TypeError("backend completion object has no wait operation")
 
-    def _publish_checkpoint(self, lane, request, tokens, position):
+    def _publish_prefill_checkpoint(self, lane, request, previous, final):
+        position = request.prompt_position
+        branch = position == request.checkpoint_branch
+        interval = lane.checkpoint_interval
+        periodic = interval and previous // interval < position // interval
+        boundary = final and "prefill_end" in lane.checkpoint_boundaries
+        if branch or boundary or periodic:
+            self._publish_checkpoint(lane, request, request.input_tokens[:position], position,
+                                     periodic=bool(periodic and not branch and not boundary))
+
+    def _publish_periodic_decode(self, lane, request, position, count):
+        interval = lane.checkpoint_interval
+        if interval and (position - count) // interval < position // interval:
+            self._publish_checkpoint(lane, request, request.history[:position], position, periodic=True)
+
+    def _publish_checkpoint(self, lane, request, tokens, position, periodic=False):
         checkpoint = lane.state_pool.checkpoint(request.slot, int(position))
-        self.prefixes.publish(lane.prefix_identity, tokens, checkpoint)
+        if checkpoint is not None:
+            budget = getattr(lane.state_pool.resources, "checkpoint_byte_budget", None)
+            self.prefixes.publish(lane.prefix_identity, tokens, checkpoint, budget, periodic=periodic)
 
     def _complete_or_finalize(self, lane, request):
-        if ("turn_end" in lane.checkpoint_boundaries
-                and request.speculative_session is None):
+        if "turn_end" in lane.checkpoint_boundaries:
+            if request.speculative_session is not None:
+                request.speculative_session.close()
+                request.speculative_session = None
             request.finalize_turn = True
         else:
             request.finish()

@@ -9,6 +9,8 @@ include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/topk/sources.cma
 target_sources(shifter_native_ops_non_rdc PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/dispatch.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/a16_matrix.cu")
+target_sources(shifter_native_ops PRIVATE
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/materialize.cu")
 
 if(SHIFTER_NATIVE_HAS_E0M3)
 # Folded A4 preparation and contraction are compiled together by nvcc.

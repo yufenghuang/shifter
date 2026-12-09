@@ -56,6 +56,16 @@ def validate_generation_defaults(defaults):
     return result
 
 
+class PreparedDeployment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1]
+    artifact_identity: str
+    placements: dict[str, str] = Field(default_factory=dict)
+    resolved_placements: dict[str, Any] = Field(default_factory=dict)
+    caches: dict[str, int] = Field(default_factory=dict)
+    cache_targets: dict[str, int] = Field(default_factory=dict)
+
+
 class Profile(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     model: Path
@@ -80,6 +90,10 @@ class Profile(BaseModel):
     cuda_graphs: bool = True
     packed_replay_inputs: bool = True
     kv_cache: dict[str, Any] = Field(default_factory=dict)
+    memory: dict[str, Any] = Field(default_factory=dict)
+    dev_overrides: dict[str, Any] = Field(default_factory=dict)
+    prepared_deployment: PreparedDeployment | None = None
+    expected_bindings: dict[str, dict[str, Any]] = Field(default_factory=dict)
     scheduling: dict[str, Any] = Field(default_factory=dict)
     recurrent_checkpoints: dict[str, Any] = Field(default_factory=dict)
     speculative: dict[str, Any] = Field(default_factory=dict)
@@ -138,16 +152,76 @@ class Profile(BaseModel):
             raise ValueError("prefill_chunk_size cannot be pinned when chunked prefill is disabled")
         return value
 
+    @field_validator("memory")
+    @classmethod
+    def validate_memory(cls, value):
+        backing_modes = {
+            "experts": {"auto", "device", "ram", "file"},
+            "kv": {"auto", "device", "ram"},
+            "engram": {"auto", "ram", "file"},
+            "mtp_experts": {"auto", "device", "ram"},
+        }
+        for name, mode in value.items():
+            resource = "kv" if name == "kv_placement" else name
+            if resource in backing_modes:
+                raise ValueError(f"memory.{name} was replaced by memory.backing.{resource}")
+            if name in {"expert_cache_mib", "expert_host_cache_mib", "vram_headroom_mib"}:
+                raise ValueError(f"memory.{name} was replaced by dev_overrides.{name}")
+            if name == "backing" and isinstance(mode, dict):
+                for resource, backing in mode.items():
+                    if (resource not in backing_modes or not isinstance(backing, str)
+                            or backing not in backing_modes[resource]):
+                        raise ValueError("invalid memory.backing resource or value")
+                continue
+            if name in {"vram_limit_gib", "ram_limit_gib"} and type(mode) is int and 0 < mode < (1 << 34):
+                continue
+            if name == "ssd_offload" and type(mode) is bool:
+                continue
+            if name == "prefix_cache_mib" and type(mode) is int and mode > 0:
+                continue
+            if name == "expert_file_io" and mode in ("buffered", "direct"):
+                continue
+            if name == "expert_profile" and isinstance(mode, str) and mode:
+                continue
+            if name in {"preempt", "elastic_workspace", "expert_prefetch", "expert_file_graphs"} and type(mode) is bool:
+                continue
+            raise ValueError(f"invalid memory.{name} setting")
+        return value
+
+    @field_validator("dev_overrides")
+    @classmethod
+    def validate_dev_overrides(cls, value):
+        intervals = {"g4_sliced_columns": (0, 32), "narrow_moe_columns": (0, 8),
+                     "expert_adapt_rounds": (0, (1 << 31) - 1)}
+        for name, setting in value.items():
+            if name == "memory_log" and type(setting) is bool:
+                continue
+            if name == "capability_ceiling" and type(setting) is int and setting in (86, 89):
+                continue
+            if name in intervals and type(setting) is int and intervals[name][0] <= setting <= intervals[name][1]:
+                continue
+            if name == "expert_cache_mib" and setting == "auto":
+                continue
+            if name in {"expert_cache_mib", "expert_host_cache_mib", "vram_headroom_mib"}:
+                limit = 1 << (44 if name == "vram_headroom_mib" else 31)
+                if type(setting) is int and 0 <= setting < limit:
+                    continue
+            raise ValueError("invalid development override")
+        return value
+
     @field_validator("recurrent_checkpoints")
     @classmethod
     def validate_recurrent_checkpoints(cls, value):
-        allowed = {"token_ids", "boundaries"}
+        allowed = {"token_ids", "boundaries", "interval_tokens"}
         unknown = set(value) - allowed
         if unknown:
             raise ValueError(
                 "unknown recurrent checkpoint settings: "
                 + ", ".join(sorted(unknown))
             )
+        interval = value.get("interval_tokens", 0)
+        if type(interval) is not int or interval < 0:
+            raise ValueError("recurrent_checkpoints.interval_tokens must be a nonnegative integer")
         token_ids = value.get("token_ids", [])
         if (not isinstance(token_ids, list)
                 or any(isinstance(item, bool) or not isinstance(item, int) or item < 0
@@ -233,6 +307,10 @@ def load_profile(path: str | Path) -> Profile:
         return Profile.model_validate(data)
     except ValidationError as error:
         # Validation details can contain user-provided keys, values, and messages.
+        for item in error.errors(include_input=False):
+            cause = item.get("ctx", {}).get("error")
+            if item["loc"] == ("memory",) and cause and " was replaced by " in str(cause):
+                raise ValueError(str(cause)) from None
         known_fields = Profile.model_fields.keys()
         fields = sorted({
             item["loc"][0] for item in error.errors(include_input=False, include_context=False)

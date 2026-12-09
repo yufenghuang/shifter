@@ -77,6 +77,12 @@ void launch_pquant_a8(PquantOperands p,PquantA8Workspace a,Output out,Epilogue e
                 a.transposed = prepared;
             const auto grid=(std::int64_t(Paired?p.rows/2:p.rows)*p.tokens+1023)/1024;
             if(a.outliers.counts){
+                if constexpr (!Paired && requires { out.store_vector(0,0,uint4{}); ep.apply(0,0,0.f); }) {
+                    if(a.transposed && p.tokens>=64) {
+                        pquant_s8_flat_vector_finish<false,true><<<grid,128,0,stream>>>(p,a,domains,out,ep);
+                        CUDA_CHECK(cudaGetLastError()); return;
+                    }
+                }
                 if(a.transposed)pquant_s8_blas_finish<Paired,true,true><<<grid,256,0,stream>>>(p,a,domains,out,ep);
                 else pquant_s8_blas_finish<Paired,true,false><<<grid,256,0,stream>>>(p,a,domains,out,ep);
             }

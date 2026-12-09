@@ -36,8 +36,8 @@ struct EncodedTensor {
 };
 
 [[nodiscard]] EncodedTensor whole_tensor(const Reader&, ObjectHandle);
-// Slices preserve represented values and cover the destination exactly. The compiler repacks
-// scale tiles, refines block-FP8 scales when needed, and preserves matrix divisor domains.
+// Slices preserve represented values and cover the destination exactly. The compiler copies
+// code planes and complete scale blocks.
 [[nodiscard]] EncodedTensor slice_tensor(const Reader&, std::span<const std::uint64_t> shape,
                                          std::span<const MatrixSlice>);
 

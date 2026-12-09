@@ -3,7 +3,6 @@
 #include "shifter/kernels/cuda/common/numeric/hadamard.cuh"
 #include <cstdlib>
 #include "shifter/kernels/cuda/linear/pquant/g16_native_q4_mma.cuh"
-#include "shifter/kernels/cuda/linear/kernels/q4/q4_instances.cuh"
 #include "shifter/kernels/cuda/linear/pquant/a16_matrix.h"
 #include "shifter/kernels/cuda/linear/pquant/dispatch.h"
 #include "shifter/kernels/cuda/linear/pquant/a16_sliced.cuh"
@@ -20,9 +19,9 @@ struct UpSwiGlu {
     const float* gates;int rows;
     __device__ float apply(int row,int token,float up)const{return common::silu(gates[std::int64_t(token)*rows+row])*up;}
 };
-#include "shifter/regions/shifter/qwen3_5/cuda/shi/small.cuh"
+#include "shifter/kernels/cuda/linear/pquant/shi_small.cuh"
 // Same sliced-K contraction and reduction; select the prepared CI domain per CTA.
-using DomainSlicedSchedule=Fp8A16SlicedKMmaSchedule<8,8,2>;
+using DomainSlicedSchedule=A16SlicedKMmaSchedule<8,8,2>;
 template<class Schedule=DomainSlicedSchedule,class Output=LinearBf16Output>
 __global__ __launch_bounds__(Schedule::kThreads,Schedule::kMinBlocksPerSm)
 void domain_sliced_projection(PquantOperands p,PquantDomains domains,Output output){
@@ -44,14 +43,16 @@ void launch_domain_projection(PquantOperands p,PquantDomains domains,Output outp
    // Two stages fit the portable 48 KiB shared-memory budget here. The
    // second stage overlaps the packed S8 row load with the BF16 contraction
    // without changing which K elements each warp accumulates.
-   constexpr int stages = K == 5120 && Tokens <= 16 ? 2 : 1;
-   using Base=Fp8A16SlicedKMmaSchedule<Warps,Tokens,2,Cache::ca,Cache::cg,
-                                        Fp8ActivationStage::ActiveOnly,stages>;
-   using S=std::conditional_t<K==0,Base,Fp8ScheduleInstance<Base,K>>;
+   constexpr int stages = ((K == 5120 && Tokens <= 16) || (K == 2048 && Tokens == 8)) ? 2 : 1;
+   using Base=A16SlicedKMmaSchedule<Warps,Tokens,2,Cache::ca,Cache::cg,
+                                    SlicedActivationStage::ActiveOnly,stages>;
+   using S=std::conditional_t<K==0,Base,ScheduleInstance<Base,K>>;
    static_assert(S::kSharedBytes<=48*1024);
    domain_sliced_projection<S><<<dim3(p.rows/16,(p.tokens+Tokens-1)/Tokens),S::kThreads,0,stream>>>(p,domains,output);
   };
-  if(p.k==5120)kernel.template operator()<5120>();else kernel.template operator()<0>();
+  if (p.k == 5120) kernel.template operator()<5120>();
+  else if (p.k == 2048 && p.tokens >= 5 && p.tokens <= 8) kernel.template operator()<2048>();
+  else kernel.template operator()<0>();
  };
  if(p.tokens<=8)launch.template operator()<8>();
  else if(p.tokens<=16)launch.template operator()<16>();
@@ -64,8 +65,8 @@ void launch_tile(PquantOperands p,const __nv_bfloat16* input,int row_begin,int r
     if constexpr(Compact)p.high+=std::int64_t(row_begin)*p.k/16;
     p.scales+=std::int64_t(row_begin/128)*(128+p.k);p.rows=rows;
     constexpr int stages = !Compact && StaticK == 5120 && TileTokens <= 16 ? 2 : 1;
-    using Base=Fp8A16SlicedKMmaSchedule<KWarps,TileTokens,2,Cache::ca,Cache::cg,Fp8ActivationStage::ActiveOnly,stages>;
-    using S=std::conditional_t<StaticK==0,Base,Fp8ScheduleInstance<Base,StaticK>>;
+    using Base=A16SlicedKMmaSchedule<KWarps,TileTokens,2,Cache::ca,Cache::cg,SlicedActivationStage::ActiveOnly,stages>;
+    using S=std::conditional_t<StaticK==0,Base,ScheduleInstance<Base,StaticK>>;
     // This schedule uses statically declared shared storage.
     static_assert(S::kSharedBytes<=48*1024);
     constexpr auto fn=pquant_a16_sliced_kernel<Compact,S,Output,Epilogue,PquantIdentityRows>;
@@ -115,8 +116,8 @@ void g16_sliced_launch(PquantOperands p,const __nv_bfloat16* input,int begin,int
     p.x=input;p.codes+=std::int64_t(begin)*p.k*Bits/8;p.high+=std::int64_t(begin)*p.k/32;
     p.scales+=std::int64_t(begin/128)*(128+p.k);p.rows=rows;
     const auto launch=[&]<int W,int MinBlocks,int Stages=1,int StaticK=0>(){
-        using Base=Fp8A16SlicedKMmaSchedule<W,T,MinBlocks,Cache::ca,Cache::cg,Fp8ActivationStage::ActiveOnly,Stages>;
-        using S=std::conditional_t<StaticK==0,Base,Fp8ScheduleInstance<Base,StaticK,T>>;
+        using Base=A16SlicedKMmaSchedule<W,T,MinBlocks,Cache::ca,Cache::cg,SlicedActivationStage::ActiveOnly,Stages>;
+        using S=std::conditional_t<StaticK==0,Base,ScheduleInstance<Base,StaticK,T>>;
         constexpr auto fn=pquant_a16_sliced_kernel<false,S,Output,Epilogue,PquantIdentityRows,Bits>;
         const int dynamic=common::prepare_shared<S::kSharedBytes,fn>();
         fn<<<dim3(rows/16,(p.tokens+T-1)/T),S::kThreads,dynamic,stream>>>(p,out,ep,PquantIdentityRows{},0);
@@ -164,7 +165,7 @@ void a1s1_sliced_launch(PquantOperands p,const __nv_bfloat16* input,int begin,in
  }
  p.scales+=std::int64_t(begin/128)*(128+p.k);p.rows=rows;
  const auto launch=[&]<int W,int Stages,bool Packed,bool Tiled=false,bool OffsetBytes=false>() {
- using Base=Fp8A16SlicedKMmaSchedule<W,T,(T<=16?2:1),Cache::ca,Cache::cg,Fp8ActivationStage::ActiveOnly,Stages>;
+ using Base=A16SlicedKMmaSchedule<W,T,(T<=16?2:1),Cache::ca,Cache::cg,SlicedActivationStage::ActiveOnly,Stages>;
  using S=PquantPackedSchedule<Base,Packed?Stages*16*(Base::kBlockK*Bits/8+((Base::kBlockK/32+15)/16)*16):0>;
  constexpr auto fn=pquant_a16_sliced_kernel<false,S,Output,Epilogue,PquantIdentityRows,Bits,true,Packed,Tiled,OffsetBytes>;
  const int shared=common::prepare_shared<S::kSharedBytes,fn>();
@@ -174,8 +175,8 @@ void a1s1_sliced_launch(PquantOperands p,const __nv_bfloat16* input,int begin,in
  // Larger tiles retain the lower shared-memory footprint of direct decoding.
  if constexpr (Bits == 4 && T == 8) {
     if (tiled && p.tokens == 4 && p.k == 5120 && rows == 17408) {
-        using Base = Fp8A16SlicedKMmaSchedule<8, 8, 2>;
-        using Exact = Fp8ScheduleInstance<Base, 5120, 4, true>;
+        using Base = A16SlicedKMmaSchedule<8, 8, 2>;
+        using Exact = ScheduleInstance<Base, 5120, 4, true>;
         constexpr int packed_bytes = 16 * (Base::kBlockK / 2 + Base::kBlockK / 32);
         constexpr int inactive_bytes = 8 * 4 * Base::kTileKPerWarp * sizeof(__nv_bfloat16);
         using Schedule = PquantPackedSchedule<Exact, packed_bytes - inactive_bytes>;
@@ -206,13 +207,13 @@ __global__ __launch_bounds__(Schedule::kThreads,Schedule::kMinBlocksPerSm) void 
  p.x+=std::int64_t(ds.index(blockIdx.x*16))*p.tokens*p.k;
  pquant_a16_sliced_body<false,Schedule,PairOutput,LinearIdentityEpilogue,PquantIdentityRows,Bits,true,true,Tiled,OffsetBytes>(p,out,{}, {},0,blockIdx.x);
 }
-using JointPairBase = Fp8A16SlicedKMmaSchedule<8, 8, 2, Cache::ca, Cache::cg,
-                                             Fp8ActivationStage::ActiveOnly, 2>;
+using JointPairBase = A16SlicedKMmaSchedule<8, 8, 2, Cache::ca, Cache::cg,
+                                            SlicedActivationStage::ActiveOnly, 2>;
 
 template<int Bits, bool ExactFour>
 struct JointPairSchedule {
     using Rows = std::conditional_t<ExactFour,
-        Fp8ScheduleInstance<JointPairBase, 5120, 4, true>, JointPairBase>;
+        ScheduleInstance<JointPairBase, 5120, 4, true>, JointPairBase>;
     static constexpr int kStateBytes = ((JointPairBase::kBlockK / 32 + 15) / 16) * 16;
     static constexpr int kPackedBytes = JointPairBase::kStages * JointPairBase::kBlockRows *
         (JointPairBase::kBlockK * Bits / 8 + kStateBytes);
@@ -253,7 +254,7 @@ void launch_a1s1_pair(PquantOperands p,PquantDomains ds,PairOutput out,cudaStrea
  if(p.tokens<=2){const auto launch=[&]<int T,int W>(){a1s1_a16_simt<Bits,T,W,0,true><<<p.rows/(4/W),128,0,stream>>>(p,out,LinearIdentityEpilogue{},ds);};
   if(p.tokens==1)launch.template operator()<1,4>();else launch.template operator()<2,2>();return;
  }
- const auto launch=[&]<int W,int Stages,bool Tiled,bool OffsetBytes=false>(){using Base=Fp8A16SlicedKMmaSchedule<W,8,2,Cache::ca,Cache::cg,Fp8ActivationStage::ActiveOnly,Stages>;
+ const auto launch=[&]<int W,int Stages,bool Tiled,bool OffsetBytes=false>(){using Base=A16SlicedKMmaSchedule<W,8,2,Cache::ca,Cache::cg,SlicedActivationStage::ActiveOnly,Stages>;
   using S=PquantPackedSchedule<Base,Stages*16*(Base::kBlockK*Bits/8+((Base::kBlockK/32+15)/16)*16)>;constexpr auto fn=a1s1_pair_mma<Bits,S,Tiled,OffsetBytes>;const int shared=common::prepare_shared<S::kSharedBytes,fn>();
   fn<<<dim3(p.rows/16,1),S::kThreads,shared,stream>>>(p,ds,out);
  };
@@ -346,9 +347,9 @@ void pquant_native_q4_swiglu(const Tensor& x,const Weight& w,Tensor& out,MemoryA
  const auto launch=[&]<class S>(){
   g16_native_q4_mma_kernel<S,false><<<dim3(w.n/S::kBlockRows,(cols+S::kBlockTokens-1)/S::kBlockTokens),S::kThreads,0,stream>>>(input,p.codes,p.high,p.scales,pquant_domains(w.n),FloatOut{temp,w.n},LinearIdentityEpilogue{},w.n,w.k,cols,w.k,0,x.ne[1]);
  };
- if(cols<=80)launch.template operator()<q4_instances::MmaR64T80K64Wr16Wt40S2A2B1>();
- else if(cols<=96)launch.template operator()<q4_instances::MmaR64T96K64Wr32Wt16S2A2B1>();
- else launch.template operator()<q4_instances::MmaR64T128K64Wr64Wt32S2A2B1>();
+ if(cols<=80)launch.template operator()<int4_instances::MmaR64T80K64Wr16Wt40S2A2B1>();
+ else if(cols<=96)launch.template operator()<int4_instances::MmaR64T96K64Wr32Wt16S2A2B1>();
+ else launch.template operator()<int4_instances::MmaR64T128K64Wr64Wt32S2A2B1>();
  g16_materialized_swiglu<<<(std::int64_t(w.n/2)*cols+255)/256,256,0,stream>>>(temp,static_cast<__nv_bfloat16*>(out.data),w.n,cols);
  if(x.ne[1]>cols){auto tail_x=x.slice(1,cols,x.ne[1]-cols);auto tail_y=out.slice(1,cols,x.ne[1]-cols);pquant_a16_g16(tail_x,w,tail_y,ws,stream,2);}
  CUDA_CHECK(cudaGetLastError());
@@ -362,7 +363,7 @@ void pquant_a16_matrix(const Tensor& x,const Weight& w,Tensor& out,MemoryArena& 
       shi4_paired_bf16_tc<<<rows/16,256,0,stream>>>(p,static_cast<__nv_bfloat16*>(out.data));
       CUDA_CHECK(cudaGetLastError());return;
     }
-    if(!compact&&operation==0&&domains.count>1&&(p.tokens<=8||w.k>=5120)){
+    if(!compact&&operation==0&&domains.count>1&&(p.tokens<=8||w.k>=5120||p.tokens<=16)){
       p.x=input;
       launch_domain_projection(p,domains,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n},stream);
       CUDA_CHECK(cudaGetLastError());return;
@@ -384,6 +385,40 @@ void pquant_a16_matrix(const Tensor& x,const Weight& w,Tensor& out,MemoryArena& 
 }
 void pquant_a16_split(const Tensor& x,const Weight& w,std::span<const Tensor> out,MemoryArena& ws,cudaStream_t stream) {
     validate_pquant_weight(w);auto scope=ws.scope();auto p=pquant_operands(x,w);
+    if (w.n == 9216 && w.k == 2048 && w.unit_pquant_input_scales && out.size() == 3 &&
+        out[0].ne[0] == 8192 && out[1].ne[0] == 512 && out[2].ne[0] == 512) {
+        // Q, K, and V use the same rotated activation. Write their native
+        // strides directly instead of copying slices of a joined output.
+        if (w.rotation_signs) {
+            auto rotated = ws.alloc_bytes(std::size_t(x.ne[1]) * w.k * sizeof(__nv_bfloat16), 256);
+            auto* input = static_cast<__nv_bfloat16*>(rotated.data);
+            rotate_prepare_a1s1<<<dim3(w.k / 512, x.ne[1]), 512, 0, stream>>>(
+                p, PquantDomains{}, static_cast<const __nv_bfloat16*>(w.rotation_signs), input);
+            p.x = input;
+        }
+        LinearBf16SegmentedOutput<8192,512,512> output{{static_cast<__nv_bfloat16*>(out[0].data),
+            static_cast<__nv_bfloat16*>(out[1].data), static_cast<__nv_bfloat16*>(out[2].data)}};
+        launch_domain_projection(p, PquantDomains{}, output, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (w.n == 12288 && w.k == 2048 && w.unit_pquant_input_scales &&
+        !w.rotation_signs && !w.pre_rotation_scales && out.size() == 2 &&
+        out[0].ne[0] == 8192 && out[1].ne[0] == 4096 && p.tokens <= 32) {
+        const LinearBf16SegmentedOutput<8192,4096> output{{
+            static_cast<__nv_bfloat16*>(out[0].data), static_cast<__nv_bfloat16*>(out[1].data)}};
+        if (p.tokens == 4) {
+            using Base = A16SlicedKMmaSchedule<8,8,2,Cache::ca,Cache::cg,
+                                               SlicedActivationStage::PaddedZero,2>;
+            using Schedule = ScheduleInstance<Base,2048,4,true>;
+            domain_sliced_projection<Schedule><<<p.rows/16, Schedule::kThreads, 0, stream>>>(
+                p, PquantDomains{}, output);
+        } else {
+            launch_domain_projection(p, PquantDomains{}, output, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     auto* input=prepare_input(x,w,ws,p,stream);const auto domains=pquant_domains(w.n);
     const bool four_column_tile = w.k == 2048 && x.ne[1] == 4 && domains.count == 2;
     if(w.k<5120 && !four_column_tile){
@@ -403,9 +438,9 @@ void pquant_a16_split(const Tensor& x,const Weight& w,std::span<const Tensor> ou
     if (four_column_tile) {
         // Both projection domains use the same four input columns. One launch
         // covers both output ranges while preserving each domain's input scale.
-        using Base = Fp8A16SlicedKMmaSchedule<8,8,2,Cache::ca,Cache::cg,
-                                              Fp8ActivationStage::PaddedZero,2>;
-        using Schedule = Fp8ScheduleInstance<Base,2048,4,true>;
+        using Base = A16SlicedKMmaSchedule<8,8,2,Cache::ca,Cache::cg,
+                                           SlicedActivationStage::PaddedZero,2>;
+        using Schedule = ScheduleInstance<Base,2048,4,true>;
         static_assert(Schedule::kSharedBytes <= 48*1024);
         domain_sliced_projection<Schedule><<<p.rows/16, Schedule::kThreads, 0, stream>>>(p, domains, output);
     } else {

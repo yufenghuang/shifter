@@ -1,3 +1,4 @@
+#include "shifter/kernels/cuda/linear/pquant/materialize.h"
 #pragma once
 #include "shifter/kernels/cuda/linear/pquant/verifier_schedule.h"
 #include "shifter/recipes/types/cuda/native/core/pdl.cuh"
@@ -8,7 +9,7 @@
 #include "shifter/regions/shared/cuda/moe/kernels/cuda/output.cuh"
 #include "shifter/kernels/cuda/common/numeric/math.cuh"
 #include "shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/channel_a8.cuh"
-#include "shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/channel_quant.cuh"
+#include "shifter/kernels/cuda/linear/pquant/channel_quant.cuh"
 namespace shifter_native::ops::detail::moe_cuda::groupwise_int {
 struct ChannelMatrix {
  const unsigned char *q,*r;const __nv_bfloat16* scales;bool append=false;bool g16=false;const __nv_bfloat16* signs=nullptr;
@@ -29,6 +30,16 @@ struct ChannelMatrix {
  }
 };
 __device__ inline ChannelMatrix channel_matrix(ExpertMatrixDeviceView v,int expert) {
+ if (v.slots) {
+  const auto& slots = *v.slots;
+  const int slot = slots.slots[expert];
+  if (slot >= 0) {
+   v.codes = reinterpret_cast<const std::byte*>(slots.codes + slot * slots.code_stride);
+   if (v.high) v.high = reinterpret_cast<const std::byte*>(slots.groups + slot * slots.group_stride);
+   v.scales = reinterpret_cast<const std::byte*>(slots.scales + slot * slots.scale_stride);
+   expert = 0;
+  }
+ }
  const auto offset=v.offsets?v.offsets[expert]:0;
  return {reinterpret_cast<const unsigned char*>(v.codes)+(v.offsets?offset:expert*v.code_stride),
          v.high ? reinterpret_cast<const unsigned char*>(v.high)+(v.offsets?offset:expert*v.high_stride) : nullptr,

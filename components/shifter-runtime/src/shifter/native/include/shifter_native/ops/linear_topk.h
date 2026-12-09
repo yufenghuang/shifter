@@ -21,7 +21,7 @@ namespace shifter_native::ops {
  * scores[:,t], ids[:,t] = top16({(W[v,:] * hidden[:,t], v) : v < valid_rows}).
  *
  * hidden [K,T] is contiguous BF16, T > 0. W [N,K] uses a registered full-head
- * Q8_G32_FP16 or FP8_E4M3FN_ROW_BF16 geometry; valid_rows must be 248077.
+ * per-channel INT8 geometry with BF16 row scales; valid_rows must be 248077.
  * Physical rows at or beyond valid_rows never participate.
  * candidate_scores is contiguous FP32 [16,T]; candidate_ids is contiguous I32 [16,T].
  * Input and output tensors require 16-byte alignment. Rank is the fastest-moving axis.
@@ -36,9 +36,9 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
                  CudaExecutionView execution);
 
 /**
- * Mapped-head form: use every row of a registered Q4_G64_FP16 head and map its local row
- * through contiguous I32 row_to_global_ids [N]. The caller supplies distinct ids in [0,248077).
- * Global ids determine both output ids and tie-breaking; all other requirements are as above.
+ * Mapped-head form: use every row of a head and map its local row through contiguous I32
+ * row_to_global_ids [N]. Its only profile was RowSplit Q4-G64, which is outside Shifter's tensor
+ * types, so this overload currently throws.
  */
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                  Tensor& candidate_ids, Tensor& candidate_scores, MemoryArena& workspace,

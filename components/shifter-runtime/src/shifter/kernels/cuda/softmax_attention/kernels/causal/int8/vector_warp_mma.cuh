@@ -1,3 +1,4 @@
+#include "shifter/kernels/cuda/softmax_attention/kernels/causal/int8/protected_query.cuh"
 // SPDX-License-Identifier: Apache-2.0
 // One warp owns QK, softmax and PV for 16 query rows; whole-head scales only.
 // Split instances publish unnormalized FP32 partials for the shared stable merge.
@@ -28,13 +29,17 @@ __device__ __forceinline__ float int8_vector_softmax_rescale(float previous, flo
 
 
 template <class Geometry, class Schedule, class Metadata, bool Split = false,
-          class Partition = CausalKvPartition>
+          class Partition = CausalKvPartition, bool Protected = false>
 __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel(
     const __nv_bfloat16* __restrict__ q, const std::int8_t* __restrict__ cache_k,
     const std::int8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
     const __half* __restrict__ cache_v_scale, Metadata metadata,
     const std::int32_t* __restrict__ positions, float scale,
     __nv_bfloat16* out, std::int32_t width, Partition partition, CausalPartialView partial) {
+    // Selected metadata exposes each row's selection as 32-key words: selected_word(token, word) holds
+    // keys [32 word, 32 word + 32), and words past the visible keys read as empty.
+    constexpr bool Selected = requires { metadata.selected_word(0,0); };
+    static_assert(Selected || !requires { metadata.selected(0,0); }, "selected metadata must expose selected_word");
     constexpr int D             = 256;
     constexpr int Br            = Schedule::kQueryRows;
     constexpr int Bc            = Schedule::kKeyRows;
@@ -49,6 +54,8 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     std::int8_t* q_i8 = reinterpret_cast<std::int8_t*>(smem_raw);
+    __shared__ int protected_dim[Protected ? Br : 1];
+    __shared__ float protected_residual[Protected ? Br : 1];
     float* q_scale      = reinterpret_cast<float*>(q_i8 + Schedule::kQBytes);
     std::int8_t* k_i8 = reinterpret_cast<std::int8_t*>(
         reinterpret_cast<unsigned char*>(q_scale) + Schedule::kQScaleBytes);
@@ -58,7 +65,8 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
         reinterpret_cast<unsigned char*>(v_f16) + Schedule::kVStageBytes);
     auto* v_scale_s = k_scale_s + Bc;
 
-    const int q_block = static_cast<int>(blockIdx.y);
+    // Later query blocks see more keys: the block scheduler starts them first, so the short blocks fill the tail.
+    const int q_block = static_cast<int>(gridDim.y - 1 - blockIdx.y);
     const int q_head  = static_cast<int>(blockIdx.x);
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
@@ -98,6 +106,11 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
         kv::normalized_hadamard_d256_inplace(values, lane);
 #pragma unroll
         for (int r = 0; r < 8; ++r) local_absmax = fmaxf(local_absmax, fabsf(values[r]));
+        float peak_value = 0.f;
+        int peak_dim = 0;
+        if constexpr (Protected) {
+            remove_query_peak(values,lane,local_absmax,peak_dim,peak_value);
+        }
         const float absmax = common::warp_max(local_absmax, FullMask);
         const float qs     = absmax > 0.0F ? absmax / 127.0f : 0.0F;
         const float inv    = qs > 0.0F ? 1.0F / qs : 0.0F;
@@ -106,7 +119,13 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
             const int d = lane + 32 * r;
             causal_store_query_code(q_i8, row, d, common::int8_quant_code(values[r], inv));
         }
-        if (lane == 0) q_scale[row] = qs;
+        if (lane == 0) {
+            q_scale[row] = qs;
+            if constexpr (Protected) {
+                protected_dim[row] = peak_dim;
+                protected_residual[row] = peak_value - float(common::int8_quant_code(peak_value,inv))*qs;
+            }
+        }
     }
     __syncthreads();
 
@@ -181,6 +200,19 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
     };
     const auto step = [&]<bool FullTile>(int kb) {
         const int k0             = (first_owned_tile+kb)*Bc;
+        // A row past the tokens admits no key. Selected rows read the tile's words before the products,
+        // shifted so that bits 8 g and 8 g + 1 are the lane's two keys of the word's 8-key group g.
+        constexpr int Words = Bc / 32;
+        unsigned picked0[Words], picked1[Words];
+#pragma unroll
+        for (int w = 0; w < Words; ++w) {
+            picked0[w] = picked1[w] = ~0u;
+            if constexpr (Selected) {
+                const int r0 = warp_row0 + gid, r1 = r0 + 8;
+                picked0[w] = (q0 + r0 < tokens ? metadata.selected_word(q0 + r0, k0 / 32 + w) : 0u) >> (2 * lid);
+                picked1[w] = (q0 + r1 < tokens ? metadata.selected_word(q0 + r1, k0 / 32 + w) : 0u) >> (2 * lid);
+            }
+        }
 #pragma unroll 1
         for (int chunk = tid; chunk < Bc*(D/8); chunk += Schedule::kThreads) {
             const int row = chunk/(D/8), d = (chunk%(D/8))*8;
@@ -242,6 +274,16 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
             score[nt][1]=__fmaf_rn(q_scale_r0*kb,float(dots[nt][1]),0.0f);
             score[nt][2]=__fmaf_rn(q_scale_r1*ka,float(dots[nt][2]),0.0f);
             score[nt][3]=__fmaf_rn(q_scale_r1*kb,float(dots[nt][3]),0.0f);
+            if constexpr (Protected) {
+                #pragma unroll
+                for (int j=0; j<4; ++j) {
+                    const int row = warp_row0 + gid + (j / 2) * 8;
+                    const int key = nt*8 + 2*lid + (j & 1);
+                    const int d = protected_dim[row];
+                    const int col = 2 * common::swizzle_xor_64(key, d / 2) + d % 2;
+                    score[nt][j] = fmaf(protected_residual[row],float(k_i8[key*D+col])*((j&1)?kb:ka),score[nt][j]);
+                }
+            }
         }
         // QK is finished with the codes; V has been decoded into its own arena.
         __syncthreads();
@@ -255,21 +297,23 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
 
         // Row maximum before attention scaling; scale is folded into exp2 below.
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
-        if constexpr (FullTile) {
+        if constexpr (FullTile && !Selected) {
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
                 bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
         } else {
+            // A row past the tokens has qabs = -1 and admits no key.
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
                 const int key0 = k0 + nt * 8 + 2 * lid;
                 const int key1 = key0 + 1;
-                score[nt][0]   = (qrow0 < tokens && key0 <= qabs0) ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1]   = (qrow0 < tokens && key1 <= qabs0) ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2]   = (qrow1 < tokens && key0 <= qabs1) ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3]   = (qrow1 < tokens && key1 <= qabs1) ? score[nt][3] : -CUDART_INF_F;
+                const unsigned bits0 = picked0[nt / 4] >> (nt % 4 * 8), bits1 = picked1[nt / 4] >> (nt % 4 * 8);
+                score[nt][0]   = ((FullTile || key0 <= qabs0) && (bits0 & 1u)) ? score[nt][0] : -CUDART_INF_F;
+                score[nt][1]   = ((FullTile || key1 <= qabs0) && (bits0 & 2u)) ? score[nt][1] : -CUDART_INF_F;
+                score[nt][2]   = ((FullTile || key0 <= qabs1) && (bits1 & 1u)) ? score[nt][2] : -CUDART_INF_F;
+                score[nt][3]   = ((FullTile || key1 <= qabs1) && (bits1 & 2u)) ? score[nt][3] : -CUDART_INF_F;
                 bm0            = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1            = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
@@ -286,57 +330,25 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void int8_vector_warp_mma_kernel
         // The row-sum allreduce is deferred to the epilogue; only row max must be reduced per tile.
         float bl0 = 0.0f, bl1 = 0.0f;
         unsigned p_frag[PVKs][4];
-        if constexpr (FullTile) {
+        // exp2 of a masked score is zero once the row has a finite maximum. A row whose keys are all masked so
+        // far subtracts zero instead of its infinite maximum, so its masked scores give zero rather than NaN.
+        const float base0 = m0 == -CUDART_INF_F ? 0.0f : nm0_scaled;
+        const float base1 = m1 == -CUDART_INF_F ? 0.0f : nm1_scaled;
 #pragma unroll
-            for (int nt = 0; nt < QKNt; ++nt) {
-                const float p00 =
-                    common::exp2_approx(__fmaf_rn(score[nt][0], scale_l2, -nm0_scaled));
-                const float p01 =
-                    common::exp2_approx(__fmaf_rn(score[nt][1], scale_l2, -nm0_scaled));
-                const float p10 =
-                    common::exp2_approx(__fmaf_rn(score[nt][2], scale_l2, -nm1_scaled));
-                const float p11 =
-                    common::exp2_approx(__fmaf_rn(score[nt][3], scale_l2, -nm1_scaled));
-                bl0 += p00 + p01;
-                bl1 += p10 + p11;
-                const int pk = nt >> 1;
-                if ((nt & 1) == 0) {
-                    p_frag[pk][0] = common::pack_f16x2(p00, p01);
-                    p_frag[pk][1] = common::pack_f16x2(p10, p11);
-                } else {
-                    p_frag[pk][2] = common::pack_f16x2(p00, p01);
-                    p_frag[pk][3] = common::pack_f16x2(p10, p11);
-                }
-            }
-        } else {
-#pragma unroll
-            for (int nt = 0; nt < QKNt; ++nt) {
-                const float p00 =
-                    (score[nt][0] > -CUDART_INF_F)
-                        ? common::exp2_approx(__fmaf_rn(score[nt][0], scale_l2, -nm0_scaled))
-                        : 0.0f;
-                const float p01 =
-                    (score[nt][1] > -CUDART_INF_F)
-                        ? common::exp2_approx(__fmaf_rn(score[nt][1], scale_l2, -nm0_scaled))
-                        : 0.0f;
-                const float p10 =
-                    (score[nt][2] > -CUDART_INF_F)
-                        ? common::exp2_approx(__fmaf_rn(score[nt][2], scale_l2, -nm1_scaled))
-                        : 0.0f;
-                const float p11 =
-                    (score[nt][3] > -CUDART_INF_F)
-                        ? common::exp2_approx(__fmaf_rn(score[nt][3], scale_l2, -nm1_scaled))
-                        : 0.0f;
-                bl0 += p00 + p01;
-                bl1 += p10 + p11;
-                const int pk = nt >> 1;
-                if ((nt & 1) == 0) {
-                    p_frag[pk][0] = common::pack_f16x2(p00, p01);
-                    p_frag[pk][1] = common::pack_f16x2(p10, p11);
-                } else {
-                    p_frag[pk][2] = common::pack_f16x2(p00, p01);
-                    p_frag[pk][3] = common::pack_f16x2(p10, p11);
-                }
+        for (int nt = 0; nt < QKNt; ++nt) {
+            const float p00 = common::exp2_approx(__fmaf_rn(score[nt][0], scale_l2, -base0));
+            const float p01 = common::exp2_approx(__fmaf_rn(score[nt][1], scale_l2, -base0));
+            const float p10 = common::exp2_approx(__fmaf_rn(score[nt][2], scale_l2, -base1));
+            const float p11 = common::exp2_approx(__fmaf_rn(score[nt][3], scale_l2, -base1));
+            bl0 += p00 + p01;
+            bl1 += p10 + p11;
+            const int pk = nt >> 1;
+            if ((nt & 1) == 0) {
+                p_frag[pk][0] = common::pack_f16x2(p00, p01);
+                p_frag[pk][1] = common::pack_f16x2(p10, p11);
+            } else {
+                p_frag[pk][2] = common::pack_f16x2(p00, p01);
+                p_frag[pk][3] = common::pack_f16x2(p10, p11);
             }
         }
 

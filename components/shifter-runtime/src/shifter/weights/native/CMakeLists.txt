@@ -5,7 +5,7 @@ add_library(shifter_native_artifact STATIC
   "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/reader.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/backing.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/binder.cpp"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/placement.cpp"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/materialization.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/encoded_slice.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/materializer.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/weights/native/sq_repack.cu"

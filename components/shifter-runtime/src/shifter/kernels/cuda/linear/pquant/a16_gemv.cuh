@@ -1,4 +1,5 @@
 #pragma once
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 #include "shifter/kernels/cuda/linear/pquant/a16.cuh"
 #include "shifter/kernels/cuda/common/numeric/convert.cuh"
 namespace shifter_native::ops::detail {
@@ -9,26 +10,45 @@ inline bool channel_bf16_gemv_supported(const Weight& w,int tokens){
  if(tokens==1)return w.k==512 || w.k==2048 || w.k==4096;
  if(w.n==9216 && w.k==2048)return tokens<=8;
  if(w.n==2048 && w.k==4096)return tokens<=4;
- return w.n==12288 && w.k==2048 && tokens==2;
+ return w.n==12288 && w.k==2048 && (tokens==2 || ((tokens==3 || tokens==4) && w.unit_pquant_input_scales));
 }
-template<int K,bool Paired,class Output,class Epilogue,class RowPolicy>
+template<int K,bool Paired,bool UnitInputScales,class Output,class Epilogue,class RowPolicy>
 __global__ __launch_bounds__(256,4) void channel_bf16_gemv(PquantOperands p,Output out,Epilogue ep,RowPolicy rows){
  const int lane=threadIdx.x&31,begin=blockIdx.x*8+(threadIdx.x>>5);
  constexpr int R=Paired?2:1;float acc[R]={};
+ if constexpr (UnitInputScales) {
+  // Weight codes are immutable. Request the first line before waiting on the rotated input.
+  const auto* codes=p.codes+std::int64_t(rows.weight_row(begin,0,p.rows))*K+lane*8;
+  asm volatile("prefetch.global.L2 [%0];" :: "l"(codes));
+  pdl::wait_for_dependencies();
+ }
  #pragma unroll 2
  for(int col=lane*8;col<K;col+=256){
   const auto xv=*reinterpret_cast<const uint4*>(p.x+col);
   const unsigned xx[4]={xv.x,xv.y,xv.z,xv.w};
   #pragma unroll
   for(int r=0;r<R;++r){const int row=rows.weight_row(begin,r,p.rows);
-   const auto* ci=p.scales+std::int64_t(row/128)*(128+K)+128;
-   const auto cv=*reinterpret_cast<const uint4*>(ci+col);
-   const unsigned cc[4]={cv.x,cv.y,cv.z,cv.w};
    const auto w=*reinterpret_cast<const uint2*>(p.codes+std::int64_t(row)*K+col);
+   float2 activation[4];
    #pragma unroll
-   for(int j=0;j<4;++j){const auto x=common::bf16x2_bits_to_float2(xx[j]),c=common::bf16x2_bits_to_float2(cc[j]);const unsigned word=j<2?w.x:w.y;
-    acc[r]=fmaf(float(static_cast<signed char>(word>>((j%2)*16))),x.x*c.x,acc[r]);
-    acc[r]=fmaf(float(static_cast<signed char>(word>>((j%2)*16+8))),x.y*c.y,acc[r]);
+   for(int j=0;j<4;++j)
+    activation[j]=common::bf16x2_bits_to_float2(xx[j]);
+   if constexpr (!UnitInputScales) {
+    const auto* ci=p.scales+std::int64_t(row/128)*(128+K)+128;
+    const auto cv=*reinterpret_cast<const uint4*>(ci+col);
+    const unsigned cc[4]={cv.x,cv.y,cv.z,cv.w};
+    #pragma unroll
+    for(int j=0;j<4;++j) {
+     const auto c=common::bf16x2_bits_to_float2(cc[j]);
+     activation[j].x*=c.x;
+     activation[j].y*=c.y;
+    }
+   }
+   #pragma unroll
+   for(int j=0;j<4;++j) {
+    const unsigned word=j<2?w.x:w.y;
+    acc[r]=fmaf(float(static_cast<signed char>(word>>((j%2)*16))),activation[j].x,acc[r]);
+    acc[r]=fmaf(float(static_cast<signed char>(word>>((j%2)*16+8))),activation[j].y,acc[r]);
    }
   }
  }
@@ -38,7 +58,7 @@ __global__ __launch_bounds__(256,4) void channel_bf16_gemv(PquantOperands p,Outp
  }
  if(!lane){if constexpr(Paired)ep.apply_pair(out,begin,0,acc[0],acc[1]);else linear_finish_row(out,ep,begin,0,acc,1);}
 }
-template<int K,int T,bool Paired,int W,class Output,class Epilogue,class RowPolicy>
+template<int K,int T,bool Paired,int W,bool UnitInputScales=false,class Output,class Epilogue,class RowPolicy>
 __global__ __launch_bounds__(256,(T<=4?4:2)) void channel_bf16_tile(PquantOperands p,Output out,Epilogue ep,RowPolicy rows){
  const int lane=threadIdx.x&31,warp=threadIdx.x>>5,split=warp%W,local_row=warp/W,begin=blockIdx.x*(8/W)+local_row;
  constexpr int R=Paired?2:1;float acc[R][T]={};
@@ -46,14 +66,22 @@ __global__ __launch_bounds__(256,(T<=4?4:2)) void channel_bf16_tile(PquantOperan
  for(int col=(split*32+lane)*8;col<K;col+=256*W){
   #pragma unroll
   for(int r=0;r<R;++r){const int row=rows.weight_row(begin,r,p.rows);
-   const auto* ci=p.scales+std::int64_t(row/128)*(128+K)+128;
-   const auto cv=*reinterpret_cast<const uint4*>(ci+col);
-   const unsigned cc[4]={cv.x,cv.y,cv.z,cv.w};
    const auto w=*reinterpret_cast<const uint2*>(p.codes+std::int64_t(row)*K+col);float weights[8];
    #pragma unroll
-   for(int j=0;j<4;++j){const auto c=common::bf16x2_bits_to_float2(cc[j]);const unsigned word=j<2?w.x:w.y;
-    weights[2*j]=float(static_cast<signed char>(word>>((j%2)*16)))*c.x;
-    weights[2*j+1]=float(static_cast<signed char>(word>>((j%2)*16+8)))*c.y;
+   for(int j=0;j<8;++j){
+    const unsigned word=j<4?w.x:w.y;
+    weights[j]=float(static_cast<signed char>(word>>(8*(j%4))));
+   }
+   if constexpr(!UnitInputScales){
+    const auto* ci=p.scales+std::int64_t(row/128)*(128+K)+128;
+    const auto cv=*reinterpret_cast<const uint4*>(ci+col);
+    const unsigned cc[4]={cv.x,cv.y,cv.z,cv.w};
+    #pragma unroll
+    for(int j=0;j<4;++j){
+     const auto c=common::bf16x2_bits_to_float2(cc[j]);
+     weights[2*j]*=c.x;
+     weights[2*j+1]*=c.y;
+    }
    }
 #if __CUDA_ARCH__ >= 1000
    if constexpr (T == 4 && !Paired) {
@@ -101,9 +129,28 @@ __global__ __launch_bounds__(256,(T<=4?4:2)) void channel_bf16_tile(PquantOperan
  if(!lane&&!split){if constexpr(Paired){for(int t=0;t<T;++t)if(t<p.tokens)ep.apply_pair(out,begin,t,acc[0][t],acc[1][t]);}else linear_finish_row(out,ep,begin,0,acc[0],p.tokens);}
 }
 template<class Output,class Epilogue,class RowPolicy=PquantIdentityRows>
-void launch_channel_bf16_gemv(PquantOperands p,Output out,Epilogue ep,cudaStream_t stream,RowPolicy rows={}){
+void launch_channel_bf16_gemv(PquantOperands p,Output out,Epilogue ep,cudaStream_t stream,RowPolicy rows={},bool unit_input_scales=false){
  const auto launch=[&]<int K>(){
-  if(p.tokens==1)channel_bf16_gemv<K,RowPolicy::kPaired><<<p.rows/(RowPolicy::kPaired?16:8),256,0,stream>>>(p,out,ep,rows);
+  if(p.tokens==1) {
+   const int blocks=p.rows/(RowPolicy::kPaired?16:8);
+   if(unit_input_scales) {
+    int device, major;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    if(pdl::supported(major*10)) {
+     CUDA_CHECK(pdl::launch_dependent({dim3(blocks),dim3(256),0,stream},
+          channel_bf16_gemv<K,RowPolicy::kPaired,true,Output,Epilogue,RowPolicy>,p,out,ep,rows));
+    } else channel_bf16_gemv<K,RowPolicy::kPaired,true><<<blocks,256,0,stream>>>(p,out,ep,rows);
+   }
+   else
+    channel_bf16_gemv<K,RowPolicy::kPaired,false><<<blocks,256,0,stream>>>(p,out,ep,rows);
+  }
+  else if(p.tokens>=2 && p.tokens<=4 && unit_input_scales && !RowPolicy::kPaired &&
+          (((p.rows==9216 || p.rows==12288) && K==2048) || (p.rows==2048 && K==4096))) {
+   // Match the one-column warp reduction while reusing weights across a verifier window.
+   if(p.tokens==2) channel_bf16_tile<K,2,RowPolicy::kPaired,1,true><<<p.rows/8,256,0,stream>>>(p,out,ep,rows);
+   else channel_bf16_tile<K,4,RowPolicy::kPaired,1,true><<<p.rows/8,256,0,stream>>>(p,out,ep,rows);
+  }
   else if(p.tokens<=2)channel_bf16_tile<K,2,RowPolicy::kPaired,2><<<p.rows/(RowPolicy::kPaired?8:4),256,0,stream>>>(p,out,ep,rows);
   else if(p.tokens<=4)channel_bf16_tile<K,4,RowPolicy::kPaired,2><<<p.rows/(RowPolicy::kPaired?8:4),256,0,stream>>>(p,out,ep,rows);
   else channel_bf16_tile<K,8,RowPolicy::kPaired,2><<<p.rows/(RowPolicy::kPaired?8:4),256,0,stream>>>(p,out,ep,rows);

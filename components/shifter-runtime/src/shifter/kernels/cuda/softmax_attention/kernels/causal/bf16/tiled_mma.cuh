@@ -26,6 +26,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     constexpr int PVNt          = D / 8;                // 32 PV output n-tiles
     constexpr int PVKs          = Bc / 16;              // 4  PV contraction steps over keys
     constexpr unsigned FullMask = 0xffffffffu;
+    constexpr bool Selected = requires { metadata.selected(0, 0); };
 
     static_assert(Br == Schedule::kWarps * 16);
     static_assert(bf16_kv_tiled_shared_bytes<Geometry, Schedule> <= 99 * 1024);
@@ -215,7 +216,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
         // block row-max on raw (unscaled) scores; scale is folded into exp2 below
         float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
-        if constexpr (FullTile) {
+        if constexpr (FullTile && !Selected) {
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
                 bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
@@ -226,10 +227,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             for (int nt = 0; nt < QKNt; ++nt) {
                 const int key0 = k0 + nt * 8 + 2 * lid;
                 const int key1 = key0 + 1;
-                score[nt][0]   = (qrow0 < tokens && key0 <= qabs0) ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1]   = (qrow0 < tokens && key1 <= qabs0) ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2]   = (qrow1 < tokens && key0 <= qabs1) ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3]   = (qrow1 < tokens && key1 <= qabs1) ? score[nt][3] : -CUDART_INF_F;
+                const auto valid = [&](int row, int absolute, int key) {
+                    if (row >= tokens || key > absolute) return false;
+                    if constexpr (Selected) return metadata.selected(row, key);
+                    return true;
+                };
+                score[nt][0] = valid(qrow0, qabs0, key0) ? score[nt][0] : -CUDART_INF_F;
+                score[nt][1] = valid(qrow0, qabs0, key1) ? score[nt][1] : -CUDART_INF_F;
+                score[nt][2] = valid(qrow1, qabs1, key0) ? score[nt][2] : -CUDART_INF_F;
+                score[nt][3] = valid(qrow1, qabs1, key1) ? score[nt][3] : -CUDART_INF_F;
                 bm0            = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1            = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
@@ -237,8 +243,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         bm0 = common::warp_max<4>(bm0, FullMask);
         bm1 = common::warp_max<4>(bm1, FullMask);
 
-        const float alpha0     = state0.update<!FullTile>(bm0, scale_l2);
-        const float alpha1     = state1.update<!FullTile>(bm1, scale_l2);
+        const float alpha0     = state0.update<!FullTile || Selected>(bm0, scale_l2);
+        const float alpha1     = state1.update<!FullTile || Selected>(bm1, scale_l2);
         const float nm0_scaled = state0.scaled_maximum;
         const float nm1_scaled = state1.scaled_maximum;
 
@@ -246,7 +252,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         // The row-sum allreduce is deferred to the epilogue; only row max must be reduced per tile.
         float bl0 = 0.0f, bl1 = 0.0f;
         unsigned p_frag[PVKs][4];
-        if constexpr (FullTile) {
+        if constexpr (FullTile && !Selected) {
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
                 const float p00 =

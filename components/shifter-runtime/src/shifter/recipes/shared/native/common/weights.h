@@ -25,7 +25,6 @@ struct WeightUseId {
 struct WeightUse {
     std::string input;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
-    std::optional<float> activation_input_divisor;
 };
 
 struct BoundWeight {

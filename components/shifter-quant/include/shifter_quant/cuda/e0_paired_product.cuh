@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "shifter_quant/cuda/nvfp4_tma_primitives.cuh"
+#include "shifter_quant/cuda/e0m3_tma.cuh"
 namespace shifter_native::ops::detail {
 // Paired gate/up TMA pipeline with independent activation and weight domains.
-struct PairedProductDescriptors : Nvfp4A4TmaDescriptors {
+struct PairedProductDescriptors : E0m3TmaDescriptors {
     CUtensorMap up_codes, up_scales;
 };
 struct DualRows{static constexpr bool kPaired=true;};
@@ -30,7 +30,7 @@ __device__ __forceinline__ void folded_gate_compute(
         *reinterpret_cast<DualShared<Schedule>*>(shared_bytes);
     int block_x = 0;
     int block_y = 0;
-    nvfp4_tma_raster_blocks(block_x, block_y);
+    tma_raster_blocks(block_x, block_y);
     const int token_begin = token_offset + block_y * Schedule::kBlockTokens;
     const int row_begin   = block_x * loaded_rows;
 
@@ -147,7 +147,7 @@ __device__ __forceinline__ void folded_gate_compute(
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][0], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][1], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][2],
@@ -228,7 +228,7 @@ __device__ __forceinline__ void folded_gate_compute(
             for (int mma_m = 0; mma_m < Schedule::kMmaTokens; ++mma_m) {
 #pragma unroll
                 for (int mma_n = 0; mma_n < Schedule::kMmaRows; ++mma_n) {
-                    common::mma_nvfp4_e4m3(
+                    common::mma_e0m3(
                         accumulators[mma_m][mma_n][0], accumulators[mma_m][mma_n][1],
                         accumulators[mma_m][mma_n][2], accumulators[mma_m][mma_n][3],
                         a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][0], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][1], a_fragments[mma_n/(Schedule::kMmaRows/2)][mma_m][2],

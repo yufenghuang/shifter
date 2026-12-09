@@ -407,6 +407,24 @@ def test_token_checkpoint_is_published_only_after_the_token_is_consumed():
     assert second.cached_prompt_tokens == 2
 
 
+def test_periodic_prefill_checkpoint_reuses_an_intermediate_prefix():
+    execution = StatefulExecution(capacity=1)
+    model = deployment("demo", execution)
+    model = ModelDeployment(**{
+        **vars(model),
+        "scheduling": {"prefill_chunk_size": 2},
+        "recurrent_checkpoints": {"interval_tokens": 2},
+    })
+    scheduler = ContinuousBatchScheduler([model])
+    try:
+        assert collect(scheduler, scheduler.submit(model, [1, 2, 3, 4, 5], policy(1))) == [6]
+        second = scheduler.submit(model, [1, 2, 3, 4, 9], policy(1))
+        assert collect(scheduler, second) == [10]
+        assert second.cached_prompt_tokens == 4
+    finally:
+        scheduler.close()
+
+
 def test_turn_end_consumes_final_token_before_checkpoint_and_cleanup():
     execution = StatefulExecution(capacity=1)
     model = deployment("demo", execution)
@@ -531,7 +549,7 @@ def test_completed_argmax_avoids_resampling_only_for_neutral_greedy_policy(monke
             result=super().execute_batch(batch)
             greedy = result.scores.argmax(-1)
             if batch.request_argmax and not batch.return_scores:
-                omitted.append(True)
+                omitted.append(int(batch.positions[0]))
                 return replace(result, scores=None, greedy_tokens=greedy)
             return replace(result, greedy_tokens=greedy)
     samples=[]
@@ -554,7 +572,7 @@ def test_completed_argmax_avoids_resampling_only_for_neutral_greedy_policy(monke
             request=scheduler.submit(model,[4],resolve_generation({'max_tokens':2,**settings},{},set(),100))
             assert len(collect(scheduler,request))==2
             assert bool(samples)==should_sample
-            assert bool(omitted) != should_sample
+            assert omitted == ([] if should_sample else [0, 1])
         finally:scheduler.close()
 
 
@@ -609,7 +627,7 @@ def test_greedy_commit_respects_each_rejection_stop_budget_and_cancellation():
                     request=Request(model,(1,),policy)
                     calls=[];request.speculative_session=SimpleNamespace(commit=lambda *args:calls.append(args))
                     scheduler=ContinuousBatchScheduler.__new__(ContinuousBatchScheduler)
-                    scheduler._lanes={id(execution):SimpleNamespace(checkpoint_boundaries=())}
+                    scheduler._lanes={id(execution):SimpleNamespace(checkpoint_boundaries=(), checkpoint_interval=0)}
                     proposal=SpeculativeProposal((11,12,13))
                     verification=SpeculativeVerification(proposal,None,greedy_tokens=np.asarray(ids,np.int32))
                     scheduler._commit_speculative(request,proposal,verification)
@@ -710,16 +728,16 @@ def test_ready_speculative_batches_do_not_starve_prefill_rows():
     for index in range(6):
         pending_prefill = index in (1, 3)
         requests.append(SimpleNamespace(
-            id=str(index), terminal=False, cancelled=False,
+            id=str(index), slot=index, terminal=False, cancelled=False,
             speculative_session=SimpleNamespace(depth=1),
             speculative_pending=None if pending_prefill else 2,
-            input_tokens=[1], prompt_position=0 if pending_prefill else 1,
+            input_tokens=[1], prompt_position=0 if pending_prefill else 1, checkpoint_branch=0,
             policy=SimpleNamespace(max_tokens=100), output_tokens=[2], history_length=2,
         ))
     lane = SimpleNamespace(running=requests, cursor=0, execution=object(),
                            speculation=SimpleNamespace(supports_batch_verification=True),
                            max_batch_tokens=8, max_sequences=6, prefill_chunk_size=4,
-                           chunked_prefill=True)
+                           chunked_prefill=True, checkpoint_interval=0)
     prefilled = set()
     for _ in range(6):
         work = scheduler._plan(lane)
@@ -781,3 +799,109 @@ def test_unchunked_prefills_that_fit_individually_get_separate_iterations():
         assert [len(batch.tokens) for batch in execution.batches] == [5, 5]
     finally:
         scheduler.close()
+
+
+def test_page_pressure_parks_and_resumes_a_request_with_its_pending_token():
+    class ParkingResources(Resources):
+        def __init__(self):
+            super().__init__(capacity=2)
+            self.positions = [0, 0]
+            self.restored = []
+
+        def frontiers(self):
+            return self.positions
+
+        def reserve_request(self, _tokens):
+            return self.reserve(1) if not self.live else []
+
+        def can_park_for(self, slot, _tokens):
+            return slot in self.live
+
+        def snapshot(self, slot):
+            frontier = self.positions[slot]
+            return bytes([frontier]), frontier, 0
+
+        def restore(self, slot, data, frontier, _offset):
+            assert data == bytes([frontier])
+            self.positions[slot] = frontier
+            self.restored.append((slot, frontier))
+
+        def release(self, slots):
+            for slot in slots:
+                self.positions[slot] = 0
+            super().release(slots)
+
+    class ParkingExecution(Execution):
+        def __init__(self):
+            super().__init__(block_first=True)
+            self.resources = ParkingResources()
+
+        def execute_batch(self, batch):
+            result = super().execute_batch(batch)
+            for slot, position in zip(batch.sequences, batch.positions):
+                self.resources.positions[int(slot)] = int(position) + 1
+            return result
+
+    execution = ParkingExecution()
+    model = deployment("demo", execution)
+    scheduler = ContinuousBatchScheduler([model])
+    try:
+        first = scheduler.submit(model, [1, 2], policy(3))
+        assert execution.entered.wait(1)
+        second = scheduler.submit(model, [8], policy(1))
+        execution.release.set()
+        assert collect(scheduler, second) == [9]
+        assert collect(scheduler, first) == [3, 4, 5]
+        assert first.preemptions == 1
+        assert execution.resources.restored == [(0, 2)]
+    finally:
+        execution.release.set()
+        scheduler.close()
+
+
+def test_prefix_radix_preserves_branching_checkpoints_under_byte_eviction():
+    from shifter.runtime.state import CheckpointRef, PrefixIndex
+
+    index = PrefixIndex(4)
+    first = CheckpointRef("first", 3, 1)
+    second = CheckpointRef("second", 3, 1)
+    common = CheckpointRef("common", 2, 1)
+    index.publish("model", [1, 2, 3], first, 2)
+    index.publish("model", [1, 2, 4], second, 2)
+    assert index.lookup("model", [1, 2, 3, 5]) is first
+    index.publish("model", [1, 2], common, 2)
+    assert index.lookup("model", [1, 2, 4, 5]) is common
+    assert index.lookup("model", [1, 2, 3]) is common
+    assert index.lookup("model", [1, 2, 3, 5]) is first
+    assert index.lookup("other", [1, 2, 3, 5]) is None
+    assert index.statistics()["retained_bytes"] == 2
+
+
+def test_divergent_prefill_saves_the_branch_point_for_later_requests():
+    execution = StatefulExecution(capacity=1)
+    execution.resources.checkpoint_byte_budget = 256
+    model = ModelDeployment(**{
+        **vars(deployment("demo", execution)),
+        "scheduling": {"prefill_chunk_size": 4},
+        "recurrent_checkpoints": {"interval_tokens": 8, "boundaries": ["prefill_end"]},
+    })
+    scheduler = ContinuousBatchScheduler([model])
+    try:
+        for prompt, expected_cache in [([1, 2, 3, 4, 5], 0), ([1, 2, 3, 8, 9], 0), ([1, 2, 3, 7], 3)]:
+            request = scheduler.submit(model, prompt, policy(1))
+            assert collect(scheduler, request) == [prompt[-1] + 1]
+            assert request.cached_prompt_tokens == expected_cache
+    finally:
+        scheduler.close()
+
+
+def test_weighted_prefix_history_keeps_multiple_points_for_one_serving_slot():
+    from shifter.runtime.state import CheckpointRef, PrefixIndex
+
+    index = PrefixIndex(1)
+    for position in range(1, 9):
+        item = CheckpointRef(position, position, 1)
+        index.publish("model", list(range(position)), item, 4, periodic=True)
+    assert index.statistics()["entries"] == 4
+    assert index.lookup("model", list(range(9))).position == 8
+    assert index.lookup("model", [0, 1, 2, 99]).position <= 3

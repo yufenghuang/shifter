@@ -1,3 +1,4 @@
+#include "shifter/recipes/types/cuda/native/core/allocation_budget.h"
 #include "shifter/recipes/types/cuda/native/core/decode_graph.h"
 
 #include "shifter/recipes/types/cuda/native/core/device.h"
@@ -158,7 +159,7 @@ void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
 DecodeGraphExecutable::~DecodeGraphExecutable() { reset(); }
 
 DecodeGraphExecutable::DecodeGraphExecutable(DecodeGraphExecutable&& other) noexcept
-    : exec_(other.exec_) {
+    : exec_(other.exec_), memory_(std::move(other.memory_)) {
     other.exec_ = nullptr;
 }
 
@@ -168,6 +169,7 @@ DecodeGraphExecutable& DecodeGraphExecutable::operator=(DecodeGraphExecutable&& 
     reset();
     exec_       = other.exec_;
     other.exec_ = nullptr;
+    memory_     = std::move(other.memory_);
     return *this;
 }
 
@@ -178,11 +180,21 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     }
     reset();
 
+    // Instantiation allocates device memory no arena sees: measure it and charge it to the
+    // budget in scope for the executable's lifetime.
     cudaGraphExec_t exec  = nullptr;
+    const auto before     = measured_device_usage();
     const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
         check_graph(err, "cudaGraphInstantiate");
+    }
+    try {
+        const auto after = measured_device_usage();
+        memory_ = DeviceReservation::measured(after > before ? after - before : 0);
+    } catch (const DeviceAllocationError&) {
+        destroy_graph_exec(exec);
+        throw;
     }
     exec_ = exec;
 }
@@ -224,7 +236,35 @@ void DecodeGraphExecutable::update_child(DecodeGraphChild child,
 void DecodeGraphExecutable::upload(cudaStream_t stream) {
     nvtx::ScopedRange upload_range(nvtx::Name::CudaGraphUpload, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot upload an empty CUDA Graph executable"); }
+    const auto before = measured_device_usage();
     check_graph(cudaGraphUpload(exec_, stream), "cudaGraphUpload");
+    const auto after = measured_device_usage();
+    if (after > before) memory_.adopt(after - before);
+}
+
+void DecodeGraphExecutable::update_copies(const DecodeGraphDefinition& definition,
+                                          const std::function<long long(const void*, const void*)>& bytes) {
+    if (!ready() || !definition.graph_) return;
+    std::size_t count = 0;
+    check_graph(cudaGraphGetNodes(definition.graph_, nullptr, &count), "cudaGraphGetNodes");
+    std::vector<cudaGraphNode_t> nodes(count);
+    check_graph(cudaGraphGetNodes(definition.graph_, nodes.data(), &count), "cudaGraphGetNodes");
+    for (auto node : nodes) {
+        cudaGraphNodeType type{};
+        check_graph(cudaGraphNodeGetType(node, &type), "cudaGraphNodeGetType");
+        if (type != cudaGraphNodeTypeMemcpy) continue;
+        cudaMemcpy3DParms p{};
+        check_graph(cudaGraphMemcpyNodeGetParams(node, &p), "cudaGraphMemcpyNodeGetParams");
+        if (p.extent.height != 1 || p.extent.depth != 1) continue;
+        auto* destination = static_cast<char*>(p.dstPtr.ptr) + p.dstPos.x;
+        const auto* source = static_cast<const char*>(p.srcPtr.ptr) + p.srcPos.x;
+        const long long size = bytes(destination, source);
+        if (size < 0) continue;
+        if (size > 0)
+            check_graph(cudaGraphExecMemcpyNodeSetParams1D(exec_, node, destination, source, std::size_t(size), p.kind),
+                        "cudaGraphExecMemcpyNodeSetParams1D");
+        check_graph(cudaGraphNodeSetEnabled(exec_, node, size > 0), "cudaGraphNodeSetEnabled");
+    }
 }
 
 void DecodeGraphExecutable::launch(cudaStream_t stream) {
@@ -236,6 +276,9 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }
 
-void DecodeGraphExecutable::reset() noexcept { destroy_graph_exec(exec_); }
+void DecodeGraphExecutable::reset() noexcept {
+    destroy_graph_exec(exec_);
+    memory_ = {};
+}
 
 } // namespace shifter_native

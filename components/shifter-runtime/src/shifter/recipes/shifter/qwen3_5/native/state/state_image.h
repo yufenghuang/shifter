@@ -1,31 +1,20 @@
 #pragma once
 
-#include "shifter/recipes/types/cuda/native/core/cyclic_kv_cache.h"
 #include "shifter/recipes/types/cuda/native/core/linear_attention_state.h"
 #include "shifter/recipes/types/cuda/native/core/state_image.h"
 
-#include <optional>
 
 namespace shifter_native::models::qwen3_5 {
-
-struct DFlashLocalStateSpec {
-    std::uint32_t layers   = 0;
-    std::uint32_t capacity = 0;
-    std::int32_t kv_heads  = 0;
-    std::int32_t head_dim  = 0;
-};
 
 struct StateImageSpec {
     LinearAttentionStateSpec linear;
     std::int32_t hidden = 0;
-    std::optional<DFlashLocalStateSpec> dflash_local;
 };
 
 struct StateImageDeviceLayout {
     StateImageLayout images;
     LinearAttentionStateLayout linear;
     StateField continuation_hidden;
-    std::optional<CyclicKVCacheLayout> dflash_local;
 };
 
 [[nodiscard]] StateImageDeviceLayout plan_state_image_layout(const StateImageSpec& spec);
@@ -45,18 +34,12 @@ public:
 
     [[nodiscard]] const LinearAttentionStateView& linear() const noexcept { return linear_; }
 
-    [[nodiscard]] CyclicKVCacheView* dflash_local() noexcept;
-    [[nodiscard]] const CyclicKVCacheView* dflash_local() const noexcept;
-    [[nodiscard]] TransferWork dflash_local_transfer_work() const;
 
-    [[nodiscard]] LayoutRegion dflash_local_group() const { return dflash_group_.value(); }
 
 private:
     StateImageStorage storage_;
     LinearAttentionStateView linear_;
     StateField hidden_;
-    std::optional<CyclicKVCacheView> dflash_local_;
-    std::optional<LayoutRegion> dflash_group_;
 };
 
 } // namespace shifter_native::models::qwen3_5

@@ -13,14 +13,12 @@ target_link_libraries(shifter_native_ops_non_rdc PRIVATE shifter_native_core CUD
 
 target_sources(shifter_native_ops PRIVATE weight_input.cpp)
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/collective/sources.cmake")
-include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/common/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/elementwise/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/indexing/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/embedding/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/reduction/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/sampling/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/sequence/sources.cmake")
-include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/dynamic_grouped_conv/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/gated_residual/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/mhc/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/kv_cache/sources.cmake")
@@ -33,3 +31,11 @@ include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/sourc
 target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/residual_mix/residual_mix.cu")
 target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/sigmoid_topk/sigmoid_topk.cu")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/sources.cmake")
+# Native Qwen4-specific residual and engram operations.
+set(qwen4_pointwise "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shifter/qwen4_moe/native/pointwise.cu")
+set_property(SOURCE "${qwen4_pointwise}" APPEND PROPERTY COMPILE_OPTIONS --extended-lambda)
+target_sources(shifter_native_ops PRIVATE "${qwen4_pointwise}")
+target_sources(shifter_native_ops PRIVATE
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shifter/qwen4_moe/native/qsa.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/expert_slots.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shifter/qwen4_moe/native/rows.cu")

@@ -22,7 +22,6 @@ std::int32_t dimension(std::uint64_t value) {
 
 ResourceLayout plan_resources(const ResourceSpec& spec) {
     if (spec.decoder.enable_mtp != (spec.frame.backend == SpeculativeBackend::Mtp) ||
-        spec.dflash.has_value() != is_masked_draft_backend(spec.frame.backend) ||
         spec.decoder.kv_table_rows < static_cast<std::int32_t>(spec.frame.batch_capacity)) {
         throw std::invalid_argument("Qwen3.5 context and frame capacities do not agree");
     }
@@ -32,29 +31,6 @@ ResourceLayout plan_resources(const ResourceSpec& spec) {
     out.state_images = plan_state_image_layout(spec.state_images);
     if (spec.replay_records) {
         out.replay_records = plan_gdn_replay_records(builder, *spec.replay_records);
-    }
-    if (spec.dflash) {
-        const auto& draft = *spec.dflash;
-        auto& layout      = out.dflash.emplace();
-        if (draft.feature_rows <= 0 || !spec.state_images.dflash_local) {
-            throw std::invalid_argument("DFlash resources require features and local state");
-        }
-        if (draft.full_layers) {
-            layout.full = plan_paged_kv_cache(builder, draft.full_layers, spec.decoder.capacity,
-                                              draft.kv_heads, draft.head_dim,
-                                              KvCacheStorage::BFloat16, spec.decoder.kv_table_rows);
-        }
-        layout.prefill_features = builder.add_tensor(
-            DType::BF16, {draft.feature_rows, dimension(spec.frame.prefill_chunk)}, kAlignment,
-            "DFlash prefill target features");
-        layout.prefill_positions =
-            builder.add_tensor(DType::I32, {dimension(spec.frame.prefill_chunk)}, kAlignment,
-                               "DFlash prefill target positions");
-        layout.pending_features = builder.add_tensor(
-            DType::BF16,
-            {draft.feature_rows, dimension(std::uint64_t(spec.frame.draft_window) + 1),
-             dimension(spec.frame.batch_capacity)},
-            kAlignment, "DFlash residency target features");
     }
     out.frame = plan_frames(builder, spec.frame);
     if (!spec.frame.causal_scoring) {
@@ -72,10 +48,8 @@ std::vector<RecordSpec> ResourceLayout::context_records() const {
     std::vector<RecordSpec> records{
         {state_images.images.image_bytes, state_images.images.alignment},
         {decoder.text_kv.pages.page_bytes, decoder.text_kv.pages.alignment}};
-    const auto* backend = decoder.mtp_kv           ? &*decoder.mtp_kv
-                          : dflash && dflash->full ? &*dflash->full
-                                                   : nullptr;
-    if (backend) records.push_back({backend->pages.page_bytes, backend->pages.alignment});
+    if (const auto& mtp = decoder.mtp_kv)
+        records.push_back({mtp->pages.page_bytes, mtp->pages.alignment});
     return records;
 }
 
@@ -86,30 +60,10 @@ std::size_t ResourceLayout::pinned_bytes() const {
     };
     auto mapping = mapping_bytes(decoder.text_kv);
     if (decoder.mtp_kv) mapping += mapping_bytes(*decoder.mtp_kv);
-    if (dflash && dflash->full) mapping += mapping_bytes(*dflash->full);
     const auto counts = token_counts ? std::size_t(frame.spec.public_tokens) *
                                            frame.spec.batch_capacity * sizeof(std::int32_t)
                                      : 0;
     return frame.host.bytes + 2 * mapping + counts;
-}
-
-DFlashPersistentState::DFlashPersistentState(MemorySpan arena, MemorySpan backing,
-                                             const DFlashPersistentLayout& layout,
-                                             CyclicKVCacheView& local_state)
-    : local(local_state), prefill_features(layout.prefill_features.bind(backing)),
-      prefill_positions(layout.prefill_positions.bind(backing)),
-      pending_features(layout.pending_features.bind(backing)) {
-    if (layout.full) full.emplace(arena, backing, *layout.full);
-}
-
-CyclicKVCacheLayerView DFlashPersistentState::local_layer(std::uint32_t layer,
-                                                          const Tensor& offsets) const {
-    return local.layer_view(layer, offsets);
-}
-
-PagedKVBatchLayerView DFlashPersistentState::full_batch_layer(std::uint32_t layer) const {
-    if (!full) throw std::logic_error("DFlash has no full-attention context");
-    return full->batch_layer_view(layer);
 }
 
 Resources::Resources(DeviceContext& device, const ResourceLayout& layout,
@@ -135,11 +89,6 @@ Resources::Resources(DeviceContext& device, const ResourceLayout& layout,
         replay_records.emplace(backing, *layout.replay_records);
         replay_fold.emplace(*replay_records, state_images.linear().all_layers_view());
     }
-    if (layout.dflash) {
-        auto* local = state_images.dflash_local();
-        if (!local) throw std::logic_error("DFlash StateImage has no local state");
-        dflash.emplace(context.span(), backing, *layout.dflash, *local);
-    }
     if (layout.token_counts) {
         token_counts = layout.token_counts->bind(backing);
         CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream()));
@@ -147,13 +96,11 @@ Resources::Resources(DeviceContext& device, const ResourceLayout& layout,
 }
 
 PagedKVCache* Resources::backend_kv() noexcept {
-    if (auto* mtp = decoder.mtp_cache()) return mtp;
-    return dflash && dflash->full ? &*dflash->full : nullptr;
+    return decoder.mtp_cache();
 }
 
 const PagedKVCache* Resources::backend_kv() const noexcept {
-    if (const auto* mtp = decoder.mtp_cache()) return mtp;
-    return dflash && dflash->full ? &*dflash->full : nullptr;
+    return decoder.mtp_cache();
 }
 
 } // namespace shifter_native::models::qwen3_5

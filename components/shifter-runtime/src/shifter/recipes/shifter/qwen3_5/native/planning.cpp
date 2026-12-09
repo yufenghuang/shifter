@@ -47,8 +47,6 @@ context::ContextDirectorySpec context_spec(const detail::SequencePlanImpl& plan)
     add_pool(0, resources.decoder.text_kv);
     if (resources.decoder.mtp_kv)
         add_pool(1, *resources.decoder.mtp_kv);
-    else if (resources.dflash && resources.dflash->full)
-        add_pool(1, *resources.dflash->full);
     result.metadata_budget_bytes = plan.context_metadata_bytes;
     if (result.metadata_budget_bytes)
         for (auto& pool : result.pools)
@@ -159,16 +157,10 @@ SessionPlan plan_session(const SequencePlan& sequence) {
     out.vision_max_features = source.workspace.vision ? source.workspace.vision->max_features : 0;
     const auto& image       = source.persistent.state_images;
     out.state_transfer      = image.images.transfer_work();
-    if (image.dflash_local) {
-        out.dflash_local_group    = image.dflash_local->group;
-        out.dflash_local_transfer = TransferWork{image.dflash_local->group.bytes, 1};
-    }
     out.context = context_spec(source);
     out.kv_pools.push_back({kTextKvPool, "text"});
     if (source.persistent.decoder.mtp_kv)
         out.kv_pools.push_back({kBackendKvPool, "mtp"});
-    else if (source.persistent.dflash && source.persistent.dflash->full)
-        out.kv_pools.push_back({kBackendKvPool, "draft_full"});
     return out;
 }
 

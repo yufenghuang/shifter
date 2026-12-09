@@ -12,6 +12,7 @@ from typing import Any
 
 from shifter.recipes.contracts import (
     BatchFailureScope,
+    DecodeToken,
     ExecutionQuarantinedError,
 )
 
@@ -34,6 +35,7 @@ class BoundExecution:
         self._capabilities = dict(self._execution.capabilities(mode))
         mtp = getattr(self._execution, "mtp", None)
         self._speculation = None if mtp is None else BoundSpeculation(self, mtp)
+        self.supports_decode_token = callable(getattr(self._execution, "execute_token", None))
         self._closed = False
 
     @property
@@ -51,6 +53,8 @@ class BoundExecution:
     def execute_batch(self, batch):
         self._open()
         try:
+            if isinstance(batch, DecodeToken):
+                return self._execution.execute_token(batch, mode=self.mode)
             execute = getattr(self._execution, "execute_batch", None)
             if callable(execute):
                 return execute(batch, mode=self.mode)
@@ -107,6 +111,10 @@ class BoundExecution:
             result.setdefault("resource_pool", pool_stats())
         return result
 
+    def observed_bindings(self):
+        inspect = getattr(self._execution, "observed_bindings", None)
+        return inspect() if callable(inspect) else []
+
     def component_bindings(self):
         """Inspect the prepared composition without exposing mutable backend state."""
         self._open()
@@ -150,6 +158,7 @@ class BoundSpeculation:
         self.method = getattr(self._implementation, 'method', 'mtp')
         self.depth = int(implementation.depth)
         self.capacity = int(getattr(implementation, "capacity", 1))
+        self.checkpoint_support = bool(getattr(implementation, "checkpoint_support", False))
         self.supports_batch_verification = callable(
             getattr(implementation, "verify_batch", None)
         )
@@ -281,6 +290,19 @@ class SharedPreparedRecipe:
         self.failure_scope = BatchFailureScope(declared)
         self.quarantined = False
         self.quarantine_reason = None
+
+    def resolved_placements(self):
+        placements = getattr(self.execution, "resolved_placements", None)
+        return placements() if callable(placements) else {}
+
+    def cache_targets(self):
+        targets = getattr(self.execution, "cache_targets", None)
+        return targets() if callable(targets) else {}
+
+    def cache_sizes(self):
+        """Device bytes of each cache the execution declared, for the placement record."""
+        sizes = getattr(self.execution, "cache_sizes", None)
+        return sizes() if callable(sizes) else {}
 
     def _classify_batch_failure(self, error):
         classify = getattr(self.execution, "classify_batch_failure", None)

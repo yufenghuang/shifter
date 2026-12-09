@@ -9,11 +9,8 @@
 #include "shifter/recipes/shared/native/common/qwen/vision/vision.h"
 #include "shifter/recipes/shifter/qwen3_5/native/execution/workspace.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
-#include "shifter/recipes/types/cuda/native/core/platform.h"
+#include "shifter/recipes/types/cuda/device_compatibility.h"
 #include "shifter/native/include/shifter_native/ops/gated_delta_net.h"
-#include "shifter/native/include/shifter_native/ops/candidate_selector.h"
-#include "shifter/native/include/shifter_native/ops/context_kv_materialize.h"
-#include "shifter/native/include/shifter_native/ops/dynamic_grouped_conv.h"
 #include "shifter/native/include/shifter_native/ops/linear_topk.h"
 #include "shifter/native/include/shifter_native/ops/gdn_control.h"
 #include "shifter/native/include/shifter_native/ops/gdn_input_proj.h"
@@ -89,22 +86,6 @@ ResourceLayout persistent_layout(const SequencePlanImpl& plan) {
             .value_heads     = config.gdn ? dimension(config.gdn->linear_num_value_heads) : 0,
             .key_dim         = config.gdn ? dimension(config.gdn->linear_key_head_dim) : 0,
             .value_dim       = config.gdn ? dimension(config.gdn->linear_value_head_dim) : 0,
-        };
-    }
-    if (plan.features.masked_draft()) {
-        const auto& draft              = *profile.config.draft;
-        spec.state_images.dflash_local = DFlashLocalStateSpec{
-            .layers   = draft.local_layer_count(),
-            .capacity = draft.sliding_window.value_or(0),
-            .kv_heads = dimension(draft.attention.num_key_value_heads),
-            .head_dim = dimension(draft.attention.head_dim),
-        };
-        spec.dflash = DFlashPersistentSpec{
-            .full_layers  = draft.full_layer_count(),
-            .kv_heads     = dimension(draft.attention.num_key_value_heads),
-            .head_dim     = dimension(draft.attention.head_dim),
-            .feature_rows = dimension(config.hidden_size *
-                                      static_cast<std::uint64_t>(draft.target_layer_ids.size())),
         };
     }
     spec.frame = {
@@ -340,176 +321,9 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
         }
     }
 
-    if (plan.features.masked_draft()) {
-        {
-            const auto* draft                  = &*profile.config.draft;
-            const auto dflash_context_capacity = [&](std::int32_t width, std::int32_t batch,
-                                                     bool compact_input) {
-                const auto tokens = width * batch;
-                WorkspaceLayoutBuilder layout;
-                if (batch == 1 && width > dimension(draft->sliding_window.value_or(0)))
-                    matrix(layout, DType::I32, 1, 1);
-                if (compact_input) {
-                    matrix(layout, DType::BF16,
-                           dimension(config.hidden_size *
-                                     std::uint64_t(draft->target_layer_ids.size())),
-                           tokens);
-                }
-                if (draft->dflash2.has_value()) {
-                    const auto local_width =
-                        std::min(width, dimension(draft->sliding_window.value_or(0)));
-                    (void)workspace::dflash_context(layout, config, *draft, local_width * batch);
-                    linear_scratch(layout, profile.draft->feature_projection, local_width * batch,
-                                   local_width * batch);
-                    scratch(layout, ops::context_kv_materialize_workspace_capacity_bytes(
-                                        batch, local_width, local_width));
-                    return finish(layout);
-                }
-                (void)workspace::dflash_context(layout, config, *draft, tokens);
-                linear_scratch(layout, profile.draft->feature_projection, tokens, tokens);
-                {
-                    auto layer = layout.scope();
-                    (void)workspace::dflash_context_layer(layout, config, *draft, tokens);
-                }
-                return finish(layout);
-            };
-            const auto dflash_proposal_capacity = [&](std::int32_t width, std::int32_t batch) {
-                WorkspaceLayoutBuilder layout;
-                const std::int32_t tokens = width * batch;
-                matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
-                if (draft->dflash2.has_value()) {
-                    const auto prepare = [&] {
-                        (void)workspace::dflash2_branch(layout, config, *draft, width, batch);
-                        scratch(layout,
-                                ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
-                                    width, width, batch, batch));
-                    };
-                    {
-                        auto attention = layout.scope();
-                        prepare();
-                        matrix(layout, DType::BF16, dimension(draft->attention.query_width()),
-                               tokens);
-                        matrix(layout, DType::BF16, dimension(draft->attention.key_width()),
-                               tokens);
-                        matrix(layout, DType::BF16, dimension(draft->attention.key_width()),
-                               tokens);
-                        matrix(layout, DType::BF16, dimension(draft->attention.query_width()),
-                               tokens);
-                        scratch(layout, ops::sliding_window_attention_workspace_capacity_bytes(
-                                            {dimension(draft->attention.head_dim),
-                                             dimension(draft->attention.num_attention_heads),
-                                             dimension(draft->attention.num_key_value_heads)},
-                                            dimension(draft->sliding_window.value_or(0)),
-                                            {0, plan.capacity}, width, width, batch));
-                        scratch(layout,
-                                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                    dimension(draft->attention.query_width()), width, width, batch,
-                                    batch));
-                    }
-                    {
-                        auto mlp = layout.scope();
-                        prepare();
-                        matrix(layout, DType::BF16, dimension(draft->intermediate_size), tokens);
-                        for (const auto& block : profile.draft->layers) {
-                            const auto& p = block.mlp.gate_up;
-                            scratch(layout, ops::linear_swiglu_workspace_capacity_bytes(
-                                                p.qtype, p.n, p.k, p.policy, tokens, tokens));
-                        }
-                        scratch(
-                            layout,
-                            ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                dimension(draft->intermediate_size), width, width, batch, batch));
-                    }
-                    const auto mask_columns = drafts * batch;
-                    matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
-                    matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
-                           mask_columns);
-                    const auto& head = plan.proposal_head == ProposalHead::Optimized
-                                           ? profile.proposal->head
-                                           : profile.draft->output_head;
-                    scratch(layout, ops::linear_topk_workspace_capacity_bytes(
-                                        head.qtype, head.n, head.k, mask_columns, mask_columns));
-                    matrix(layout, DType::BF16, dimension(draft->dflash2->selector_rank),
-                           mask_columns);
-                    linear_scratch(layout, profile.draft->selector->hidden_projection, mask_columns,
-                                   mask_columns);
-                    scratch(layout, ops::candidate_selector_path_workspace_capacity_bytes(
-                                        drafts, drafts, batch, batch));
-                    return finish(layout);
-                }
-                {
-                    auto attention = layout.scope();
-                    (void)workspace::dflash_attention(layout, config, *draft, tokens);
-                    scratch(layout,
-                            std::max(ops::sliding_window_attention_workspace_capacity_bytes(
-                                         {dimension(draft->attention.head_dim),
-                                          dimension(draft->attention.num_attention_heads),
-                                          dimension(draft->attention.num_key_value_heads)},
-                                         dimension(draft->sliding_window.value_or(0)),
-                                         {0, plan.capacity}, width, width, batch),
-                                     ops::context_softmax_attention_workspace_capacity_bytes(
-                                         {dimension(draft->attention.head_dim),
-                                          dimension(draft->attention.num_attention_heads),
-                                          dimension(draft->attention.num_key_value_heads)},
-                                         {0, plan.capacity}, width, width, batch)));
-                    for (const auto& block : profile.draft->layers) {
-                        add_scratch(layout, block.output, tokens, tokens);
-                    }
-                }
-                {
-                    auto mlp = layout.scope();
-                    (void)workspace::dflash_mlp(layout, config, *draft, tokens);
-                    for (const auto& block : profile.draft->layers) {
-                        const auto& p = block.mlp.gate_up;
-                        scratch(layout, ops::linear_swiglu_workspace_capacity_bytes(
-                                            p.qtype, p.n, p.k, p.policy, tokens, tokens));
-                    }
-                    for (const auto& block : profile.draft->layers) {
-                        add_scratch(layout, block.mlp.down, tokens, tokens);
-                    }
-                }
-                matrix(layout, DType::BF16, dimension(config.hidden_size), drafts * batch);
-                matrix(layout, DType::BF16, dimension(config.hidden_size), drafts * batch);
-                if (plan.proposal_head == ProposalHead::Optimized) {
-                    matrix(layout, DType::BF16, dimension(profile.proposal->rows), drafts * batch);
-                } else {
-                    matrix(layout, DType::BF16, dimension(config.vocab_size), drafts * batch);
-                }
-                const auto& head = plan.proposal_head == ProposalHead::Optimized
-                                       ? profile.proposal->head
-                                       : profile.draft->output_head;
-                linear_scratch(layout, head, drafts * batch, drafts * batch);
-                return finish(layout);
-            };
-
-            out.dflash_context = dflash_context_capacity(chunk, 1, false);
-            for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
-                 ++batch) {
-                const std::int32_t aggregate = verify * batch;
-                WorkspaceLayoutBuilder target;
-                matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
-                target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
-                            GdnWorkspacePath::ReplayRecord, batch, verify, verify, text_envelope);
-                const std::size_t accept =
-                    draft->dflash2.has_value()
-                        ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
-                              dimension(profile.public_tokens), {false}, drafts, drafts, batch,
-                              batch)
-                        : ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                              dimension(profile.public_tokens), drafts, drafts, batch, batch);
-                const std::size_t proposal = dflash_proposal_capacity(verify, batch);
-                WorkspaceLayoutBuilder accepted_hidden;
-                matrix(accepted_hidden, DType::BF16, dimension(config.hidden_size), batch);
-                out.dflash_round =
-                    std::max({out.dflash_round, finish(target), accept, finish(accepted_hidden),
-                              dflash_context_capacity(verify, batch, true), proposal});
-            }
-        }
-    }
-
     out.general_capacity =
         std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
-                  out.dflash_context, out.dflash_round, out.causal_score});
+                  out.causal_score});
     if (plan.output_workspace_bytes) {
         // The native recipe resets the arena before projecting the selected rows.
         out.general_capacity = std::max(out.general_capacity, *plan.output_workspace_bytes);
@@ -532,9 +346,6 @@ void validate_target_options(const execution::ModelProfile& profile, DeviceConte
     if (profile.options != models::load_options(options)) {
         throw std::invalid_argument(
             "loaded components do not match the requested execution options");
-    }
-    if (profile.draft && options.max_context > profile.config.draft->max_position_embeddings) {
-        throw std::invalid_argument("max_context exceeds the selected draft position capacity");
     }
     if (options.max_context == 0 ||
         options.max_context > profile.config.text.max_position_embeddings) {
@@ -563,19 +374,9 @@ void validate_target_options(const execution::ModelProfile& profile, DeviceConte
         break;
     case SpeculativeBackend::DFlash:
     case SpeculativeBackend::DFlash2:
-        if (!profile.draft || (options.speculative.backend == SpeculativeBackend::DFlash2) !=
-                                  profile.config.draft->dflash2.has_value()) {
-            throw std::invalid_argument(
-                "selected masked draft backend is not supported by this target");
-        }
-        if (options.speculative.draft_tokens == 0 ||
-            options.speculative.draft_tokens > kDFlashDecodeMaximumDrafts) {
-            throw std::invalid_argument("masked draft window must be in [1," +
-                                        std::to_string(kDFlashDecodeMaximumDrafts) + "]");
-        }
-        break;
+        throw std::invalid_argument("Qwen3.5 supports only MTP speculative execution");
     }
-    if (!SHIFTER_NATIVE_COMPATIBLE_CAPABILITY(device.compute_capability())) {
+    if (!shifter_binding::compatible(device.properties())) {
         throw std::invalid_argument("Qwen3.5 runtime does not match the compiled CUDA specialization");
     }
 }

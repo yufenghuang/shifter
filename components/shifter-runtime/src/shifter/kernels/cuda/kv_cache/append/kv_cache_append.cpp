@@ -33,15 +33,15 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
-std::uint32_t validate_full_cache(const PagedKVBatchLayerView& cache, std::int32_t kv_heads,
-                                  Device device, const char* op) {
+std::uint32_t validate_full_cache(const PagedKVBatchLayerView& cache, std::int32_t head_dim,
+                                  std::int32_t kv_heads, Device device, const char* op) {
     PagedKVStorageLayout layout{};
     try {
-        layout = paged_kv_storage_layout(cache.storage, kFullHeadDim);
+        layout = paged_kv_storage_layout(cache.storage, head_dim);
     } catch (const std::invalid_argument&) {
         throw std::invalid_argument(std::string(op) + ": invalid cache geometry or storage");
     }
-    if (cache.num_kv_heads != kv_heads || cache.head_dim != kFullHeadDim ||
+    if (cache.num_kv_heads != kv_heads || cache.head_dim != head_dim ||
         cache.k_pages.records.page_tokens != kPagedKVPageSize) {
         throw std::invalid_argument(std::string(op) + ": invalid cache geometry or storage");
     }
@@ -173,19 +173,22 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
         throw std::invalid_argument("kv_cache_append: positions must be I32");
     }
     const std::int32_t kv_heads = k.ne[1];
-    if (kv_heads != 4 && kv_heads != 2) {
-        throw std::invalid_argument("kv_cache_append: unsupported KV head geometry");
+    const auto head_dim = k.ne[0];
+    const bool tuned = detail::supports_fixed_paged_append(head_dim, kv_heads);
+    if (head_dim <= 0 || head_dim != cache.head_dim || kv_heads <= 0 ||
+        (!tuned && cache.storage != KvCacheStorage::BFloat16)) {
+        throw std::invalid_argument("kv_cache_append: unsupported cache geometry or storage");
     }
     const std::int32_t tokens = k.ne[2];
     if (tokens <= 0) { throw std::invalid_argument("kv_cache_append: T must be positive"); }
-    require_shape(k, kFullHeadDim, kv_heads, tokens, 1, kAppendOp, "k");
-    require_shape(v, kFullHeadDim, kv_heads, tokens, 1, kAppendOp, "v");
+    require_shape(k, head_dim, kv_heads, tokens, 1, kAppendOp, "k");
+    require_shape(v, head_dim, kv_heads, tokens, 1, kAppendOp, "v");
     require_shape(positions, tokens, 1, 1, 1, kAppendOp, "positions");
     require_contiguous_nonnull(k, kAppendOp, "k", execution.device());
     require_contiguous_nonnull(v, kAppendOp, "v", execution.device());
     require_contiguous_nonnull(positions, kAppendOp, "positions", execution.device());
     const std::uint32_t capacity = validate_full_cache(single_row_paged_kv_batch_view(cache),
-                                                       kv_heads, execution.device(), kAppendOp);
+                                                       head_dim, kv_heads, execution.device(), kAppendOp);
     if (static_cast<std::uint32_t>(tokens) > capacity) {
         throw std::invalid_argument("kv_cache_append: T exceeds cache capacity");
     }
@@ -202,7 +205,7 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
                     full_geometry ? kFullHeadDim : kHeadDim, full_geometry ? k.ne[1] : kKVHeads);
     if (full_geometry) {
         const auto capacity =
-            validate_full_cache(cache, k.ne[1], execution.device(), kPrefixAppendOp);
+            validate_full_cache(cache, kFullHeadDim, k.ne[1], execution.device(), kPrefixAppendOp);
         if (envelope.max_count > capacity) {
             throw std::invalid_argument("kv_cache_append_prefix: prefix exceeds cache capacity");
         }

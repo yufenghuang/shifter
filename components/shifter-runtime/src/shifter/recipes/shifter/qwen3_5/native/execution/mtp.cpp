@@ -209,7 +209,7 @@ void mtp_forward(MtpExecutionView state, const MtpInputs& inputs,
                  state.execution);
     ops::rmsnorm(key, parameters.key_norm, config.rms_norm_eps, true, normalized_key,
                  state.execution);
-    text_rope(inputs.rope_positions, *config.rope_parameters, normalized_query, normalized_key,
+    text_rope(inputs.rope_positions, rope_operands(*config.rope_parameters), normalized_query, normalized_key,
               state.execution);
 
     Tensor attention_output = result.attention.view({head_dim, heads, width, batch});
@@ -267,7 +267,7 @@ void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
     Tensor normalized_key = state.workspace.alloc(DType::BF16, {head_dim, kv_heads, columns});
     ops::rmsnorm(key.view({head_dim, kv_heads, columns}), parameters.key_norm, config.rms_norm_eps,
                  true, normalized_key, state.execution);
-    text_rope(inputs.rope_positions, *config.rope_parameters, normalized_key, state.execution);
+    text_rope(inputs.rope_positions, rope_operands(*config.rope_parameters), normalized_key, state.execution);
     ops::kv_cache_append_prefix(normalized_key.view({head_dim, kv_heads, width, batch}),
                                 value.view({head_dim, kv_heads, width, batch}),
                                 inputs.cache_positions, inputs.valid_columns, inputs.kv_table_rows,

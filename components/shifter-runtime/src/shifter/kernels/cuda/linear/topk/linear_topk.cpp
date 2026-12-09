@@ -48,17 +48,16 @@ std::size_t linear_topk_workspace_capacity_bytes(QType type, std::int32_t rows, 
 void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_rows, Tensor& ids,
                  Tensor& scores, MemoryArena& workspace, CudaExecutionView execution) {
     const auto profile = detail::select_linear_topk_profile(head.qtype, head.n, head.k);
-    if (profile == detail::LinearTopKProfile::Q4Mapped ||
-        valid_rows != detail::kLinearTopKFullValidRows)
+    if (valid_rows != detail::kLinearTopKFullValidRows)
         throw std::invalid_argument("linear_topk: invalid full-head profile or valid_rows");
     execute(hidden, head, profile, nullptr, ids, scores, workspace, execution);
 }
 
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                  Tensor& ids, Tensor& scores, MemoryArena& workspace, CudaExecutionView execution) {
-    const auto profile = detail::select_linear_topk_profile(head.qtype, head.n, head.k);
-    if (profile != detail::LinearTopKProfile::Q4Mapped)
-        throw std::invalid_argument("linear_topk: invalid mapped-head profile");
-    execute(hidden, head, profile, &row_to_global_ids, ids, scores, workspace, execution);
+    // Mapped heads were served only by the removed RowSplit Q4 profile.
+    (void)hidden, (void)head, (void)row_to_global_ids, (void)ids, (void)scores, (void)workspace,
+        (void)execution;
+    throw std::invalid_argument("linear_topk: no registered profile serves a mapped head");
 }
 } // namespace shifter_native::ops

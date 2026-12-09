@@ -1,7 +1,7 @@
 // Exact dynamic-threshold folded double; preserves the native fused output boundary.
 #include "shifter/kernels/cuda/linear/pquant/a16.cuh"
 #include "shifter/kernels/cuda/linear/pquant/a4.h"
-#include "shifter/kernels/cuda/linear/kernels/nvfp4/nvfp4_a4_tma.cuh"
+#include "shifter/kernels/cuda/linear/kernels/e0m3/e0m3_tma.cuh"
 #include "shifter/kernels/cuda/linear/pquant/double/fold.cuh"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter_quant/cuda/e0_double_a4_operands.cuh"
@@ -22,7 +22,7 @@ template<class Arena> DoubleScratch double_allocate(Arena& arena,int n,int k,int
  return s;
 }
 std::size_t pquant_double_bytes(int n,int k,int t){WorkspaceLayoutBuilder a,b;double_allocate(a,n,k,t,0);double_allocate(b,n,k,t,2);return std::max(a.peak_bytes(),b.peak_bytes())+256;}
-template<int T,bool SmallK> struct DoubleSchedule : Nvfp4A4TmaMmaSchedule<T==256?256:128,T<256?3:(SmallK?4:3),T==32?4:(T==64?3:1)> {
+template<int T,bool SmallK> struct DoubleSchedule : E0m3TmaMmaSchedule<T==256?256:128,T<256?3:(SmallK?4:3),T==32?4:(T==64?3:1)> {
  static constexpr int kMainK=SmallK?5120:17408;
  static constexpr int kStaticK=kMainK+((kMainK/4+255)/256)*256;
  static constexpr int kBlockTokens=T;
@@ -42,14 +42,14 @@ void double_core_impl(DoubleScratch s,PquantOperands p,int begin,Finish finish,O
                       int rows,int k,int kc,int kt,int t,cudaStream_t stream,int offset=0,int count=0){
  if(!count)count=t;
  using S=DoubleSchedule<BlockTokens,SmallK>;
- Nvfp4A4TmaDescriptors d{};
- d.a_codes=nvfp4_make_tma_2d(s.a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,BlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"double activation TMA");
- d.b_codes=nvfp4_make_tma_2d(const_cast<unsigned char*>(p.codes)+std::int64_t(begin)*k/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,k/2,rows,k/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double compact base TMA",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+ E0m3TmaDescriptors d{};
+ d.a_codes=make_tma_2d(s.a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,BlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"double activation TMA");
+ d.b_codes=make_tma_2d(const_cast<unsigned char*>(p.codes)+std::int64_t(begin)*k/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,k/2,rows,k/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double compact base TMA",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
  // b_scales is the correction-code descriptor here. Hardware scale operands
  // are literal one in this kernel; no scale maps or unit-filled buffers needed.
- d.b_scales=nvfp4_make_tma_2d(s.w,CU_TENSOR_MAP_DATA_TYPE_UINT8,kc/2,rows,kc/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double correction TMA");
- constexpr auto fn=pq_double_fold_kernel<S,Finish,Output,Nvfp4IdentityRows>;
- constexpr int bytes=sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,Finish>);
+ d.b_scales=make_tma_2d(s.w,CU_TENSOR_MAP_DATA_TYPE_UINT8,kc/2,rows,kc/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double correction TMA");
+ constexpr auto fn=pq_double_fold_kernel<S,Finish,Output,E0m3IdentityRows>;
+ constexpr int bytes=sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,Finish>);
  CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
  fn<<<dim3(rows/S::kBlockRows,(count+BlockTokens-1)/BlockTokens),S::kThreads,bytes,stream>>>(d,1.f,finish,output,t,rows,kt,offset,s.sa,kc,k,s.sw);
 }

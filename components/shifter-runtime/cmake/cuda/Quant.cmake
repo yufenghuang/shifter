@@ -15,5 +15,4 @@ if(NOT EXISTS "${SHIFTER_QUANT_CUDA_INCLUDE_DIR}/shifter_quant/cuda/packed_blas.
 endif()
 include_directories("${SHIFTER_QUANT_CUDA_INCLUDE_DIR}")
 add_compile_definitions(
-  SHQ_CUDA_ENABLE_FP8_MMA=${SHIFTER_NATIVE_HAS_FP8_MMA}
   SHQ_CUDA_ENABLE_E0M3=${SHIFTER_NATIVE_HAS_E0M3})

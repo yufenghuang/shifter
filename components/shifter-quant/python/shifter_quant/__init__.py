@@ -5,7 +5,7 @@ from .format import Format
 from .tensor import QuantizedTensor, codecs, hadamard
 from .quantization import quantize
 
-__version__ = "0.1.0.dev1"
+__version__ = "0.2.0"
 __all__ = [
     "Format",
     "QuantizedTensor",

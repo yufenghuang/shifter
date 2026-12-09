@@ -56,10 +56,11 @@ class NativeScorePool:
     their scores before returning, so a retired lease can be reused there.
     """
 
-    def __init__(self, device, producer_stream, vocabulary):
+    def __init__(self, device, producer_stream, vocabulary, allocation_budget=None):
         self.device = device
         self.producer_stream = producer_stream
         self.vocabulary = vocabulary
+        self.allocation_budget = allocation_budget
         self._idle = {}
         self._closed = False
 
@@ -69,7 +70,9 @@ class NativeScorePool:
         capacity = 0 if count == 0 else 1 << (count - 1).bit_length()
         storage = self._idle.pop(capacity, None)
         if storage is None:
-            storage = _cuda.ScoreStorage(self.device, capacity * self.vocabulary)
+            args = (self.device, capacity * self.vocabulary)
+            storage = (_cuda.ScoreStorage(*args, self.allocation_budget) if self.allocation_budget is not None
+                       else _cuda.ScoreStorage(*args))
         return NativeScores(_Lease(self, capacity, storage), (count, self.vocabulary))
 
     def recycle(self, capacity, storage):
@@ -79,3 +82,4 @@ class NativeScorePool:
     def close(self):
         self._closed = True
         self._idle.clear()
+        self.allocation_budget = None

@@ -10,16 +10,34 @@ command and sets up the engine on first use.
 | [Install a GitHub wheel](#install-the-runtime-wheel-directly) | Prebuilt runtime with Quant | `shifter-runtime` |
 | `pip install .` | Launcher, runtime, and Quant built from source | `shifter` and `shifter-runtime` |
 
+## Build for Qwen4 and multiple GPU architectures
+
+Run this command from the repository root. It builds one portable wheel with
+device images for SM86, SM89 and SM120a. Use `120a-real` alone for the optimized
+Blackwell build.
+
+```sh
+python -m pip wheel --no-deps -w dist . \
+  -C 'cmake.define.CMAKE_CUDA_ARCHITECTURES=86-real;89-real;120a-real'
+python tools/check_wheel.py --cuda dist/*.whl
+```
+
+Use `NVCC_PREPEND_FLAGS='--threads 3'` to compile architecture variants in
+parallel. The mixed build shares a conservative feature set across its targets.
+The dedicated Blackwell build enables TMA, E0M3 and dependent launches.
+See [portable validation](serving.md#portable-validation) for runtime checks.
+
 ## Install the launcher
 
 Run these commands in your active Python environment:
 
 ```sh
 pip install shifter-launcher
-shifter serve hif1000/Qwen3.8-27B-SQ4-GGUF
+shifter serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL --ram-limit-gib 24 --engram-backing file
 ```
 
-The launcher runs on Python 3.11 or newer. The prebuilt runtime requires
+The Qwen4 command requires a runtime release with Qwen4 GGUF support. The
+launcher runs on Python 3.11 or newer. The prebuilt runtime requires
 Linux x86-64, glibc 2.35 or newer, and a compatible NVIDIA driver. On first
 serve, Shifter downloads the runtime from GitHub Releases and sets up its own
 Python 3.12 environment. Later runs reuse that environment. The model
@@ -43,8 +61,8 @@ NVIDIA driver. It includes both the general CUDA and optimized Blackwell
 backends and selects the backend at startup.
 
 ```sh
-pip install ./shifter_runtime-0.1.0-cp312-cp312-manylinux_2_35_x86_64.whl
-shifter-runtime serve hif1000/Qwen3.8-27B-SQ4-GGUF
+pip install ./shifter_runtime-*.whl
+shifter-runtime serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL --ram-limit-gib 24 --engram-backing file
 ```
 
 You can serve immediately after installation. To update a direct install,

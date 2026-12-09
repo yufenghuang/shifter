@@ -10,10 +10,11 @@ from .scores import NativeScores
 class NativeGenerationSampler(GenerationSampler):
     uses_packed_history = True
 
-    def __init__(self, policy, cuda_graphs):
+    def __init__(self, policy, cuda_graphs, allocation_budget=None):
         super().__init__(policy)
         self.cuda_graphs = cuda_graphs
         self._sampler = None
+        self.allocation_budget = allocation_budget
 
     def _native_for(self, scores):
         p = self.policy
@@ -21,17 +22,20 @@ class NativeGenerationSampler(GenerationSampler):
             from shifter import _cuda
 
             seed = secrets.randbits(64) if p.seed is None else p.seed
-            self._sampler = _cuda.NativeSampler(
+            args = (
                 scores.device, scores.shape[-1], 0.0 if self.greedy else p.temperature,
                 min(p.top_k, scores.shape[-1]), p.top_p, p.min_p, p.presence_penalty,
                 p.frequency_penalty, seed, self.cuda_graphs, p.repeat_penalty,
             )
+            self._sampler = (_cuda.NativeSampler(*args, self.allocation_budget) if self.allocation_budget is not None
+                             else _cuda.NativeSampler(*args))
         return self._sampler
 
     def sample(self, scores, history):
         native = self._native_for(scores)
-        return native.sample(scores.data_ptr(), scores.shape[-1], history,
-                             self.policy.repeat_last_n, scores.producer_stream)
+        sample = native.sample_packed if getattr(history, "typecode", None) == "i" else native.sample
+        return sample(scores.data_ptr(), scores.shape[-1], history,
+                      self.policy.repeat_last_n, scores.producer_stream)
 
     def verify(self, scores, history, proposals, draft_probabilities=None):
         if draft_probabilities is not None:

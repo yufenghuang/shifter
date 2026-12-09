@@ -105,34 +105,8 @@ bool matching_pquant_input_scales(const Weight& weight, LinearPolicy policy) {
 
 SingleProjectionWeight single(const WeightView& view, std::span<const WeightInput> inputs,
                               int max_columns = 0) {
-    const auto region = contiguous_weight_region(view);
     const auto policy = common_policy(inputs);
-    float divisor     = 0;
-    if (region.parent->geometry.format == QType::NVFP4) {
-        for (const auto& input : inputs) {
-            if (!input.activation_input_divisor) {
-                require(!allows_a4(policy), "NVFP4 A4 native input requires an activation divisor");
-                continue;
-            }
-            require(std::isfinite(*input.activation_input_divisor) &&
-                        *input.activation_input_divisor > 0,
-                    "NVFP4 native input requires a positive activation divisor");
-            if (divisor == 0) {
-                // A16 does not read this auxiliary; retain a stored positive value for the ABI.
-                divisor = *input.activation_input_divisor;
-            } else if (allows_a4(policy)) {
-                // Current NVFP4 consumers use A16 for AllowA8 as well. Only their A4 route
-                // quantizes the shared activation and therefore requires a common divisor.
-                require(std::bit_cast<std::uint32_t>(divisor) ==
-                            std::bit_cast<std::uint32_t>(*input.activation_input_divisor),
-                        "shared NVFP4 native input requires identical activation divisors");
-            }
-        }
-        // The legacy native ABI validates this field even on A16, where it is never read.
-        // Keep that ABI detail out of the artifact's optional Use auxiliaries.
-        if (divisor == 0) { divisor = 1.0F; }
-    }
-    auto weight=native_weight(view, divisor);
+    auto weight=native_weight(view);
     if (quant_library::is_type(weight.qtype)) library::prepare(weight, policy, max_columns);
     weight.shared_pquant_input_scales = matching_pquant_input_scales(weight, policy);
     return {weight, policy};
@@ -147,9 +121,7 @@ LinearProfile describe_single(const WeightView& view, std::span<const WeightInpu
     require(view.shape.size() == 2 && view.shape[0] <= INT32_MAX && view.shape[1] <= INT32_MAX,
             "projection dimensions exceed int32");
     const auto& geometry = region.parent->geometry;
-    const auto layout    = geometry.layout == QuantLayout::BatchedBlockScaleK16M128x4
-                               ? QuantLayout::BlockScaleK16M128x4
-                               : (shi4_scale_domains(geometry.layout) || geometry.layout == QuantLayout::PquantChannelM128H512 || geometry.layout == QuantLayout::PquantChannelM128A4AffineH512 || geometry.layout == QuantLayout::PquantChannelM128BalancedH512) ? QuantLayout::PquantChannelM128 : geometry.layout;
+    const auto layout    = (shi4_scale_domains(geometry.layout) || geometry.layout == QuantLayout::PquantChannelM128H512 || geometry.layout == QuantLayout::PquantChannelM128A4AffineH512 || geometry.layout == QuantLayout::PquantChannelM128BalancedH512) ? QuantLayout::PquantChannelM128 : geometry.layout;
     return {geometry.format, static_cast<std::int32_t>(view.shape[0]),
             static_cast<std::int32_t>(view.shape[1]), common_policy(inputs), layout};
 }

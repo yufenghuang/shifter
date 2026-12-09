@@ -18,11 +18,11 @@ public:
  Probe(std::string path,std::string format,std::string bytes,int n,int k,bool rotation,int tokens,bool protect=false)
  :payload(std::move(bytes)),owner(device.device(),tokens),x(device.device(),size_t(tokens)*k*2),y(device.device(),size_t(tokens)*n*2),max_tokens(tokens),protection(protect){
   ops::detail::set_pquant_int8_outlier_protection(protection);
-  quant_library::initialize(path);bool generic=format.starts_with("shq_");auto type=generic?quant_library::parse(format):format=="pq_int8_channel_bf16"?QType::PQ_INT8_CHANNEL_BF16:format=="fp8_e4m3fn_row_bf16"?QType::FP8_E4M3FN_ROW_BF16:format=="pq_int4_g8_a1s1_bf16"?QType::PQ_INT4_G8_A1S1_BF16:format=="pq_int5_g8_a1s1_bf16"?QType::PQ_INT5_G8_A1S1_BF16:QType::PQ_INT4_G8_INT4_BF16;std::array<uint64_t,2> shape{uint64_t(n),uint64_t(k)};
+  quant_library::initialize(path);bool generic=format.starts_with("shq_");auto type=generic?quant_library::parse(format):format=="pq_int8_channel_bf16"?QType::PQ_INT8_CHANNEL_BF16:format=="pq_int4_g8_a1s1_bf16"?QType::PQ_INT4_G8_A1S1_BF16:format=="pq_int5_g8_a1s1_bf16"?QType::PQ_INT5_G8_A1S1_BF16:QType::PQ_INT4_G8_INT4_BF16;std::array<uint64_t,2> shape{uint64_t(n),uint64_t(k)};
   const bool balanced=format=="shi4_balanced_h512_d1_v1"||format=="shi4_balanced_h512_d2_v1";
-  auto g=weight_geometry(type,type==QType::FP8_E4M3FN_ROW_BF16?QuantLayout::RowScale:balanced?(format.ends_with("d2_v1")?QuantLayout::Shi4BalancedTwoDomains:QuantLayout::Shi4BalancedOneDomain):generic?(rotation?QuantLayout::ShifterLibraryH512:QuantLayout::ShifterLibrary):(rotation?QuantLayout::PquantChannelM128H512:QuantLayout::PquantChannelM128),shape);
+  auto g=weight_geometry(type,balanced?(format.ends_with("d2_v1")?QuantLayout::Shi4BalancedTwoDomains:QuantLayout::Shi4BalancedOneDomain):generic?(rotation?QuantLayout::ShifterLibraryH512:QuantLayout::ShifterLibrary):(rotation?QuantLayout::PquantChannelM128H512:QuantLayout::PquantChannelM128),shape);
   if(g.bytes!=payload.size())throw std::invalid_argument("payload length mismatch");
-  parent={g,Device::cpu(),reinterpret_cast<const std::byte*>(payload.data()),{}};
+  parent={g,Device::cpu(),reinterpret_cast<const std::byte*>(payload.data())};
   weight=native_weight({{uint64_t(n),uint64_t(k)},{{&parent,0,uint64_t(n)*k}}});
   // The same probe exercises multiple activation policies up to its token limit.
   if(generic)owner.prepare(weight,ops::LinearPolicy::AllowA4,0);

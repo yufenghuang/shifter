@@ -2,11 +2,14 @@
 
 #include "shifter/recipes/types/cuda/native/core/arena.h"
 #include "shifter/kernels/cuda/linear/bindings.h"
-#include "shifter/recipes/shifter/qwen3_5/native/execution/profile.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/native/include/shifter_native/ops/projection_weights.h"
 
 namespace shifter_native::models::qwen3_5::execution {
+
+struct DenseProfile {
+    ops::LinearProfile gate_up, down;
+};
 
 struct DenseParameters {
     ops::SingleProjectionWeight gate_up;

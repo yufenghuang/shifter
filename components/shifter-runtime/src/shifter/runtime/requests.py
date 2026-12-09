@@ -56,6 +56,7 @@ class Request:
     slot: int | None = None
     prompt_position: int = 0
     cached_prompt_tokens: int = 0
+    checkpoint_branch: int = 0
     output_tokens: list[int] = field(default_factory=list)
     sampler: GenerationSampler = field(init=False)
     _cancel_requested: bool = field(default=False, init=False, repr=False, compare=False)
@@ -71,6 +72,8 @@ class Request:
     speculative_accepted: int = 0
     speculative_emitted: int = 0
     finalize_turn: bool = False
+    parked: Any = field(default=None, repr=False)
+    preemptions: int = 0
 
     def __post_init__(self):
         if not self.input_tokens:
@@ -128,6 +131,7 @@ class Request:
         if self.terminal:
             return
         self.status = status
+        self.parked = None
         self.completed_at = time.monotonic()
         self.events.put(Terminal(status, self.completed_at, error))
 

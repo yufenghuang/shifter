@@ -21,18 +21,10 @@ enum class QType : std::uint16_t {
     PQ_INT6_G8_INT2_BF16 = 16,
     PQ_INT4_G4_INT2_H512_BF16 = 12,
     PQ_INT8_CHANNEL_BF16 = 13,
-    Q4_G64_FP16                  = 0,
-    Q5_G64_FP16                  = 1,
-    Q6_G64_FP16                  = 2,
-    Q8_G32_FP16                  = 3,
+    // IDs 0-3 were the RowSplit groupwise FP16-scale formats; do not reuse.
     BF16                         = 4,
     FP32                         = 5,
     INT32                        = 6,
-    NVFP4                        = 7,
-    FP8_E4M3FN_ROW_BF16          = 8,
-    NF4_G16_E4M3FN               = 9,
-    FP8_E4M3FN_BLOCK128X128_BF16 = 10,
-    FP8_E4M3FN_BLOCK64X64_BF16   = 11,
 };
 
 enum class QuantLayout : std::uint16_t {
@@ -47,14 +39,8 @@ enum class QuantLayout : std::uint16_t {
     PquantChannelM128CompactProductsH512 = 20,
     PquantChannelM128H512 = 9,
     PquantChannelM128 = 8,
-    RowSplit                   = 0,
+    // ID 0 was RowSplit; do not reuse.
     Contiguous                 = 1,
-    BlockScaleK16M128x4        = 2,
-    RowScale                   = 3,
-    RowPagedG16_4K             = 4,
-    BatchedBlockScaleK16M128x4 = 5,
-    BlockScaleM128K128         = 6,
-    BlockScaleM64K64           = 7,
 };
 inline constexpr bool packed_product_layout(QuantLayout layout) {
     return layout == QuantLayout::PquantChannelM128PackedProductsH512 ||
@@ -92,7 +78,7 @@ struct Weight {
     const void* payload            = nullptr;
     std::uint64_t payload_bytes    = 0;
     std::uint64_t high_plane_bytes = 0;
-    QType qtype                    = QType::Q4_G64_FP16;
+    QType qtype                    = QType::BF16;
     std::uint32_t group_size       = 0;
     std::int32_t shape[4]          = {1, 1, 1, 1};
     std::int32_t padded_shape[4]   = {1, 1, 1, 1};
@@ -106,12 +92,10 @@ struct Weight {
     std::int32_t n             = 0;
     std::int32_t k             = 0;
     std::int32_t group         = 0;
-    QuantLayout layout         = QuantLayout::RowSplit;
+    QuantLayout layout         = QuantLayout::Contiguous;
     DType scale_dtype          = DType::FP32;
     std::int32_t scale_ne[4]   = {1, 1, 1, 1};
     std::int64_t scale_nb[4]   = {0, 0, 0, 0};
-    float weight_scale_divisor = 0.0F;
-    float input_scale_divisor  = 0.0F;
     // Canonical double-S4: CI * (factor*main*q + correction*r + offset).
     const void* a4_correction_scales = nullptr;
     const void* a4_offsets = nullptr;
@@ -120,7 +104,7 @@ struct Weight {
     float shi_three_base_clip[2] = {}, shi_three_sum_clip[2] = {};
     void* library_plan = nullptr; // Owned by model preparation, never by a kernel.
     const void* shi_three_aux = nullptr; // Model-owned derived three-product planes.
-    bool shi_three_rtx5090 = false; // Auxiliary planes for the tuned fused projection.
+    bool shi_three_plane = false; // Auxiliary planes for the tuned fused projection.
     bool shi_three_stage_wide = false; // Prepared balanced tiles for wide 3P batches.
     const SignedProductSlice* signed_products = nullptr;
     std::size_t signed_product_count = 0;
@@ -128,6 +112,7 @@ struct Weight {
     int a4_outlier_count = 0;
     bool a4_affine = true;
     bool shared_pquant_input_scales = false; // The prepared raw INT8 domains have identical CI.
+    bool unit_pquant_input_scales = false; // All input channels have scale 1.
 };
 
 } // namespace shifter_native

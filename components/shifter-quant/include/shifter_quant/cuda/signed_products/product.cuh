@@ -173,10 +173,10 @@ struct Finish {const float*bias,*sum;bool affine;
  }
 };
 
-template<int K,int Terms,int T>struct ProductSchedule:Nvfp4A4TmaMmaSchedule<T,2,1>{static constexpr int kMainK=K,kCorrectionK=K/8,kCorrPad=(K/8+255)/256*256,kStaticK=K+(Terms-1)*kCorrPad;};
-template<int K,int Terms,int T,class F,class O>void launch_product(unsigned char*a,unsigned char*codes,float*sa,float*sw,int n,int t,int kc,F finish,O out,cudaStream_t stream){using S=ProductSchedule<K,Terms,T>;int kt=K+(Terms-1)*kc;Nvfp4A4TmaDescriptors desc{};
- desc.a_codes=nvfp4_make_tma_2d(a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,T,CU_TENSOR_MAP_SWIZZLE_64B,"packed product activation");
- desc.b_codes=nvfp4_make_tma_2d(codes,CU_TENSOR_MAP_DATA_TYPE_UINT8,K/2,n,K/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"packed product main",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
- if constexpr (Terms > 1) desc.b_scales=nvfp4_make_tma_2d(codes+long(n)*K/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,(Terms-1)*kc/2,n,(Terms-1)*kc/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"packed product corrections");
- constexpr auto fn=folded_g8_product_kernel<S,F,O,Nvfp4IdentityRows,Terms>;constexpr int bytes=sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,F>);CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));fn<<<dim3(n/S::kBlockRows,(t+T-1)/T),S::kThreads,bytes,stream>>>(desc,1.f,finish,out,t,n,kt,0,sa,kc,K,sw,nullptr,0);CUDA_CHECK(cudaGetLastError());}
+template<int K,int Terms,int T>struct ProductSchedule:E0m3TmaMmaSchedule<T,2,1>{static constexpr int kMainK=K,kCorrectionK=K/8,kCorrPad=(K/8+255)/256*256,kStaticK=K+(Terms-1)*kCorrPad;};
+template<int K,int Terms,int T,class F,class O>void launch_product(unsigned char*a,unsigned char*codes,float*sa,float*sw,int n,int t,int kc,F finish,O out,cudaStream_t stream){using S=ProductSchedule<K,Terms,T>;int kt=K+(Terms-1)*kc;E0m3TmaDescriptors desc{};
+ desc.a_codes=make_tma_2d(a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,T,CU_TENSOR_MAP_SWIZZLE_64B,"packed product activation");
+ desc.b_codes=make_tma_2d(codes,CU_TENSOR_MAP_DATA_TYPE_UINT8,K/2,n,K/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"packed product main",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+ if constexpr (Terms > 1) desc.b_scales=make_tma_2d(codes+long(n)*K/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,(Terms-1)*kc/2,n,(Terms-1)*kc/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"packed product corrections");
+ constexpr auto fn=folded_g8_product_kernel<S,F,O,E0m3IdentityRows,Terms>;constexpr int bytes=sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,F>);CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));fn<<<dim3(n/S::kBlockRows,(t+T-1)/T),S::kThreads,bytes,stream>>>(desc,1.f,finish,out,t,n,kt,0,sa,kc,K,sw,nullptr,0);CUDA_CHECK(cudaGetLastError());}
 #endif

@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA requ
 
 
 @pytest.fixture(scope='module')
-def projection_probe(tmp_path_factory, quant_cuda_include):
+def projection_probe(tmp_path_factory, quant_cuda_include, native_platform_include):
     pytest.importorskip('pybind11')
     if not native.device_capabilities(0)['compatible']:
         pytest.skip('compatible native build required')
@@ -26,7 +26,7 @@ def projection_probe(tmp_path_factory, quant_cuda_include):
     output = tmp_path_factory.mktemp('a16-projection') / ('_a16_projection_probe' + sysconfig.get_config_var('EXT_SUFFIX'))
     includes = subprocess.check_output([sys.executable, '-m', 'pybind11', '--includes'], text=True).split()
     subprocess.run(['c++', '-O2', '-shared', '-std=c++20', '-fPIC', *includes,
-        '-I'+str(root/'src'), '-I'+str(Path(CUDA_HOME)/'include'), quant_cuda_include,
+        '-I'+str(root/'src'), '-I'+str(Path(CUDA_HOME)/'include'), quant_cuda_include, native_platform_include,
         str(root/'tests/native/a16_projection_probe.cpp'), '-L'+str(libraries),
         '-lshifter_native_ops', '-lshifter_native_core',
         '-L'+str(Path(CUDA_HOME)/'lib64'), '-lcudart',

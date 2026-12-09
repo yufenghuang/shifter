@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "shifter/recipes/types/cuda/native/core/device_capabilities.h"
+
 namespace shifter_native::ops::detail {
 
 inline constexpr auto sq_verifier_role = "sq_verifier";
@@ -10,6 +12,9 @@ inline constexpr auto signed_product_verifier_role = "signed_product_verifier";
 inline constexpr auto signed_product_register_schedule = "shifter/kernels/cuda/signed-product-a8-register-v1";
 inline constexpr auto qkv_verifier_role = "qkv_verifier";
 inline constexpr auto qkv_joint_schedule = "shifter/kernels/cuda/sq-qkv-joint-v1";
+inline bool supports_joint_qkv_verifier(const DeviceCapabilities& device) {
+    return device.capability >= 80;
+}
 inline constexpr auto moe_verifier_gate_role = "moe_verifier_gate";
 inline constexpr auto moe_sparse_gate_schedule = "shifter/kernels/cuda/moe-sparse-gate-v1";
 

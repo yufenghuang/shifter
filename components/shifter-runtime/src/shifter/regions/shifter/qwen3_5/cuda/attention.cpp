@@ -8,10 +8,10 @@
 namespace shifter_native::models::qwen3_5::execution {
 namespace {
 
-void require_rope_axes(const Tensor& positions, const RopeConfig& config) {
+void require_rope_axes(const Tensor& positions, const RopeOperands& rope) {
     if (positions.ne[1] != 3) { return; }
-    for (std::size_t i = 0; i < config.pair_axes.size(); ++i) {
-        if (config.pair_axes[i] != i % 3) {
+    for (std::size_t i = 0; i < rope.pair_axes.size(); ++i) {
+        if (rope.pair_axes[i] != i % 3) {
             throw std::invalid_argument("text RoPE: this MRoPE axis mapping has no native route");
         }
     }
@@ -32,16 +32,16 @@ void attention_projection(const Tensor& hidden, const AttentionParameters& param
     ops::linear_split(hidden, parameters.projection, outputs, workspace, execution);
 }
 
-void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query,
+void text_rope(const Tensor& positions, const RopeOperands& rope, Tensor& query,
                CudaExecutionView execution) {
-    require_rope_axes(positions, config);
-    ops::rope(positions, dimension(config.rotary_dim), config.rope_theta, query, execution);
+    require_rope_axes(positions, rope);
+    ops::rope(positions, rope.rotary_dim, rope.theta, query, execution);
 }
 
-void text_rope(const Tensor& positions, const RopeConfig& config, Tensor& query, Tensor& key,
+void text_rope(const Tensor& positions, const RopeOperands& rope, Tensor& query, Tensor& key,
                CudaExecutionView execution) {
-    require_rope_axes(positions, config);
-    ops::rope(positions, dimension(config.rotary_dim), config.rope_theta, query, key, execution);
+    require_rope_axes(positions, rope);
+    ops::rope(positions, rope.rotary_dim, rope.theta, query, key, execution);
 }
 
 } // namespace shifter_native::models::qwen3_5::execution

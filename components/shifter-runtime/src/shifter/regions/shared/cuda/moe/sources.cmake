@@ -2,6 +2,7 @@ target_sources(shifter_native_ops PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/weights.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/operands.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/grouping.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/packed_products.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/topk_softmax_route/bf16/shapes/h2048_e256_k8.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/topk_softmax_route/entry.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/topk_softmax_swiglu_moe/dispatch.cpp"
@@ -14,4 +15,4 @@ target_sources(shifter_native_ops_non_rdc PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/kernels/cuda/routing/route.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/token_swiglu.cu"
 )
-include("${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/topk_softmax_route/bf16/${SHIFTER_NATIVE_TARGET}/sources.cmake")
+include("${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/topk_softmax_route/bf16/rtx5090/sources.cmake")

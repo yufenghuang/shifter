@@ -4,6 +4,6 @@
   "backend": "cuda",
   "compute_capabilities": [@SHIFTER_NATIVE_CAPABILITIES_JSON@],
   "cuda_architectures": [@SHIFTER_NATIVE_ARCHITECTURES_JSON@],
-  "features": {"tma": @SHIFTER_NATIVE_TMA_JSON@, "fp8_mma": @SHIFTER_NATIVE_FP8_MMA_JSON@, "e0m3": @SHIFTER_NATIVE_E0M3_JSON@},
+  "features": {"tma": @SHIFTER_NATIVE_TMA_JSON@, "e0m3": @SHIFTER_NATIVE_E0M3_JSON@},
   "host": {"system": "@CMAKE_SYSTEM_NAME@", "processor": "@CMAKE_SYSTEM_PROCESSOR@"}
 }

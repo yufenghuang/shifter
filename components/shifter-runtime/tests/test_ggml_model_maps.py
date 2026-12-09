@@ -2,6 +2,8 @@
 
 import hashlib
 
+import pytest
+
 from shifter.weights.adapters.ggml_mapped import planes_for
 from shifter.weights.adapters.ggml_shi4 import bank_for, canonical_planes, native_chunks
 from shifter.weights.ggml_codecs import Codec
@@ -45,19 +47,14 @@ def test_shi4_keeps_independent_base_correction_and_scale_domains():
     assert hashlib.sha256(restored).digest() == hashlib.sha256(original).digest()
 
 
-def test_vision_group_tensor_keeps_partial_terminal_group():
+def test_groupwise_bank_requires_offline_conversion():
     sample = dict(id="weight/000001", kind="int5-g64-fp16", shape=[1, 4304], domains=0,
                   sha256="0" * 64)
-    bank = bank_for(sample)
-    assert bank.planes[0].shape == (1, 4352)
-    assert bank.planes[0].nbytes == 68 * 42
-    payload = bytes(i % 251 for i in range(bank.planes[0].nbytes))
-    original, = native_chunks(bank, (payload,))
-    restored, = canonical_planes(bank, original)
-    assert restored.tobytes() == payload
+    with pytest.raises(ValueError, match=r"groupwise integer weights.*weight/000001"):
+        bank_for(sample)
 
 
-def test_mapped_sq_round_trip_prepares_compact_weights(tmp_path):
+def test_mapped_sq_round_trip_prepares_compact_weights(tmp_path, monkeypatch):
     import json
     import struct
 
@@ -125,3 +122,13 @@ def test_mapped_sq_round_trip_prepares_compact_weights(tmp_path):
         obj, = artifact.objects
         assert obj.layout == PACKED_BALANCED_H512.name
         assert artifact.read_object(obj.id).startswith(raw)
+
+    import importlib
+
+    adapter = importlib.import_module("shifter.weights.adapters.sq.prepare")
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "ADAPTER_VERSION", 2)
+        old = prepare(path, tmp_path / "cache", **options)
+    assert old != cache
+    assert prepare(path, tmp_path / "cache", **options) == cache
+    assert cache_statuses == [False, True, False, True]

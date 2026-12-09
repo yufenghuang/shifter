@@ -23,10 +23,6 @@ qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& c
         vision        = {v.patch_size, v.temporal_patch_size, v.spatial_merge_size};
     }
     qwen::parse_resources(out, config.text.vocab_size, vision);
-    if (config.draft && config.draft->dflash2 &&
-        config.draft->dflash2->selector_top_k > out.text.public_token_count) {
-        throw artifact::ArtifactError("DFlash2 selector_top_k exceeds public token domain");
-    }
     return out;
 }
 

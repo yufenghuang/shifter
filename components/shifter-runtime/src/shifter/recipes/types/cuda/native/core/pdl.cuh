@@ -8,6 +8,10 @@
 
 namespace shifter_native::pdl {
 
+inline bool supported(int compute_capability) noexcept {
+    return SHIFTER_NATIVE_HAS_PROGRAMMATIC_DEPENDENT_LAUNCH && compute_capability >= 90;
+}
+
 struct LaunchConfig {
     dim3 grid;
     dim3 block;

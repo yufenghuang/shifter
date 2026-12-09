@@ -129,8 +129,6 @@ struct CopyRange {
     std::byte* host              = nullptr;
     std::byte* device            = nullptr;
     std::uint64_t object_offset  = 0;
-    std::uint64_t divisor_offset = 0;
-    std::span<std::byte> divisors;
     std::uint64_t pattern_offset = 0, row_bytes = 0, rows = 1;
     std::uint64_t source_stride = 0, destination_stride = 0;
 };
@@ -206,16 +204,6 @@ std::vector<ReadSpan> plan_reads(std::span<const CopyRange> ranges,
                 {span.file, io::read_window_for(file, cursor, required_end - cursor)});
     }
     return reads;
-}
-
-void validate_divisors(std::span<float> values, const std::string& name) {
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        const auto* word = reinterpret_cast<const std::byte*>(values.data() + i);
-        values[i]        = std::bit_cast<float>(read_u32_le(word));
-        if (!std::isfinite(values[i]) || values[i] <= 0) {
-            throw ArtifactError(name + ": invalid weight divisor");
-        }
-    }
 }
 
 } // namespace
@@ -366,7 +354,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             auto& parent = on_device ? object.device : object.host;
             if (parent) { throw ArtifactError("duplicate tensor placement"); }
             const auto bytes = region.bind(backing);
-            parent = WeightParent{g, bytes.device, static_cast<const std::byte*>(bytes.data), {}};
+            parent = WeightParent{g, bytes.device, static_cast<const std::byte*>(bytes.data)};
             if (!on_device) { out.stats_.retained_host_bytes += g.bytes; }
             if (!tensor.whole_object) {
                 if (on_device)
@@ -401,8 +389,6 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
         auto& object       = out.tensors_[i];
         const auto& tensor = plan.tensors[i];
-        object.weight_divisors.resize(tensor.geometry.divisor_count);
-        const auto divisors = std::as_writable_bytes(std::span(object.weight_divisors));
         for (const auto& copy : tensor.copies) {
             const auto& source = reader.directory().tensor(copy.object);
             if (!copy.count || !copy.bytes) throw ArtifactError("empty encoded copy");
@@ -422,7 +408,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                     const auto& g = tensor.geometry;
                     if (!object.device || object.host || tensor.whole_object != copy.object ||
                         copy.source || copy.destination || copy.count != 1 ||
-                        g.layout != QuantLayout::PquantChannelM128H512 || g.divisor_count ||
+                        g.layout != QuantLayout::PquantChannelM128H512 ||
                         (width != 16 && width != 20 && width != 24) ||
                         g.code_bytes != g.high_bytes * width ||
                         g.high_offset != g.code_bytes ||
@@ -452,7 +438,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 ranges.push_back(
                     {segment.file_index, segment.file_offset, segment.file_offset + segment.bytes,
                      address(object.host), address(object.device), copy.destination,
-                     tensor.geometry.divisor_offset, divisors, segment.destination_offset + prefix,
+                     segment.destination_offset + prefix,
                      copy.bytes, copy.count, copy.source_stride, copy.destination_stride});
             }
         }
@@ -553,19 +539,6 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                     const auto offset = row * range.destination_stride + first - row_begin;
                     const auto* bytes = destination + begin - source + first - first_byte;
                     const auto width  = last - first;
-                    if (!range.divisors.empty()) {
-                        for (std::uint64_t n = 0; n < count; ++n) {
-                            const auto object_begin =
-                                range.object_offset + offset + n * range.destination_stride;
-                            const auto a = std::max(object_begin, range.divisor_offset);
-                            const auto b = std::min(object_begin + width,
-                                                    range.divisor_offset + range.divisors.size());
-                            if (a < b)
-                                std::memcpy(range.divisors.data() + a - range.divisor_offset,
-                                            bytes + n * range.source_stride + a - object_begin,
-                                            b - a);
-                        }
-                    }
                     if (range.host) {
                         for (std::uint64_t n = 0; n < count; ++n) {
                             auto* target      = range.host + offset + n * range.destination_stride;
@@ -653,13 +626,6 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         completion.finish();
     }
     if (copied != total) { throw ArtifactError("incomplete tensor materialization"); }
-    for (std::size_t i = 0; i < out.tensors_.size(); ++i) {
-        auto& object = out.tensors_[i];
-        if (!object.host && !object.device) { continue; }
-        validate_divisors(object.weight_divisors, "materialized tensor " + std::to_string(i));
-        if (object.host) { object.host->weight_divisors = object.weight_divisors; }
-        if (object.device) { object.device->weight_divisors = object.weight_divisors; }
-    }
     out.stats_.h2d_bytes = uploaded_bytes;
     out.stats_.upload_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

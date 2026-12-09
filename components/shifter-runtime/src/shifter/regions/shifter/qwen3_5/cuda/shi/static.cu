@@ -3,7 +3,7 @@
 // Stored static thresholds; preserves the native fused output boundary.
 #include "shifter/kernels/cuda/linear/pquant/a16.cuh"
 #include "shifter/kernels/cuda/linear/pquant/a4.h"
-#include "shifter/kernels/cuda/linear/kernels/nvfp4/nvfp4_a4_tma.cuh"
+#include "shifter/kernels/cuda/linear/kernels/e0m3/e0m3_tma.cuh"
 #include "fold.cuh"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include <stdexcept>
@@ -87,7 +87,7 @@ struct DoubleOutputFinish {
 };
 // Short batches use smaller token/row tiles to occupy more SMs. Large
 // contractions retain weight reuse; a partial final tile is handled separately.
-template<int T,bool SmallK> struct DoubleSchedule : Nvfp4A4TmaMmaSchedule<T==256?256:128,T<256?3:(SmallK?4:3),T<=32?4:(T==64?3:(T==128?2:1))> {
+template<int T,bool SmallK> struct DoubleSchedule : E0m3TmaMmaSchedule<T==256?256:128,T<256?3:(SmallK?4:3),T<=32?4:(T==64?3:(T==128?2:1))> {
  static constexpr int kMainK=SmallK?5120:17408;
  static constexpr int kStaticK=kMainK+((kMainK/8+255)/256)*256;
  static constexpr int kBlockTokens=T;
@@ -134,21 +134,21 @@ struct RegisterUpFinish {
  }
 };
 template<class S> __global__ __launch_bounds__(S::kThreads,1)
-void paired_fold(const __grid_constant__ Nvfp4A4TmaDescriptors gate_desc,const __grid_constant__ Nvfp4A4TmaDescriptors up_desc,const float* sa,const __nv_bfloat16* ws,__nv_bfloat16* out,int t,int rows,int kt,int kc){
+void paired_fold(const __grid_constant__ E0m3TmaDescriptors gate_desc,const __grid_constant__ E0m3TmaDescriptors up_desc,const float* sa,const __nv_bfloat16* ws,__nv_bfloat16* out,int t,int rows,int kt,int kc){
  float gate[S::kMmaTokens*S::kMmaRows*4];
- pq_double_fold_compute<S,RegisterGateFinish,LinearBf16Output,Nvfp4IdentityRows>(gate_desc,1.f,RegisterGateFinish{gate},LinearBf16Output{out,rows},t,rows,kt,0,sa,kc,5120,ws);
+ pq_double_fold_compute<S,RegisterGateFinish,LinearBf16Output,E0m3IdentityRows>(gate_desc,1.f,RegisterGateFinish{gate},LinearBf16Output{out,rows},t,rows,kt,0,sa,kc,5120,ws);
  __syncthreads();
- pq_double_fold_compute<S,RegisterUpFinish,LinearBf16Output,Nvfp4IdentityRows>(up_desc,1.f,RegisterUpFinish{gate,out,rows},LinearBf16Output{out,rows},t,rows,kt,0,sa+2*t,kc,5120,ws+std::int64_t(rows/128)*(128+5120));
+ pq_double_fold_compute<S,RegisterUpFinish,LinearBf16Output,E0m3IdentityRows>(up_desc,1.f,RegisterUpFinish{gate,out,rows},LinearBf16Output{out,rows},t,rows,kt,0,sa+2*t,kc,5120,ws+std::int64_t(rows/128)*(128+5120));
 }
 template<int T> void paired_core(DoubleScratch s,PquantOperands p,__nv_bfloat16* out,int rows,int kc,int kt,int t,cudaStream_t stream){
- using S=DoubleSchedule<T,true>;Nvfp4A4TmaDescriptors desc[2]{};
+ using S=DoubleSchedule<T,true>;E0m3TmaDescriptors desc[2]{};
  for(int domain=0;domain<2;++domain){
   auto& d=desc[domain];
-  d.a_codes=nvfp4_make_tma_2d(s.a+std::int64_t(domain)*t*kt/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"paired a");
-  d.b_codes=nvfp4_make_tma_2d(const_cast<unsigned char*>(p.codes)+std::int64_t(domain)*rows*p.k/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,p.k/2,rows,p.k/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"paired b",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
-  d.b_scales=nvfp4_make_tma_2d(const_cast<unsigned char*>(p.high)+std::int64_t(domain)*rows*p.k/16,CU_TENSOR_MAP_DATA_TYPE_UINT8,p.k/16,rows,p.k/16,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"paired correction");
+  d.a_codes=make_tma_2d(s.a+std::int64_t(domain)*t*kt/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"paired a");
+  d.b_codes=make_tma_2d(const_cast<unsigned char*>(p.codes)+std::int64_t(domain)*rows*p.k/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,p.k/2,rows,p.k/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"paired b",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+  d.b_scales=make_tma_2d(const_cast<unsigned char*>(p.high)+std::int64_t(domain)*rows*p.k/16,CU_TENSOR_MAP_DATA_TYPE_UINT8,p.k/16,rows,p.k/16,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"paired correction");
  }
- constexpr int bytes=sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,RegisterGateFinish>);
+ constexpr int bytes=sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,RegisterGateFinish>);
  CUDA_CHECK(cudaFuncSetAttribute(paired_fold<S>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
  paired_fold<S><<<dim3(rows/S::kBlockRows,(t+S::kBlockTokens-1)/S::kBlockTokens),S::kThreads,bytes,stream>>>(desc[0],desc[1],s.sa,p.scales,out,t,rows,kt,kc);
 }
@@ -190,14 +190,14 @@ void double_core_impl(DoubleScratch s,PquantOperands p,int begin,Finish finish,O
                       int rows,int k,int kc,int kt,int t,cudaStream_t stream,int offset=0,int count=0){
  if(!count)count=t;
  using S=DoubleSchedule<BlockTokens,SmallK>;
- Nvfp4A4TmaDescriptors d{};
- d.a_codes=nvfp4_make_tma_2d(s.a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,BlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"double activation TMA");
- d.b_codes=nvfp4_make_tma_2d(const_cast<unsigned char*>(p.codes)+std::int64_t(begin)*k/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,k/2,rows,k/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double compact base TMA",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
+ E0m3TmaDescriptors d{};
+ d.a_codes=make_tma_2d(s.a,CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,BlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"double activation TMA");
+ d.b_codes=make_tma_2d(const_cast<unsigned char*>(p.codes)+std::int64_t(begin)*k/2,CU_TENSOR_MAP_DATA_TYPE_UINT8,k/2,rows,k/2,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double compact base TMA",CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
  // b_scales is the correction-code descriptor here. Hardware scale operands
  // are literal one in this kernel; no scale maps or unit-filled buffers needed.
- d.b_scales=nvfp4_make_tma_2d(const_cast<unsigned char*>(p.high)+std::int64_t(begin)*k/16,CU_TENSOR_MAP_DATA_TYPE_UINT8,k/16,rows,k/16,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double correction TMA");
- constexpr auto fn=pq_double_fold_kernel<S,Finish,Output,Nvfp4IdentityRows>;
- constexpr int bytes=sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,Finish>);
+ d.b_scales=make_tma_2d(const_cast<unsigned char*>(p.high)+std::int64_t(begin)*k/16,CU_TENSOR_MAP_DATA_TYPE_UINT8,k/16,rows,k/16,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"double correction TMA");
+ constexpr auto fn=pq_double_fold_kernel<S,Finish,Output,E0m3IdentityRows>;
+ constexpr int bytes=sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,Finish>);
  CUDA_CHECK(cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
  constexpr int planes=std::is_same_v<Finish,SplitDotFinish>?SplitDotFinish::kBaseSplits+1:1;
  fn<<<dim3(rows/S::kBlockRows,(count+BlockTokens-1)/BlockTokens,planes),S::kThreads,bytes,stream>>>(d,1.f,finish,output,t,rows,kt,offset,s.sa,kc,k,p.scales+std::int64_t(begin/128)*(128+k));

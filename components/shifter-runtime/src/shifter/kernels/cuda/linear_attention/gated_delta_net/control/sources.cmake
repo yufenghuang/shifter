@@ -8,4 +8,4 @@ target_sources(shifter_native_ops PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear_attention/gated_delta_net/control/projection.cpp"
 )
 
-include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear_attention/gated_delta_net/control/${SHIFTER_NATIVE_TARGET}/sources.cmake")
+include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear_attention/gated_delta_net/control/rtx5090/sources.cmake")

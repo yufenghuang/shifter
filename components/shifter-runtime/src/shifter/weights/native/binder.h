@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shifter/weights/native/placement.h"
+#include "shifter/weights/native/materialization.h"
 #include "shifter/weights/native/reader.h"
 
 #include <optional>

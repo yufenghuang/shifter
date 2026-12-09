@@ -80,7 +80,7 @@ template<class Arena> void layout(Arena& arena,int n,int k,int t,int mode,bool b
  if(rc)throw std::runtime_error("SHI three-product kernel launch failed: "+std::to_string(rc));
 }
 }
-bool shi4_rtx5090_3p_operands(const Weight& w, int operation) {
+bool shi4_three_plane_operands(const Weight& w, int operation) {
     const bool shape = (operation == 2 && w.n == 34816 && w.k == 5120) ||
                        (operation == 1 && w.n == 5120 && w.k == 17408);
     const int domain_rows = operation == 2 ? w.n / 2 : w.n;

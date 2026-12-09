@@ -42,12 +42,93 @@ __global__ void count_assignments(const int* ids, const int* mask, int member, i
     }
 }
 
-template <class Shape>
+// Count, assign packed offsets and publish jobs in one block when the entire
+// window fits in one assignment per thread.
+template<class Shape>
+__global__ void group_narrow(const int* ids, GroupedStorage out, int assignments, int columns) {
+    const int e = threadIdx.x, lane = e % 32, warp = e / 32;
+    __shared__ int counts[Shape::experts];
+    __shared__ int2 warp_totals[Shape::experts / 32];
+    counts[e] = 0;
+    __syncthreads();
+    const int expert = e < assignments ? ids[e] : 0;
+    const int rank = e < assignments ? atomicAdd(counts + expert, 1) : 0;
+    __syncthreads();
+    const int jobs = (counts[e] + columns - 1) / columns;
+    int offset = counts[e], job = jobs;
+    for (int stride = 1; stride < 32; stride *= 2) {
+        const int earlier_count = __shfl_up_sync(0xffffffffu, offset, stride);
+        const int earlier_jobs = __shfl_up_sync(0xffffffffu, job, stride);
+        if (lane >= stride) {
+            offset += earlier_count;
+            job += earlier_jobs;
+        }
+    }
+    if (lane == 31) warp_totals[warp] = make_int2(offset, job);
+    __syncthreads();
+    for (int w = 0; w < warp; ++w) {
+        offset += warp_totals[w].x;
+        job += warp_totals[w].y;
+    }
+    counts[e] = offset - counts[e];
+    out.offsets[e] = counts[e];
+    for (int tile = 0; tile < jobs; ++tile) {
+        out.job_experts[job - jobs + tile] = e;
+        out.job_columns[job - jobs + tile] = tile * columns;
+    }
+    if (e == Shape::experts - 1) {
+        out.offsets[Shape::experts] = assignments;
+        *out.info = {job, 0, 0};
+    }
+    __syncthreads();
+    if (e < assignments) {
+        const int slot = counts[expert] + rank;
+        out.inverse[e] = slot;
+        out.tokens[slot] = e / Shape::top_k;
+    }
+}
+
+constexpr int ParallelScanTiles = 64;
+
+// Eight adjacent experts per block. Each of the 32 workers for an expert
+// scans a contiguous range of tiles, then adds the preceding workers' sums.
+template<class Shape>
+__global__ void scan_tile_ranges(GroupedStorage out, int tiles) {
+    constexpr int experts = 8, workers = 32;
+    const int lane = threadIdx.x % experts, worker = threadIdx.x / experts;
+    const int e = blockIdx.x * experts + lane;
+    const int begin = tiles * worker / workers, end = tiles * (worker+1) / workers;
+    __shared__ int totals[experts][workers+1];
+    int sum = 0;
+    for (int tile = begin; tile < end; ++tile) {
+        const int i = tile * Shape::experts + e;
+        out.tile_bases[i] = sum;
+        sum += out.tile_counts[i];
+    }
+    totals[lane][worker] = sum;
+    __syncthreads();
+    const int expert_lane = threadIdx.x / 32, index = threadIdx.x % 32;
+    int cumulative = totals[expert_lane][index];
+    for (int offset=1; offset<32; offset*=2) {
+        const int previous = __shfl_up_sync(0xffffffffu,cumulative,offset);
+        if (index >= offset) cumulative += previous;
+    }
+    __syncthreads();
+    totals[expert_lane][index] = cumulative;
+    __syncthreads();
+    if (!worker) out.tile_counts[e] = totals[lane][workers-1];
+    const int prefix = worker ? totals[lane][worker-1] : 0;
+    for (int tile = begin; tile < end; ++tile)
+        out.tile_bases[tile * Shape::experts + e] += prefix;
+}
+
+template <class Shape, bool Parallel>
 __global__ void scan_assignments(GroupedStorage out, int tiles, GroupedPlan plan) {
     __shared__ int scan[Shape::experts];
     const int e = threadIdx.x;
     int count   = 0;
-    for (int tile = 0; tile < tiles; ++tile) {
+    if constexpr (Parallel) count = out.tile_counts[e];
+    else for (int tile = 0; tile < tiles; ++tile) {
         count += out.tile_counts[tile * Shape::experts + e];
     }
     scan[e] = count;
@@ -64,7 +145,7 @@ __global__ void scan_assignments(GroupedStorage out, int tiles, GroupedPlan plan
     out.offsets[e]        = begin;
     if (e == Shape::experts - 1) { out.offsets[Shape::experts] = assignments; }
     int cursor = begin;
-    for (int tile = 0; tile < tiles; ++tile) {
+    if constexpr (!Parallel) for (int tile = 0; tile < tiles; ++tile) {
         const int index       = tile * Shape::experts + e;
         out.tile_bases[index] = cursor;
         cursor += out.tile_counts[index];
@@ -107,11 +188,20 @@ __global__ void index_assignments(const int* ids, GroupedStorage out, int assign
     }
     const int expert        = ids[assignment];
     const int tile          = assignment / (8 * Shape::top_k);
-    const int packed        = out.tile_bases[tile * Shape::experts + expert] + local;
+    const bool relative = (assignments + 8 * Shape::top_k - 1) / (8 * Shape::top_k) >= ParallelScanTiles;
+    const int packed = (relative ? out.offsets[expert] : 0) + out.tile_bases[tile * Shape::experts + expert] + local;
     out.inverse[assignment] = packed;
     out.tokens[packed]      = assignment / Shape::top_k;
 }
 } // namespace
+
+void launch_group_narrow(const ExpertRoutes& routes, int columns, const GroupedStorage& storage,
+                         CudaExecutionView execution) {
+    using S = SwiGLUH2048I512E256K8;
+    group_narrow<S><<<1, S::experts, 0, execution.stream()>>>(
+        static_cast<const int*>(routes.ids.data), storage, routes.ids.ne[1] * S::top_k, columns);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_group_count(const ExpertRoutes& routes, ExpertSubset subset,
                         const GroupedStorage& storage, CudaExecutionView execution) {
@@ -134,8 +224,13 @@ void launch_group_count(const ExpertRoutes& routes, ExpertSubset subset,
 void launch_group_scan(const ExpertRoutes& routes, const GroupedPlan& plan,
                        const GroupedStorage& storage, CudaExecutionView execution) {
     using S = SwiGLUH2048I512E256K8;
-    scan_assignments<S>
-        <<<1, S::experts, 0, execution.stream()>>>(storage, (routes.ids.ne[1] + 7) / 8, plan);
+    const int tiles = (routes.ids.ne[1] + 7) / 8;
+    if (tiles >= ParallelScanTiles) {
+        scan_tile_ranges<S><<<S::experts/8,256,0,execution.stream()>>>(storage, tiles);
+        scan_assignments<S,true><<<1,S::experts,0,execution.stream()>>>(storage,tiles,plan);
+    } else {
+        scan_assignments<S,false><<<1,S::experts,0,execution.stream()>>>(storage,tiles,plan);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -152,7 +247,9 @@ void launch_group_index(const ExpertRoutes& routes, const GroupedStorage& storag
 
 namespace shifter_native::ops::detail::moe_cuda::groupwise_int {
 bool prepare_expert_tiles(ExpertMatrixDeviceView& w, int count, int rows, int k,
-                          cudaStream_t stream) {
+                          CudaExecutionView execution) {
+    if (execution.capabilities().capability < 80) return false;
+    const auto stream = execution.stream();
     constexpr int tile_columns = 128;
     int bits=0;
     switch(w.format) {

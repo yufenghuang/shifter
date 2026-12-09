@@ -9,6 +9,8 @@ namespace shifter_native::ops::detail::gated_delta_net::chunked {
 inline constexpr int kChunkSize = 16;
 inline constexpr float kNormEps = 1.0e-6F;
 
+// Ported from NInfer's RTX 5090 chunk path: Q/K packets and Gram products are formed once per Q/K
+// head; solve/mqk use the TF32 A-fragment layout (control_fragment_index).
 // Q/K are independent of value-head gates. One packet is shared by the entire Q/K group.
 struct alignas(256) QkChunk {
     __nv_bfloat16 q[kChunkSize * kStateDim];
@@ -21,8 +23,9 @@ struct alignas(256) ControlChunk {
     float solve[kChunkSize * kChunkSize];
     float mqk[kChunkSize * kChunkSize];
     float prefix[kChunkSize]; // exp(G_i)
-    float suffix[kChunkSize]; // exp(G_last-G_i)
-    std::uint32_t padding[32];
+    float suffix[kChunkSize];       // exp(G_last-G_i) times the packet's key normalization factor
+    float key_prefix[kChunkSize];   // exp(G_i) times the remaining key normalization factor
+    float query_prefix[kChunkSize]; // exp(G_i) times the remaining query normalization factor
 };
 
 static_assert(kChunkSize == 16);

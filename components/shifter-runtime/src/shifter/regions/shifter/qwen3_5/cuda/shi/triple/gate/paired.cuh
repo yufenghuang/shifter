@@ -40,19 +40,19 @@ struct RegisterUpFinish {
 template<class S> __global__ __launch_bounds__(S::kThreads,1)
 void paired_fold(const __grid_constant__ ShiTmaDescriptors gd,const __grid_constant__ ShiTmaDescriptors ud,const float* sa,const float* sw,bf* out,int t,int kc){
  float gate[S::kMmaTokens*S::kMmaRows*4];
- pq_double_fold_compute<S,RegisterGateFinish,LinearBf16Output,Nvfp4IdentityRows>(gd,1.f,RegisterGateFinish{gate},LinearBf16Output{out,NR},t,NR,NK+2*kc,0,sa,kc,NK,sw,nullptr,0);
+ pq_double_fold_compute<S,RegisterGateFinish,LinearBf16Output,E0m3IdentityRows>(gd,1.f,RegisterGateFinish{gate},LinearBf16Output{out,NR},t,NR,NK+2*kc,0,sa,kc,NK,sw,nullptr,0);
  __syncthreads();
- pq_double_fold_compute<S,RegisterUpFinish,LinearBf16Output,Nvfp4IdentityRows>(ud,1.f,RegisterUpFinish{gate,out,NR},LinearBf16Output{out,NR},t,NR,NK+2*kc,0,sa+5*t,kc,NK,sw+4*NR,nullptr,0);
+ pq_double_fold_compute<S,RegisterUpFinish,LinearBf16Output,E0m3IdentityRows>(ud,1.f,RegisterUpFinish{gate,out,NR},LinearBf16Output{out,NR},t,NR,NK+2*kc,0,sa+5*t,kc,NK,sw+4*NR,nullptr,0);
 }
 template<class S> void paired_launch(const unsigned char* a,const unsigned char* w,const unsigned char* wc,const float* sa,const float* sw,bf* out,int t,int kc,cudaStream_t stream,bool tiled){
  ShiTmaDescriptors ds[2]{};int kt=NK+2*kc;
  for(int d=0;d<2;d++){
  ds[d].tiled_base=tiled;
- ds[d].a_codes=nvfp4_make_tma_2d((void*)(a+std::int64_t(d)*t*kt/2),CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"paired a");
+ ds[d].a_codes=make_tma_2d((void*)(a+std::int64_t(d)*t*kt/2),CU_TENSOR_MAP_DATA_TYPE_UINT8,kt/2,t,kt/2,64,S::kBlockTokens,CU_TENSOR_MAP_SWIZZLE_64B,"paired a");
  ds[d].b_codes=shi_weight_tma(w+std::int64_t(d)*NR*NK/2,NK,NR,S::kBlockRows,"paired w",tiled);
- ds[d].b_scales=nvfp4_make_tma_2d((void*)(wc+std::int64_t(d)*NR*kc),CU_TENSOR_MAP_DATA_TYPE_UINT8,kc,NR,kc,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"paired corrections");
+ ds[d].b_scales=make_tma_2d((void*)(wc+std::int64_t(d)*NR*kc),CU_TENSOR_MAP_DATA_TYPE_UINT8,kc,NR,kc,64,S::kBlockRows,CU_TENSOR_MAP_SWIZZLE_64B,"paired corrections");
  }
- constexpr int bytes=std::max(sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,RegisterGateFinish>),sizeof(Nvfp4A4TmaSharedStorage<S,Nvfp4IdentityRows,RegisterUpFinish>));
+ constexpr int bytes=std::max(sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,RegisterGateFinish>),sizeof(E0m3TmaSharedStorage<S,E0m3IdentityRows,RegisterUpFinish>));
  CUDA_CHECK(cudaFuncSetAttribute(paired_fold<S>,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
  paired_fold<S><<<dim3(NR/S::kBlockRows,(t+S::kBlockTokens-1)/S::kBlockTokens),S::kThreads,bytes,stream>>>(ds[0],ds[1],sa,sw,out,t,kc);
 }

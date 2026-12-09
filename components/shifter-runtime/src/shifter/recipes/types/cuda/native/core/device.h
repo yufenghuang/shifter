@@ -1,5 +1,7 @@
 #pragma once
+#include <utility>
 
+#include "shifter/recipes/types/cuda/native/core/device_capabilities.h"
 #include "shifter/recipes/types/cuda/native/core/memory.h"
 
 #include <cuda_runtime.h>
@@ -37,6 +39,9 @@ struct DeviceMemorySnapshot {
 [[nodiscard]] std::int64_t device_memory_growth(DeviceMemorySnapshot before,
                                                 DeviceMemorySnapshot after);
 
+// Physical capability for host launch APIs that receive only the active CUDA stream.
+[[nodiscard]] int current_cuda_capability();
+
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
 #define CUDA_CHECK(expr) ::shifter_native::cuda_check((expr), #expr, __FILE__, __LINE__)
@@ -48,21 +53,23 @@ public:
 
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
 
-    [[nodiscard]] int multiprocessor_count() const noexcept { return multiprocessor_count_; }
+    [[nodiscard]] int multiprocessor_count() const noexcept { return capabilities_.multiprocessors; }
+
+    [[nodiscard]] const DeviceCapabilities& capabilities() const noexcept { return capabilities_; }
 
 private:
     friend struct DeviceContext;
 
-    CudaExecutionView(Device device, cudaStream_t stream, int multiprocessor_count) noexcept
-        : device_(device), stream_(stream), multiprocessor_count_(multiprocessor_count) {}
+    CudaExecutionView(Device device, cudaStream_t stream, DeviceCapabilities capabilities) noexcept
+        : device_(device), stream_(stream), capabilities_(capabilities) {}
 
     Device device_;
     cudaStream_t stream_;
-    int multiprocessor_count_;
+    DeviceCapabilities capabilities_;
 };
 
 struct DeviceContext {
-    explicit DeviceContext(int device_id = 0);
+    explicit DeviceContext(int device_id = 0, int capability_ceiling = 0);
     ~DeviceContext();
 
     DeviceContext(const DeviceContext&)            = delete;
@@ -73,6 +80,7 @@ struct DeviceContext {
     void bind_to_current_thread() const;
     void bind_to_current_thread_noexcept() const noexcept;
     int compute_capability() const noexcept;
+    [[nodiscard]] DeviceCapabilities capabilities() const noexcept;
     int multiprocessor_count() const noexcept;
 
     [[nodiscard]] Device device() const noexcept { return device_; }
@@ -80,6 +88,10 @@ struct DeviceContext {
     [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
 
     [[nodiscard]] cudaStream_t transfer_stream() const noexcept { return transfer_stream_; }
+
+    // Route work issued through this context to another stream; returns the previous one.
+    // The owned stream must be restored before the context is destroyed.
+    cudaStream_t exchange_stream(cudaStream_t stream) noexcept { std::swap(stream_, stream); return stream; }
 
     [[nodiscard]] const cudaDeviceProp& properties() const noexcept { return props_; }
 
@@ -98,6 +110,7 @@ private:
     cudaStream_t stream_          = nullptr;
     cudaStream_t transfer_stream_ = nullptr;
     cudaDeviceProp props_{};
+    int capability_ceiling_ = 0;
 };
 
 // Allocation and transfer boundaries temporarily select their recorded device. Op launches
@@ -115,9 +128,12 @@ private:
 };
 
 // An additional nonblocking stream. Its owner orders and completes borrowed buffer uses.
+// A High stream's pending blocks are dispatched before those of Normal streams as SMs free up;
+// running blocks are not preempted.
+enum class StreamPriority { Normal, High };
 class CudaStream {
 public:
-    explicit CudaStream(const DeviceContext& device);
+    explicit CudaStream(const DeviceContext& device, StreamPriority priority = StreamPriority::Normal);
     ~CudaStream();
     CudaStream(const CudaStream&)            = delete;
     CudaStream& operator=(const CudaStream&) = delete;

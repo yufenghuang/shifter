@@ -3,7 +3,7 @@
 import re
 from math import prod
 
-from shifter.weights.shifter_gguf import GROUP_TYPES, SQ_TYPE_IDS
+from shifter.weights.shifter_gguf import GROUP_TYPES, GROUPED_CODECS, SQ_TYPE_IDS
 from .packed_balanced import FEATURE as PACKED_BALANCED_FEATURE, PACKED_ENCODINGS, segment_bytes
 
 COMPACT_TRANSFORMS = 'compact-transform-scales'
@@ -167,7 +167,7 @@ def validate(meta, tensors):
             if codec == BALANCED_CODEC:
                 require(balanced, 'balanced codec requires flat-A8 profile')
                 extra |= {'signs', 'rotation', 'pre_rotation_scale'}
-        elif codec in {f'int{b}-g{32 if b == 8 else 64}-fp16-v1' for b in GROUP_TYPES}:
+        elif codec in GROUPED_CODECS:
             extra = {'bits', 'group'}
         else:
             require(codec in ('bf16', 'fp32', 'int32', 'resource'), 'unsupported codec: ' + str(codec))

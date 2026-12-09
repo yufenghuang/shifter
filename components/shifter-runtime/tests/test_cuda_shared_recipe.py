@@ -41,7 +41,7 @@ def test_compatible_device_reaches_artifact_preparation_with_same_recipe(monkeyp
     path = tmp_path / 'component.json'
     path.write_text(json.dumps(dict(schema=1, id='shifter/cuda/qwen', backend='cuda',
         compute_capabilities=[[8, 6]], cuda_architectures=['86'],
-        features={'tma': False, 'fp8_mma': False, 'e0m3': False})))
+        features={'tma': False, 'e0m3': False})))
     availability = component_availability(metadata=path, devices=[{'device': 0, 'compute_capability': gpu}])
     monkeypatch.setattr(components, 'component_availability', lambda _: availability)
     monkeypatch.setattr(shifter, '_cuda', SimpleNamespace(device_capabilities=lambda _: {

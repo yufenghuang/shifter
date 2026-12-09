@@ -1,19 +1,31 @@
+#include "shifter/kernels/cuda/common/numeric/convert.cuh"
 #include "shifter/kernels/cuda/linear_attention/gated_delta_net/recurrence/chunked/launch.h"
 #include "shifter/kernels/cuda/common/numeric/math.h"
 #include "shifter/kernels/cuda/common/numeric/math.cuh"
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
 #include "shifter/kernels/cuda/common/cuda/mma.cuh"
 #include "shifter/kernels/cuda/common/cuda/memory.cuh"
+#include "shifter/kernels/cuda/common/host/launch.h"
 
+// Chunk preparation ported from NInfer's RTX 5090 path (one CTA per Q/K head and chunk; the value
+// heads of the group share the Gram products).
 namespace shifter_native::ops::detail::gated_delta_net::chunked {
 namespace {
+// TF32 MMA A registers are ordered by lane, row half and even/odd inner
+// coordinate. Recurrence can load all four words for a lane in one transaction.
+__device__ constexpr int control_fragment_index(int row, int col) {
+    const int lane = (row % 8) * 4 + (col % 8) / 2;
+    return (col / 8 * 32 + lane) * 4 + (col % 2) * 2 + row / 8;
+}
 
 struct PrepareShared {
     QkChunk qk;
-    ControlChunk control;
-    float prefix[kChunkSize];
-    float beta[kChunkSize];
-    float lower[kChunkSize * kChunkSize];
+    float query_scale[kChunkSize], key_scale[kChunkSize];
+    float kk[kChunkSize * kChunkSize];
+    float qk_dot[kChunkSize * kChunkSize];
+    float prefix[2][kChunkSize];
+    float beta[2][kChunkSize];
+    float lower[2][kChunkSize * kChunkSize];
 };
 
 template <bool Normalize>
@@ -23,11 +35,15 @@ __global__ __launch_bounds__(256,
                                                     ControlChunk* __restrict__ control_workspace) {
     __shared__ PrepareShared sm;
     const int tid = threadIdx.x, lane = tid & 31;
-    const int head = blockIdx.x % args.value_heads, chunk = blockIdx.x / args.value_heads;
+    const int qh = blockIdx.x % args.qk_heads, chunk = blockIdx.x / args.qk_heads;
     const int start = chunk * kChunkSize, length = min(kChunkSize, args.tokens - start);
-    const int group = args.value_heads / args.qk_heads, qh = head / group;
-    const int row = tid / 16, col = (tid & 15) * 8;
-    const auto qo = (static_cast<std::int64_t>(start + row) * args.qk_heads + qh) * kStateDim;
+    const int group = args.value_heads / args.qk_heads;
+    static_assert(kChunkSize == 16);
+    const int row = tid / 16, col = (tid % 16) * 8;
+    const auto qo =
+        (static_cast<std::int64_t>(start + row) * args.qk_heads +
+         qh) *
+        kStateDim;
 
     float q[8]{}, k[8]{};
     if (row < length) {
@@ -51,112 +67,131 @@ __global__ __launch_bounds__(256,
         qs             = common::warp_sum<16>(qs);
         ks             = common::warp_sum<16>(ks);
         const float qi = rsqrtf(qs + kNormEps), ki = rsqrtf(ks + kNormEps);
+        // A power-of-two rescale keeps each BF16 significand. Apply the
+        // remaining mantissa to the dot products in FP32. Rounding each
+        // normalized coordinate separately loses accuracy on short prefixes.
+        const auto pow2 = [](float inv) {
+            return __uint_as_float(__float_as_uint(inv) & 0x7f800000U);
+        };
+        const auto mantissa = [](float inv) {
+            return __uint_as_float((__float_as_uint(inv) & 0x007fffffU) | 0x3f800000U);
+        };
+        if (col == 0) {
+            sm.query_scale[row] = mantissa(qi);
+            sm.key_scale[row]   = mantissa(ki);
+        }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            q[i] *= qi;
-            k[i] *= ki;
+            q[i] *= pow2(qi);
+            k[i] *= pow2(ki);
         }
+    } else if (col == 0) {
+        sm.query_scale[row] = 1.F;
+        sm.key_scale[row]   = 1.F;
     }
+    uint4 qv, kv;
+    auto* qw = reinterpret_cast<unsigned*>(&qv);
+    auto* kw = reinterpret_cast<unsigned*>(&kv);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        sm.qk.q[vector_index(row, col + i)] = __float2bfloat16_rn(q[i]);
-        sm.qk.k[vector_index(row, col + i)] = __float2bfloat16_rn(k[i]);
+    for (int i = 0; i < 4; ++i) {
+        qw[i] = common::pack_bf16x2(q[2 * i], q[2 * i + 1]);
+        kw[i] = common::pack_bf16x2(k[2 * i], k[2 * i + 1]);
     }
-    if (tid < 32) sm.control.padding[tid] = 0;
-    if (tid < kChunkSize) {
-        const auto off = static_cast<std::int64_t>(start + tid) * args.value_heads + head;
-        float g        = tid < length ? args.g[off] : 0.0F;
-        sm.beta[tid]   = tid < length ? args.beta[off] : 0.0F;
-#pragma unroll
-        for (int offset = 1; offset < kChunkSize; offset <<= 1) {
-            const float previous = __shfl_up_sync(0xffffU, g, offset, kChunkSize);
-            if (tid >= offset) g += previous;
-        }
-        sm.prefix[tid]         = g;
-        sm.control.prefix[tid] = common::exp2_approx(g * common::kLog2E);
-        const float last       = __shfl_sync(0xffffU, g, kChunkSize - 1, kChunkSize);
-        sm.control.suffix[tid] = common::exp2_approx((last - g) * common::kLog2E);
-    }
+    const int chunks = chunk_count(args.tokens);
+    auto& packet     = qk_workspace[std::int64_t(qh) * chunks + chunk];
+    const int idx    = vector_index(row, col);
+    common::store_vec(sm.qk.q + idx, qv);
+    common::store_vec(sm.qk.k + idx, kv);
+    common::store_vec(packet.q + idx, qv);
+    common::store_vec(packet.k + idx, kv);
     __syncthreads();
-
-    // Both products consume the same represented Q/K that recurrence will load.
-    if (tid < 64) {
-        const auto* a = tid < 32 ? sm.qk.k : sm.qk.q;
-        float acc[2][4]{};
+    // Form the two Gram matrices once per Q/K head, before applying any value-head gates.
+    constexpr int tiles = kChunkSize / 16 * (kChunkSize / 8);
+    for (int tile = tid / 32; tile < 2 * tiles; tile += 8) {
+        const bool query = tile >= tiles;
+        const int r0     = (tile % tiles) / (kChunkSize / 8) * 16;
+        const int c0     = (tile % (kChunkSize / 8)) * 8;
+        const auto* left = query ? sm.qk.q : sm.qk.k;
+        float acc[4]{};
 #pragma unroll
-        for (int offset = 0; offset < kStateDim; offset += 16) {
-            unsigned af[4];
+        for (int k = 0; k < kStateDim; k += 16) {
+            unsigned af[4], bf[2];
             common::ldmatrix_x4(
                 af[0], af[1], af[2], af[3],
-                common::smem_addr(a + vector_index((lane & 7) + ((lane >> 3) & 1) * 8,
-                                                   offset + (lane >> 4) * 8)));
+                common::smem_addr(left + vector_index(r0 + (lane & 15), k + (lane >> 4) * 8)));
+            common::ldmatrix_x2(
+                bf[0], bf[1],
+                common::smem_addr(sm.qk.k +
+                                  vector_index(c0 + (lane & 7), k + ((lane >> 3) & 1) * 8)));
+            common::mma_bf16(acc[0], acc[1], acc[2], acc[3], af[0], af[1], af[2], af[3], bf[0],
+                             bf[1]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int r = r0 + lane / 4 + (i / 2) * 8, c = c0 + (lane & 3) * 2 + i % 2;
+            (query ? sm.qk_dot : sm.kk)[r * kChunkSize + c] =
+                acc[i] * (query ? sm.query_scale[r] : sm.key_scale[r]) * sm.key_scale[c];
+        }
+    }
+    const int h = tid / 128, lt = tid % 128;
+    for (std::int64_t base = qh * group; base < (qh + 1) * group; base += 2) {
+        const auto head = base + h;
+        const bool live = head < (qh + 1) * group;
+        auto* control   = control_workspace + std::int64_t(live ? head : base) * chunks + chunk;
+        if (live && lt < kChunkSize) {
+            const auto off = std::int64_t(start + (lt < length ? lt : 0)) * args.value_heads + head;
+            float gate     = lt < length ? args.g[off] : 0.F;
+            sm.beta[h][lt] = lt < length ? args.beta[off] : 0.F;
+#pragma unroll
+            for (int stride = 1; stride < 16; stride *= 2) {
+                const auto prev = __shfl_up_sync(0xffff, gate, stride, 16);
+                if (lt >= stride) gate += prev;
+            }
+            sm.prefix[h][lt]          = gate;
+            const float prefix        = common::exp2_approx(gate * common::kLog2E);
+            control->prefix[lt]       = prefix;
+            control->key_prefix[lt]   = prefix * sm.key_scale[lt];
+            control->query_prefix[lt] = prefix * sm.query_scale[lt];
+            const auto last           = __shfl_sync(0xffff, gate, 15, 16);
+            control->suffix[lt] =
+                common::exp2_approx((last - gate) * common::kLog2E) * sm.key_scale[lt];
+        }
+        __syncthreads();
+        if (live) {
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
-                unsigned bf[2];
-                common::ldmatrix_x2(
-                    bf[0], bf[1],
-                    common::smem_addr(sm.qk.k + vector_index(n * 8 + (lane & 7),
-                                                             offset + ((lane >> 3) & 1) * 8)));
-                common::mma_bf16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], af[0], af[1], af[2],
-                                 af[3], bf[0], bf[1]);
+                const int r = lt / 16 + n * 8, c = lt % 16;
+                const float decay =
+                    r >= c
+                        ? common::exp2_approx((sm.prefix[h][r] - sm.prefix[h][c]) * common::kLog2E)
+                        : 0.F;
+                sm.lower[h][r * 16 + c] = r > c ? sm.beta[h][r] * sm.kk[r * 16 + c] * decay : 0.F;
+                control->mqk[control_fragment_index(r, c)] = sm.qk_dot[r * 16 + c] * decay;
             }
         }
+        __syncthreads();
+        if (live) {
+            const int c = lt % 16;
 #pragma unroll
-        for (int n = 0; n < 2; ++n) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int r = lane / 4 + (i / 2) * 8;
-                const int c = n * 8 + (lane & 3) * 2 + (i & 1);
-                // Do not evaluate upper-triangle exponentials: g can be strongly negative.
-                const float value =
-                    r >= c ? acc[n][i] *
-                                 common::exp2_approx((sm.prefix[r] - sm.prefix[c]) * common::kLog2E)
-                           : 0.0F;
-                if (tid < 32)
-                    sm.lower[r * kChunkSize + c] = r > c ? sm.beta[r] * value : 0.0F;
-                else
-                    sm.control.mqk[square_index(r, c)] = value;
+            for (int n = 0; n < 2; ++n) {
+                const int r = lt / 16 + n * 8;
+                float v     = float(c == r);
+                for (int j = r; j > 0; --j) {
+                    const float coeff = __shfl_sync(0xffffU << (lane & 16), v, j, 16);
+                    v                 = fmaf(-coeff, sm.lower[h][j * 16 + c], v);
+                }
+                control->solve[control_fragment_index(r, c)] = v * sm.beta[h][c];
             }
         }
-    }
-    __syncthreads();
-    if (tid < 32) {
-        const int c = lane & 15;
-#pragma unroll
-        for (int r = 0; r < kChunkSize; ++r) {
-            float value = r == c ? 1.0F : 0.0F;
-#pragma unroll
-            for (int j = 0; j < r; ++j)
-                value = fmaf(-sm.lower[r * kChunkSize + j], sm.control.solve[square_index(j, c)],
-                             value);
-            if (lane < 16) sm.control.solve[square_index(r, c)] = value;
-            __syncwarp();
-        }
-    }
-    __syncthreads();
-    sm.control.solve[square_index(row, tid & 15)] *= sm.beta[tid & 15];
-    __syncthreads();
-
-    const int chunks = chunk_count(args.tokens);
-    auto* ctrl       = reinterpret_cast<uint4*>(control_workspace +
-                                                static_cast<std::int64_t>(head) * chunks + chunk);
-    const auto* src  = reinterpret_cast<const uint4*>(&sm.control);
-    if (tid < sizeof(ControlChunk) / 16) ctrl[tid] = src[tid];
-    // Only the first value head in a group publishes Q/K. Other producers never read this
-    // workspace; the following kernel supplies the only producer/consumer synchronization.
-    if (head % group == 0) {
-        auto* dst =
-            reinterpret_cast<uint4*>(qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk);
-        const auto* data = reinterpret_cast<const uint4*>(&sm.qk);
-#pragma unroll
-        for (int i = tid; i < sizeof(QkChunk) / 16; i += 256) dst[i] = data[i];
+        __syncthreads();
     }
 }
+
 } // namespace
 
 void launch_prepare(const RecurrenceOperands& args, QkChunk* qk, ControlChunk* control,
                     bool normalize_qk, cudaStream_t stream) {
-    const unsigned blocks = static_cast<unsigned>(static_cast<std::int64_t>(args.value_heads) *
+    const unsigned blocks = static_cast<unsigned>(static_cast<std::int64_t>(args.qk_heads) *
                                                   chunk_count(args.tokens));
     if (normalize_qk)
         prepare_kernel<true><<<blocks, 256, 0, stream>>>(args, qk, control);

@@ -73,16 +73,6 @@ struct MtpFrameLayout {
     TensorRegion history_rope_positions;
 };
 
-struct DFlashFrameLayout {
-    TensorRegion proposal_ids;
-    TensorRegion proposal_positions;
-    TensorRegion append_positions;
-    TensorRegion append_counts;
-    TensorRegion drafts;
-    std::optional<TensorRegion> candidate_ids;
-    std::optional<TensorRegion> proposal_q;
-};
-
 struct FrameHostLayout {
     LayoutRegion ingress;
     LayoutRegion commit;
@@ -117,7 +107,6 @@ struct FrameLayout {
     std::optional<TensorRegion> score_logprobs;
     std::optional<TensorRegion> control_ids;
     std::optional<MtpFrameLayout> mtp;
-    std::optional<DFlashFrameLayout> dflash;
     FrameHostLayout host;
 };
 
@@ -136,13 +125,6 @@ struct MtpFrame {
     MtpFrame(MemorySpan backing, const MtpFrameLayout& layout);
     [[nodiscard]] MtpStepView step_view(std::int32_t step, std::int32_t batch) const;
     [[nodiscard]] Tensor proposals(std::int32_t batch) const;
-};
-
-struct DFlashFrame {
-    Tensor proposal_ids, proposal_positions, append_positions, append_counts, drafts;
-    Tensor candidate_ids, proposal_q;
-
-    DFlashFrame(MemorySpan backing, const DFlashFrameLayout& layout);
 };
 
 struct FrameInputView {
@@ -189,7 +171,6 @@ public:
     Tensor visual_indices;
     Tensor logits, target_argmax, masks, score_targets, score_logprobs;
     std::optional<MtpFrame> mtp;
-    std::optional<DFlashFrame> dflash;
 
 private:
     void validate_input_shape(std::int32_t width, std::int32_t batch) const;

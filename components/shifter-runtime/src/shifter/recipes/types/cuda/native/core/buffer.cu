@@ -55,14 +55,15 @@ void release_registration(CudaHostView view) noexcept {
 
 } // namespace
 
-CudaHostRegistration::CudaHostRegistration(ConstMemorySpan host, Device cuda_device) {
+CudaHostRegistration::CudaHostRegistration(ConstMemorySpan host, Device cuda_device, bool read_only) {
     validate_memory(host);
     if (host.device != Device::cpu() || host.host_pinned) {
         throw std::invalid_argument("CUDA registration requires ordinary Host backing");
     }
     CudaDeviceScope scope(cuda_device);
     if (host.bytes) {
-        check(cudaHostRegister(const_cast<void*>(host.data), host.bytes, cudaHostRegisterDefault),
+        check(cudaHostRegister(const_cast<void*>(host.data), host.bytes,
+                               read_only ? cudaHostRegisterReadOnly : cudaHostRegisterDefault),
               "cudaHostRegister");
     }
     try {
@@ -89,6 +90,7 @@ CudaHostRegistration& CudaHostRegistration::operator=(CudaHostRegistration&& oth
 DeviceBuffer::DeviceBuffer(Device device, std::size_t bytes) : bytes_(bytes), device_(device) {
     CudaDeviceScope scope(device);
     if (bytes != 0) {
+        reservation_ = DeviceReservation(bytes);
         const auto error = cudaMalloc(&data_, bytes);
         if (error == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
@@ -102,7 +104,7 @@ DeviceBuffer::~DeviceBuffer() { release_device(data_, device_); }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
-      device_(std::exchange(other.device_, {})) {}
+      device_(std::exchange(other.device_, {})), reservation_(std::move(other.reservation_)) {}
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
@@ -110,6 +112,7 @@ DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
         data_   = std::exchange(other.data_, nullptr);
         bytes_  = std::exchange(other.bytes_, 0);
         device_ = std::exchange(other.device_, {});
+        reservation_ = std::move(other.reservation_);
     }
     return *this;
 }
@@ -139,18 +142,19 @@ void DeviceBuffer::copy_to_host(void* destination, std::size_t count, std::size_
     check(cudaMemcpy(destination, source.data, count, cudaMemcpyDeviceToHost), "buffer readback");
 }
 
-PinnedHostBuffer::PinnedHostBuffer(std::size_t bytes) : bytes_(bytes) {
+PinnedHostBuffer::PinnedHostBuffer(std::size_t bytes) : reservation_((bytes + 4095) / 4096 * 4096), bytes_(bytes) {
     if (bytes != 0) { check(cudaMallocHost(&data_, bytes), "cudaMallocHost"); }
 }
 
 PinnedHostBuffer::~PinnedHostBuffer() { release_pinned(data_); }
 
 PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)) {}
+    : reservation_(std::move(other.reservation_)), data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)) {}
 
 PinnedHostBuffer& PinnedHostBuffer::operator=(PinnedHostBuffer&& other) noexcept {
     if (this != &other) {
         release_pinned(data_);
+        reservation_ = std::move(other.reservation_);
         data_  = std::exchange(other.data_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
     }

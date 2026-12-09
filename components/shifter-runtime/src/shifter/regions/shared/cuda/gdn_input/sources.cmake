@@ -6,6 +6,6 @@ target_sources(shifter_native_ops PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/gdn_input/projected_conv.cu"
 )
 
-include("${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/gdn_input/${SHIFTER_NATIVE_TARGET}/sources.cmake")
+include("${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/gdn_input/rtx5090/sources.cmake")
 
 target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/gdn_input/pquant.cu")

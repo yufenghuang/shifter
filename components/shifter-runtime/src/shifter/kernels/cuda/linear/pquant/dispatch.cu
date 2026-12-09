@@ -300,9 +300,7 @@ __global__ __launch_bounds__(256,2) void repeated_tail_streaming_gemv(PquantOper
 
 template<class F> void rotated_projection(const Tensor& x,const Weight& w,MemoryArena& ws,cudaStream_t stream,F run) {
     auto scope=ws.scope();auto input=ws.alloc(DType::BF16,{w.k,x.ne[1]},256);
-    constexpr int rot_threads=256;
-    if(x.ne[1]>=17)rotate_h512_warp_bf16<<<(x.ne[1]*(w.k/512)+rot_threads/32-1)/(rot_threads/32),rot_threads,0,stream>>>(static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(input.data),w.k,x.ne[1]);
-    else rotate_h512_bf16<<<dim3(w.k/512,x.ne[1]),512,0,stream>>>(static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(input.data),w.k);
+    rotate_pquant_bf16_input(x,w,input,stream);
     Weight plain=w;plain.rotation_signs=nullptr;run(input,plain);CUDA_CHECK(cudaGetLastError());
 }
 template<class Output,class Epilogue,class RowPolicy=PquantIdentityRows>
@@ -330,7 +328,7 @@ void contract(const Tensor& x,const Weight& w,Output out,Epilogue ep,MemoryArena
     } else {
         const auto p=pquant_operands(x,w);
         if(channel_bf16_gemv_supported(w,x.ne[1])) {
-            launch_channel_bf16_gemv(p,out,ep,stream,rows);
+            launch_channel_bf16_gemv(p,out,ep,stream,rows,w.unit_pquant_input_scales);
         } else if(mode == ProjectionActivation::A8) {
             if(!ws)throw std::invalid_argument("pquant A8 requires caller-owned workspace");
             auto scope=ws->scope();
@@ -372,6 +370,12 @@ __global__ void embedding_kernel(const int* ids,PquantOperands p,__nv_bfloat16* 
     }
     out[i]=__float2bfloat16_rn(float(code)*__bfloat162float(s[row%128])*__bfloat162float(s[128+col]));
 }
+}
+void rotate_pquant_bf16_input(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    constexpr int rot_threads=256;
+    if(x.ne[1]>=17)rotate_h512_warp_bf16<<<(x.ne[1]*(w.k/512)+rot_threads/32-1)/(rot_threads/32),rot_threads,0,stream>>>(static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(out.data),w.k,x.ne[1]);
+    else rotate_h512_bf16<<<dim3(w.k/512,x.ne[1]),512,0,stream>>>(static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(out.data),w.k);
+    CUDA_CHECK(cudaGetLastError());
 }
 void rotate_pquant_input(const Tensor& x,const Weight& w,float* out,cudaStream_t stream) {
     auto* signs=reinterpret_cast<const __nv_bfloat16*>(static_cast<const unsigned char*>(w.payload)+w.payload_bytes-2LL*w.k);
@@ -945,6 +949,96 @@ bool try_flat_h512_a8(const Tensor& x, const Weight& w, Tensor& out, MemoryArena
     return true;
 }
 
+static bool protected_rotation_prefill(const Weight& w,int tokens,bool allow_a8) {
+    return allow_a8 && tokens>=128 && (w.k==2048 || w.k==4096) &&
+        w.qtype==QType::PQ_INT8_CHANNEL_BF16 && w.rotation_signs &&
+        w.shared_pquant_input_scales && !w.a4_offsets && !w.pre_rotation_scales &&
+        !packed_balanced(w) && !pquant_prefer_mid_a16(w.n,w.k,tokens);
+}
+// One warp owns an H512 segment. Each lane keeps 16 adjacent channels, so
+// four butterfly stages stay in registers and INT8 output uses a vector store.
+static __global__ void quantize_unit_h512_rows(PquantOperands p, PquantA8Workspace a,
+                                               const __nv_bfloat16* signs) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int col = warp * 512 + lane * 16;
+    const auto offset = std::int64_t(blockIdx.x) * p.k + col;
+    float values[16];
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const auto x = reinterpret_cast<const uint4*>(p.x + offset)[half];
+        const auto sign = reinterpret_cast<const uint4*>(signs + col)[half];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            values[8 * half + i] = float(reinterpret_cast<const __nv_bfloat16*>(&x)[i]) *
+                                   float(reinterpret_cast<const __nv_bfloat16*>(&sign)[i]);
+    }
+    #pragma unroll
+    for (int step = 1; step < 16; step *= 2) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) if ((i & step) == 0) {
+            const float low = values[i], high = values[i + step];
+            values[i] = low + high;
+            values[i + step] = low - high;
+        }
+    }
+    #pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        #pragma unroll
+        for (auto& value : values) {
+            const float other = __shfl_xor_sync(0xffffffffu, value, step);
+            value = (lane & step) ? other - value : value + other;
+        }
+    }
+    float peak = 0.f;
+    #pragma unroll
+    for (auto& value : values) {
+        value = float(__float2bfloat16_rn(value * 0.04419417382415922f));
+        peak = fmaxf(peak, fabsf(value));
+    }
+    const auto warp_peak = [](float v) {
+        return __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(v)));
+    };
+    __shared__ float peaks[32];
+    peak = warp_peak(peak);
+    if (!lane) peaks[warp] = peak;
+    __syncthreads();
+    const float scale = fmaxf(warp_peak(lane < blockDim.x / 32 ? peaks[lane] : 0.f) / 127.f, 1.e-30f);
+    if (!threadIdx.x) a.scales[blockIdx.x] = scale;
+    uint4 packed;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i)
+        reinterpret_cast<signed char*>(&packed)[i] = max(-127, min(127, __float2int_rn(values[i] / scale)));
+    *reinterpret_cast<uint4*>(a.codes + offset) = packed;
+}
+
+namespace {
+struct HcScaleSiluEpilogue {
+    __device__ __forceinline__ float apply(int, int, float value) const {
+        const float rounded = __bfloat162float(__float2bfloat16_rn(value));
+        const float a = __bfloat162float(__float2bfloat16_rn(rounded * 0.25f));
+        return a * (1.0f / (1.0f + expf(-a)));
+    }
+};
+} // namespace
+
+void hc_down_a8(const Weight& w, int tokens, MemoryArena& ws, Tensor& out, cudaStream_t stream,
+                const std::function<void(std::int8_t*, float*)>& prepare) {
+    if (w.qtype != QType::PQ_INT8_CHANNEL_BF16 || !w.rotation_signs || !w.shared_pquant_input_scales ||
+        w.a4_offsets || pquant_int8_outlier_protection() || w.n % 128 || w.k % 512 || tokens < 33)
+        throw std::invalid_argument("unsupported hyperconnection down projection");
+    validate_pquant_weight(w);
+    auto scope = ws.scope();
+    auto a = allocate_pquant_a8(ws, w.n, w.k, tokens, true, 1);
+    a.shared_input_scales = true;
+    if (!a.accum || a.outliers.counts) throw std::logic_error("hyperconnection down projection requires dense products");
+    prepare(a.codes, a.scales);
+    const PquantOperands p{nullptr, nullptr, static_cast<const unsigned char*>(w.qdata),
+        static_cast<const unsigned char*>(w.qhigh), static_cast<const __nv_bfloat16*>(w.scales), w.n, w.k, tokens};
+    launch_pquant_a8<false>(p, a, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n},
+                            HcScaleSiluEpilogue{}, stream, PquantIdentityRows{});
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void pquant_linear(const Tensor& x,const Weight& w,Tensor& out,MemoryArena* ws,cudaStream_t stream,bool allow_a8,bool allow_a4) {
     if (w.signed_product_count && !signed_products_use_a4(w, x.ne[1])) {
         const auto product = direct_signed_product_decode(w, x.ne[1], allow_a8);
@@ -963,7 +1057,7 @@ void pquant_linear(const Tensor& x,const Weight& w,Tensor& out,MemoryArena* ws,c
             pquant_linear(x,plain,out,ws,stream,allow_a8,allow_a4);
         });
     if (w.pre_rotation_scales && w.shi_three_aux && allow_a4 && x.ne[1] >= 128) {
-        if (w.shi_three_rtx5090)
+        if (w.shi_three_plane)
             throw std::logic_error("RTX 5090 SHI4 preparation requires a fused projection");
         if (!ws) throw std::invalid_argument("balanced 3P requires workspace");
         return balanced_three_projection(x, w, out, *ws, stream, 0);
@@ -974,7 +1068,32 @@ void pquant_linear(const Tensor& x,const Weight& w,Tensor& out,MemoryArena* ws,c
     if(ws&&a1s1_grouped_a8_supported(w,x.ne[1],allow_a8))return launch_a1s1_grouped_a8(x,w,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n},LinearIdentityEpilogue{},*ws,stream);
     if(ws&&fused_rotation_supported(w,x.ne[1],allow_a8))return rotated_a1s1_contract(x,w,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n},LinearIdentityEpilogue{},*ws,stream);
     if(ws&&w.rotation_signs&&a1s1_a16_supported(w,x.ne[1]))return pquant_a16_a1s1(x,w,out,*ws,stream,0);
+    // One warp per H512 group. Large batches amortize one block per token.
+    if (ws && allow_a8 && x.ne[1] >= 128 && w.k > 4096 && w.k <= 8192 &&
+        w.k % 512 == 0 && x.ne[0] == w.k && w.rotation_signs &&
+        w.qtype == QType::PQ_INT8_CHANNEL_BF16 && w.shared_pquant_input_scales &&
+        !w.a4_offsets && !pquant_int8_outlier_protection() &&
+        !pquant_prefer_mid_a16(w.n,w.k,x.ne[1])) {
+        validate_pquant_weight(w);
+        auto scope = ws->scope();
+        auto a = allocate_pquant_a8(*ws,w.n,w.k,x.ne[1],true,1);
+        a.shared_input_scales = true;
+        auto p = pquant_operands(x,w);
+        if (w.unit_pquant_input_scales)
+            quantize_unit_h512_rows<<<x.ne[1],(w.k/512)*32,0,stream>>>(p,a,
+                static_cast<const __nv_bfloat16*>(w.rotation_signs));
+        else
+            quantize_flat_h512_a8<<<x.ne[1],(w.k/512)*32,0,stream>>>(
+            p,a,static_cast<const __nv_bfloat16*>(w.rotation_signs),w.k,false);
+        launch_pquant_a8<false>(p,a,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n},
+            LinearIdentityEpilogue{},stream,PquantIdentityRows{});
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (ws && allow_a8 && try_flat_h512_a8(x,w,out,*ws,stream)) return;
+    if(ws && protected_rotation_prefill(w,x.ne[1],allow_a8))
+        return contract(x,w,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n},
+            LinearIdentityEpilogue{},ws,stream,PquantIdentityRows{},true);
     if(w.rotation_signs){if(!ws)throw std::invalid_argument("H512 projection requires scratch");return rotated_projection(x,w,*ws,stream,[&](const Tensor& input,const Weight& plain){pquant_linear(input,plain,out,ws,stream,allow_a8,allow_a4);});}
     if(ws&&a1s1_gemv_supported(w,x.ne[1],allow_a8))return a1s1_gemv(x,w,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n},LinearIdentityEpilogue{},*ws,stream);
     if(ws&&a1s1_a16_supported(w,x.ne[1]))return pquant_a16_a1s1(x,w,out,*ws,stream,0);
@@ -1041,7 +1160,7 @@ void pquant_add(const Tensor& x,const Weight& w,Tensor& out,MemoryArena& ws,cuda
             pquant_add(x,plain,out,ws,stream,allow_a8,allow_a4);
         });
     if (w.pre_rotation_scales && w.shi_three_aux && allow_a4 && x.ne[1] >= 128) {
-        if (w.shi_three_rtx5090)
+        if (w.shi_three_plane)
             return shi4_three_projection(x, w, out, ws, stream, 1);
         return balanced_three_projection(x, w, out, ws, stream, 1);
     }
@@ -1090,7 +1209,7 @@ void pquant_swiglu(const Tensor& x,const Weight& w,Tensor& out,MemoryArena& ws,c
             pquant_swiglu(x,plain,out,ws,stream,allow_a8,allow_a4);
         });
     if (w.pre_rotation_scales && w.shi_three_aux && allow_a4 && x.ne[1] >= 128) {
-        if (w.shi_three_rtx5090)
+        if (w.shi_three_plane)
             return shi4_three_projection(x, w, out, ws, stream, 2);
         return balanced_three_projection(x, w, out, ws, stream, 2);
     }
@@ -1144,7 +1263,7 @@ void pquant_split(const Tensor& x,const Weight& w,std::span<const Tensor> output
     if(w.qtype!=QType::PQ_INT8_CHANNEL_BF16)throw std::invalid_argument("pquant split requires channel INT8");
     if(!packed_balanced(w)&&ws&&x.ne[1]>=1&&(!allow_a8||(x.ne[1]<17&&x.ne[1]!=1)||(w.qtype==QType::PQ_INT8_CHANNEL_BF16&&pquant_prefer_mid_a16(w.n,w.k,x.ne[1])))&&!channel_bf16_gemv_supported(w,x.ne[1]))
         return pquant_a16_split(x,w,outputs,*ws,stream);
-    if(w.rotation_signs && !w.pre_rotation_scales) {
+    if(w.rotation_signs && !w.pre_rotation_scales && !protected_rotation_prefill(w,x.ne[1],allow_a8)) {
         if(!ws)throw std::invalid_argument("H512 split projection requires scratch");
         return rotated_projection(x,w,*ws,stream,[&](const Tensor& input,const Weight& plain){
             pquant_split(input,plain,outputs,ws,stream,allow_a8);

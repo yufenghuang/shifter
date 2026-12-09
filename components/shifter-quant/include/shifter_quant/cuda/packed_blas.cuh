@@ -96,25 +96,67 @@ bool tuned_s8_product(bool use_presets, AcquireLt acquire_lt, PquantOperands p,P
     return true;
 }
 
+// Select only the weight columns referenced by the protected epilogue.
+static __global__ void mark_outlier_columns(PquantA8Outliers outliers, int tokens, unsigned* mask) {
+    const int token = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int slot = threadIdx.x % 32;
+    if (token >= tokens || slot >= outliers.counts[token]) return;
+    const unsigned col = outliers.columns[token * 32 + slot];
+    atomicOr(mask + col / 32, 1u << (col % 32));
+}
+
 // Vectorized 128x128 transpose: sixteen times fewer CTAs than byte32 tiles.
 static __global__ void transpose_s8(const signed char* x,signed char* y,int n,int k) {
- __shared__ unsigned tile[128][33];
- const int tid=threadIdx.x,rb=blockIdx.y*128,cb=blockIdx.x*128;
- for(int i=tid;i<4096;i+=256){const int row=i/32,col=(i%32)*4;tile[row][col/4]=*reinterpret_cast<const unsigned*>(x+std::int64_t(rb+row)*k+cb+col);}
- __syncthreads();
- for(int i=tid;i<4096;i+=256){const int row=i/32,col=(i%32)*4;
-  unsigned value=0;
-  #pragma unroll
-  for(int j=0;j<4;++j)value|=((tile[col+j][row/4]>>((row%4)*8))&255u)<<(j*8);
-  *reinterpret_cast<unsigned*>(y+std::int64_t(cb+row)*n+rb+col)=value;
- }
+    __shared__ unsigned tile[128][32];
+    const int lane = threadIdx.x % 32;
+    const int row_base = blockIdx.y * 128, col_base = blockIdx.x * 128;
+    for (int row = threadIdx.x / 32; row < 128; row += 8) {
+        tile[row][lane ^ (row / 4)] = *reinterpret_cast<const unsigned*>(
+            x + std::int64_t(row_base + row) * k + col_base + 4 * lane);
+    }
+    __syncthreads();
+    for (int row = threadIdx.x / 32; row < 128; row += 8) {
+        const int bank = (row / 4) ^ lane;
+        const unsigned low = __byte_perm(tile[4 * lane][bank], tile[4 * lane + 1][bank],
+                                         0x0040 + (row % 4) * 0x11);
+        const unsigned high = __byte_perm(tile[4 * lane + 2][bank], tile[4 * lane + 3][bank],
+                                          0x0040 + (row % 4) * 0x11);
+        *reinterpret_cast<unsigned*>(y + std::int64_t(col_base + row) * n + row_base + 4 * lane) =
+            __byte_perm(low, high, 0x5410);
+    }
+}
+
+// Most columns have no corrections. Each warp handles a 32-row stripe,
+// walking only the set bits in its mask word.
+static __global__ void gather_columns_s8(const signed char* input, signed char* output,
+                                         const unsigned* mask, int rows, int columns) {
+    unsigned selected = mask[blockIdx.x];
+    const int row = blockIdx.y * blockDim.x + threadIdx.x;
+    while (selected) {
+        const int bit = __ffs(selected)-1;
+        const int col = blockIdx.x * 32 + bit;
+        output[std::int64_t(col)*rows+row] = input[std::int64_t(row)*columns+col];
+        selected &= selected-1;
+    }
 }
 
 inline void begin_s8(cublasHandle_t handle, PquantOperands p, PquantA8Workspace a,
                       cudaStream_t stream) {
     check(cublasSetStream(handle,stream));
     check(cublasSetWorkspace(handle,a.blas_workspace,4*1024*1024));
-    if(a.transposed)transpose_s8<<<dim3(p.k/128,p.rows/128),256,0,stream>>>(
+    if (!a.transposed) return;
+    // The finish kernels read transposed weights only at protected (outlier) columns, so gathering the
+    // marked columns is equivalent to the full transpose and far cheaper for every shape.
+    if (a.blas_workspace && a.outliers.counts && a.shared_input_scales && p.k % 32 == 0 && p.rows % 128 == 0) {
+        auto* mask = static_cast<unsigned*>(a.blas_workspace);
+        if (cudaMemsetAsync(mask, 0, p.k / 8, stream) != cudaSuccess)
+            throw std::runtime_error("could not clear INT8 outlier mask");
+        mark_outlier_columns<<<(p.tokens + 7) / 8, 256, 0, stream>>>(a.outliers, p.tokens, mask);
+        gather_columns_s8<<<dim3(p.k/32,p.rows/128),128,0,stream>>>(
+            reinterpret_cast<const signed char*>(p.codes),a.transposed,mask,p.rows,p.k);
+        return;
+    }
+    transpose_s8<<<dim3(p.k/128,p.rows/128),256,0,stream>>>(
         reinterpret_cast<const signed char*>(p.codes),a.transposed,p.rows,p.k);
 }
 

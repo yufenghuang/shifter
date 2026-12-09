@@ -1,4 +1,5 @@
 target_sources(shifter_native_ops PRIVATE
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/paged_attention.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/relative/relative_attention.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/plain/softmax_attention.cpp"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/causal_cache/causal_softmax_attention.cpp"
@@ -19,5 +20,5 @@ target_sources(shifter_native_ops_non_rdc PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/causal_cache/int8/vector_launch.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/plain/softmax_attention.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/packed/launch.cu"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/packed/${SHIFTER_NATIVE_TARGET}/uniform.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/dense/packed/rtx5090/uniform.cu"
 )

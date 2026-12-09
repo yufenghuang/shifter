@@ -5,7 +5,6 @@ namespace shifter_native::ops::detail {
 // accumulation and the same epilogue. No GPU names or model dimensions.
 // Conservative default, not an autotuning result: small batches consume packed
 // weights directly; large batches amortize transient expansion across GEMM rows.
-// The all-packed prefill candidate regressed in the A6000 v1 smoke receipt.
 // Keep this finite catalog separate from profile/recipe and numerical policy.
 // Small token tiles reuse the existing warp-sliced S8 reduction. Its legal
 // tile widths (8/16/32) avoid padding verification to 32 tokens; the selector

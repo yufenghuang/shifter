@@ -2,6 +2,7 @@
 #pragma once
 
 #include "shifter/recipes/types/cuda/native/core/weight.h"
+#include "shifter/recipes/types/cuda/native/core/device_capabilities.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <cstddef>
@@ -11,7 +12,7 @@ namespace shifter_native {
 struct Tensor;
 class MemoryArena;
 
-enum class SignedProductSchedule { General, CutlassSm8x, Rtx4090, E0M3 };
+enum class SignedProductSchedule { General, CutlassSm8x, WideTiles, E0M3 };
 
 struct SignedProductSlice {
     void* codes;
@@ -28,10 +29,10 @@ bool signed_products_use_a4(const Weight&, int columns);
 bool supports_signed_products(int columns);
 inline constexpr auto signed_product_role = "signed_products";
 inline constexpr auto signed_product_general = "shifter/kernels/cuda/signed-products-general-v1";
-inline constexpr auto signed_product_rtx4090 = "shifter/kernels/cuda/signed-products-rtx4090-v1";
+inline constexpr auto signed_product_wide_tiles = "shifter/kernels/cuda/signed-products-rtx4090-v1";
 inline constexpr auto signed_product_e0m3 = "shifter/kernels/cuda/signed-products-e0m3-v1";
 constexpr SignedProductSchedule signed_product_schedule_for(
-        bool cutlass_available, int capability, std::string_view name, std::string_view requested,
+        bool cutlass_available, int capability, std::string_view requested,
         bool e0m3_built = false) {
     // The patched binary has its own target contract, independent of SKU.
     if (e0m3_built && capability == 120 &&
@@ -41,11 +42,19 @@ constexpr SignedProductSchedule signed_product_schedule_for(
         return SignedProductSchedule::General;
     if (!cutlass_available || capability / 10 != 8 || requested == signed_product_general)
         return SignedProductSchedule::General;
-    if (capability == 89 && name == "NVIDIA GeForce RTX 4090")
-        return SignedProductSchedule::Rtx4090;
+    if (capability == 89)
+        return SignedProductSchedule::WideTiles;
     return SignedProductSchedule::CutlassSm8x;
 }
-SignedProductSchedule select_signed_product_schedule(int capability, std::string_view name, std::string_view requested);
+SignedProductSchedule select_signed_product_schedule(const DeviceCapabilities&, std::string_view requested);
+
+inline bool supports_compact_signed_products(const DeviceCapabilities& device) {
+    return device.capability / 10 == 8;
+}
+
+inline bool supports_canonical_signed_product(const DeviceCapabilities& device) {
+    return device.capability >= 80;
+}
 inline std::uintptr_t signed_product_anchor(const Weight& w) {
     return reinterpret_cast<std::uintptr_t>(w.qhigh);
 }

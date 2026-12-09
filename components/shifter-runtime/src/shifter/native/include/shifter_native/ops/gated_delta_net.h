@@ -12,10 +12,9 @@
 namespace shifter_native::ops {
 
 /**
- * Returns the transient arena capacity required by gated_delta_net for the given geometry. It is
- * zero when the private implementation requires no transient storage. The state/head dimension is
- * fixed at 128; `value_heads` must be at least `qk_heads` and divisible by it. The query covers
- * every T in the inclusive interval and throws for an invalid profile or interval.
+ * Returns an arena capacity for the tuned Dk=Dv=128 implementation. Other head dimensions
+ * use the recurrent implementation with no transient storage. The query covers every T in
+ * the inclusive interval and throws for an invalid head grouping or interval.
  */
 [[nodiscard]] std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t qk_heads,
                                                                    std::int32_t value_heads,
@@ -32,10 +31,10 @@ namespace shifter_native::ops {
  *   S_h         = alpha * S_h + outer(delta, k[:,qh,t])
  *   ideal[:,h,t] = scale * S_h * q[:,qh,t].
  *
- * Shapes/dtypes are contiguous q/k BF16 [128,Hqk,T], v/out BF16 [128,Hv,T], g/beta FP32 [Hv,T],
- * and state FP32 [128,128,Hv], where Hqk>=1, Hv>=Hqk, and Hv%Hqk==0. `scale` is 1/sqrt(128). When
- * `normalize_qk` is true, the Op consumes raw q/k and applies
- * x / sqrt(sum(x^2) + 1e-6) independently to every 128-element row before using it. When false,
+ * Shapes/dtypes are contiguous q/k BF16 [Dk,Hqk,T], v/out BF16 [Dv,Hv,T], g/beta FP32 [Hv,T],
+ * and state FP32 [Dk,Dv,Hv], with positive dimensions and Hv divisible by Hqk.
+ * `scale` must be finite and positive. The tuned Dk=Dv=128 binding requires 1/sqrt(128).
+ * When `normalize_qk` is true, apply x / sqrt(sum(x^2) + 1e-6) to each Q/K vector. When false,
  * q/k are consumed as supplied. The outputs approximate the complete recurrence above from
  * represented inputs. The master state is FP32; output storage is BF16. Scratch capacity is
  * independent of normalize_qk.
@@ -53,7 +52,8 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
 /**
  * Distinct-state form of the same recurrence. `ssm_state_out` receives the final state;
  * `ssm_state_in` and `ssm_state_out` may be disjoint or exactly the same storage. No other
- * arguments may overlap either state.
+ * arguments may overlap either state. A disjoint contiguous output [Dk,Dv,Hv,T]
+ * saves the corresponding state after each token for speculative prefix commits.
  */
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                      const Tensor& beta, float scale, bool normalize_qk, MemoryArena& ws,
@@ -61,10 +61,11 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                      CudaExecutionView execution);
 
 /**
- * One-token update for B independent records. q/k are contiguous BF16 [128,Hqk,1,B],
- * v/out BF16 [128,Hv,1,B], and g/beta FP32 [Hv,1,B]. Source and destination fields are dense
- * FP32 [128,128,Hv] within caller-owned records, selected by device I64 [B] arena-relative byte
- * offsets. B is in [1,8]. Each selected field must be 16-byte aligned and fully inside its arena.
+ * One-token update for B independent records. q/k are contiguous BF16 [Dk,Hqk,1,B],
+ * v/out BF16 [Dv,Hv,1,B], and g/beta FP32 [Hv,1,B]. Source and destination fields are dense
+ * FP32 [Dk,Dv,Hv] within caller-owned records, selected by device I64 [B] arena-relative byte
+ * offsets. B is in [1,32]. Each selected field must be inside its arena and aligned to 16 bytes
+ * for the tuned binding or four bytes for the shape-flexible binding.
  * A row may update in place. Destinations are distinct and do not overwrite other active sources.
  * Input/output tensors do not overlap selected state fields. This form uses no arena allocation.
  */

@@ -34,7 +34,9 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& con
 // (1024, 1024, 3072) over C = 5120, (2048, 2048, 4096) over C = 8192, and
 // (2048, 2048, 6144) over C = 10240; any other profile is
 // rejected. conv_state_in and conv_state_out follow the family rule above: disjoint or exactly the
-// same storage. No destination may overlap another, x, weight, or either state.
+// same storage. For windows of 2..8 tokens, a disjoint [C,3,T] state destination
+// receives the three-tap history after each token. No destination may overlap
+// another, x, weight, or either state.
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                               Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
                               CudaExecutionView execution);

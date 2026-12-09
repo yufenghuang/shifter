@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -50,8 +50,9 @@ class SequenceStatePool:
         return all(callable(getattr(self.resources, name, None))
                    for name in ("snapshot", "restore"))
 
-    def allocate(self):
-        slots = self.resources.reserve(1)
+    def allocate(self, tokens=None):
+        reserve_request = getattr(self.resources, "reserve_request", None)
+        slots = reserve_request(int(tokens)) if tokens is not None and callable(reserve_request) else self.resources.reserve(1)
         if not slots:
             return None
         return int(slots[0])
@@ -81,12 +82,15 @@ class SequenceStatePool:
         if not self.supports_checkpoints:
             raise NotImplementedError("loaded execution does not support state checkpoints")
         payload = self.resources.snapshot(int(slot))
-        frontier = int(payload[1]) if isinstance(payload, tuple) and len(payload) > 1 else position
+        if payload is None:
+            return None
+        frontier = (int(payload[1]) if isinstance(payload, tuple) and len(payload) > 1
+                    else int(getattr(payload, "position", position)))
         if frontier != position:
             raise RuntimeError("checkpoint frontier does not match committed position")
         raw = payload[0] if isinstance(payload, tuple) else payload
         size = (len(raw.encode()) if isinstance(raw, str) else len(raw)
-                if isinstance(raw, (bytes, bytearray, memoryview)) else 0)
+                if isinstance(raw, (bytes, bytearray, memoryview)) else getattr(raw, "size_bytes", 0))
         return CheckpointRef(payload, int(position), int(size))
 
     def restore(self, slot, checkpoint):
@@ -113,6 +117,13 @@ class SequenceStatePool:
         self.resources.release([int(slot)])
 
 
+@dataclass
+class _PrefixBranch:
+    edge: tuple[int, ...] = ()
+    key: tuple | None = None
+    children: dict[int, "_PrefixBranch"] = field(default_factory=dict)
+
+
 class PrefixIndex:
     """Bounded longest-prefix index over recipe-owned opaque checkpoints."""
 
@@ -121,37 +132,150 @@ class PrefixIndex:
             raise ValueError("prefix index capacity must be positive")
         self.max_entries = int(max_entries)
         self._entries = OrderedDict()
+        self._roots = {}
+        self._byte_bounded = set()
+        self._periodic = set()
         self.hits = 0
         self.reused_tokens = 0
         self.evictions = 0
 
     def lookup(self, identity, tokens):
+        return self.match(identity, tokens)[0]
+
+    def match(self, identity, tokens):
+        """Return the usable checkpoint and any later divergence to checkpoint."""
+        tokens = tuple(int(x) for x in tokens)
+        node = self._roots.get(identity)
         best = None
-        key_tokens = tuple(int(x) for x in tokens)
-        for key, checkpoint in self._entries.items():
-            entry_identity, prefix = key
-            if (entry_identity == identity and len(prefix) < len(key_tokens)
-                    and len(prefix) > (len(best[0][1]) if best else 0)
-                    and key_tokens[:len(prefix)] == prefix):
-                best = (key, checkpoint)
+        offset = 0
+        while node and offset < len(tokens):
+            if node.key is not None:
+                best = node.key
+            node = node.children.get(tokens[offset])
+            if node is None:
+                break
+            part = tokens[offset:offset + len(node.edge)]
+            if part != node.edge:
+                for left, right in zip(part, node.edge):
+                    if left != right:
+                        break
+                    offset += 1
+                break
+            offset += len(node.edge)
         if best is None:
-            return None
-        key, checkpoint = best
-        self._entries.move_to_end(key)
+            return None, offset if offset < len(tokens) else 0
+        checkpoint = self._entries[best]
+        self._entries.move_to_end(best)
         self.hits += 1
         self.reused_tokens += checkpoint.position
-        return checkpoint
+        return checkpoint, offset if checkpoint.position < offset < len(tokens) else 0
 
-    def publish(self, identity, tokens, checkpoint):
+    def _insert(self, key):
+        identity, tokens = key
+        node = self._roots.setdefault(identity, _PrefixBranch())
+        remaining = tokens
+        while remaining:
+            first = remaining[0]
+            child = node.children.get(first)
+            if child is None:
+                node.children[first] = _PrefixBranch(remaining, key)
+                return
+            common = 0
+            for left, right in zip(remaining, child.edge):
+                if left != right:
+                    break
+                common += 1
+            if common < len(child.edge):
+                branch = _PrefixBranch(child.edge[:common])
+                child.edge = child.edge[common:]
+                branch.children[child.edge[0]] = child
+                node.children[first] = branch
+                child = branch
+            node = child
+            remaining = remaining[common:]
+        node.key = key
+
+    def _evict(self, key):
+        identity, tokens = key
+        node = self._roots[identity]
+        path = []
+        offset = 0
+        while offset < len(tokens):
+            child = node.children[tokens[offset]]
+            path.append((node, tokens[offset], child))
+            offset += len(child.edge)
+            node = child
+        node.key = None
+        for parent, first, child in reversed(path):
+            if child.key is not None:
+                break
+            if not child.children:
+                del parent.children[first]
+            elif len(child.children) == 1:
+                rest = next(iter(child.children.values()))
+                rest.edge = child.edge + rest.edge
+                parent.children[first] = rest
+        root = self._roots[identity]
+        if root.key is None and not root.children:
+            del self._roots[identity]
+        del self._entries[key]
+        self._periodic.discard(key)
+        self.evictions += 1
+
+    def _bounded_victim(self, identity, latest):
+        keys = [key for key in self._entries if key[0] == identity and key != latest]
+        chain = sorted((key for key in keys if latest[1][:len(key[1])] == key[1]), key=lambda x: len(x[1]))
+        chain_set = set(chain)
+        off_branch = [key for key in keys if key not in chain_set]
+        if off_branch:
+            leaves = [key for key in off_branch
+                      if not any(len(other[1]) > len(key[1]) and other[1][:len(key[1])] == key[1]
+                                 for other in keys)]
+            if leaves:
+                return leaves[0]
+        # Remove densely spaced periodic points first. Savings from a retained point
+        # grow with the gap to the preceding point and diminish with look-back distance.
+        frontier = len(latest[1])
+        candidates = []
+        for index, key in enumerate(chain):
+            if key not in self._periodic or (index == 0 and len(chain) > 1):
+                continue
+            position = len(key[1])
+            previous = len(chain[index - 1][1]) if index else 0
+            following = len(chain[index + 1][1]) if index + 1 < len(chain) else frontier
+            candidates.append((min(position - previous, following - position) / (frontier - position), index, key))
+        if candidates:
+            return min(candidates)[2]
+        return keys[0] if keys else latest
+
+    def publish(self, identity, tokens, checkpoint, max_bytes=None, periodic=False):
+        if max_bytes is not None and checkpoint.size_bytes > max_bytes:
+            return
         key = (identity, tuple(int(x) for x in tokens))
+        if key not in self._entries:
+            self._insert(key)
         self._entries[key] = checkpoint
         self._entries.move_to_end(key)
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
-            self.evictions += 1
+        if periodic:
+            self._periodic.add(key)
+        else:
+            self._periodic.discard(key)
+        if max_bytes is not None and checkpoint.size_bytes:
+            self._byte_bounded.add(identity)
+            retained = sum(entry.size_bytes for k, entry in self._entries.items() if k[0] == identity)
+            while retained > max_bytes:
+                candidate = self._bounded_victim(identity, key)
+                retained -= self._entries[candidate].size_bytes
+                self._evict(candidate)
+        unweighted = [candidate for candidate in self._entries if candidate[0] not in self._byte_bounded]
+        for candidate in unweighted[:max(0, len(unweighted) - self.max_entries)]:
+            self._evict(candidate)
 
     def clear(self):
         self._entries.clear()
+        self._roots.clear()
+        self._byte_bounded.clear()
+        self._periodic.clear()
 
     def statistics(self):
         return {

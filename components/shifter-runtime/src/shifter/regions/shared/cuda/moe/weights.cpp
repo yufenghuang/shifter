@@ -1,7 +1,5 @@
 #include "shifter/native/include/shifter_native/ops/moe.h"
 
-#include <bit>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -13,11 +11,6 @@ std::int32_t dimension(std::uint64_t value) {
     }
     return static_cast<std::int32_t>(value);
 }
-
-QuantLayout matrix_layout(QuantLayout layout) {
-    return layout == QuantLayout::BatchedBlockScaleK16M128x4 ? QuantLayout::BlockScaleK16M128x4
-                                                             : layout;
-}
 } // namespace
 
 void ExpertInputUsage::include(const WeightInput& input) {
@@ -27,25 +20,6 @@ void ExpertInputUsage::include(const WeightInput& input) {
         policy_ = LinearPolicy::A16Only;
     else if (input.policy == LinearPolicy::AllowA8)
         policy_ = LinearPolicy::AllowA8;
-    if (!input.activation_input_divisor) {
-        missing_divisor_ = true;
-        return;
-    }
-    const float value = *input.activation_input_divisor;
-    if (!std::isfinite(value) || value <= 0)
-        throw std::invalid_argument("expert activation divisor must be finite and positive");
-    if (divisor_)
-        unequal_divisors_ |=
-            std::bit_cast<std::uint32_t>(*divisor_) != std::bit_cast<std::uint32_t>(value);
-    else
-        divisor_ = value;
-}
-
-std::optional<float> ExpertInputUsage::activation_divisor(QType format) const {
-    if (format != QType::NVFP4) return std::nullopt;
-    if (allows_a4(policy_) && (!divisor_ || missing_divisor_ || unequal_divisors_))
-        throw std::invalid_argument("NVFP4 expert A4 requires a common activation divisor");
-    return unequal_divisors_ || missing_divisor_ ? std::nullopt : divisor_;
 }
 
 SwiGLUProfile swiglu_profile(const SwiGLUWeights& weights) {
@@ -69,7 +43,7 @@ RoutedSwiGLUProfile routed_swiglu_profile(const WeightBankLayout& gu, const Weig
         throw std::invalid_argument("routed SwiGLU banks have inconsistent geometry or policy");
     }
     return {{dimension(gu.columns), dimension(dn.columns), gu.format, dn.format,
-             matrix_layout(gu.layout), matrix_layout(dn.layout), gate_up_policy, down_policy},
+             gu.layout, dn.layout, gate_up_policy, down_policy},
             dimension(gu.region.count),
             top_k};
 }

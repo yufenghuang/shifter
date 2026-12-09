@@ -6,6 +6,9 @@
 
 namespace shifter_native {
 
+namespace ops { struct PackedExpertSlots; }
+namespace cuda_slots { struct ExpertSlotLayer; }
+
 inline constexpr std::uint64_t kExpertAbsentOffset = UINT64_MAX;
 
 struct ExpertMatrixEntryLayout {
@@ -52,21 +55,16 @@ struct WeightBankLayout {
     QuantLayout layout    = QuantLayout::Contiguous;
     std::uint64_t columns = 0;
     WeightBankPlane codes, high, scales;
-    std::uint64_t divisor_begin  = 0;
-    std::uint64_t divisor_stride = 0;
-    bool has_divisors            = false;
 
     friend bool operator==(const WeightBankLayout&, const WeightBankLayout&) = default;
 };
 
-// Borrows immutable backing and Host divisor metadata from the model.
+// Borrows immutable backing from the model.
 struct WeightBankView {
     const WeightParent* parent = nullptr;
     WeightBankLayout layout;
 
     [[nodiscard]] ConstMemorySpan plane(const WeightBankPlane& plane, std::uint32_t expert) const;
-    // Returns the multiplicative identity when the representation has no matrix divisor.
-    [[nodiscard]] float divisor(std::uint32_t expert) const;
 };
 
 struct ExpertBankSource {
@@ -78,42 +76,40 @@ struct ExpertBankSource {
 };
 
 // Affine planes use base + expert * stride. Indexed planes use base + offsets[expert].
-// Divisors are independently indexed by logical expert; a null plane is absent.
+// A null plane is absent.
 struct ExpertMatrixDeviceView {
     const std::byte* codes    = nullptr;
     const std::byte* high     = nullptr;
     const std::byte* scales   = nullptr;
     std::uint64_t code_stride = 0, high_stride = 0, scale_stride = 0;
     const std::uint64_t* offsets = nullptr;
-    const float* divisors        = nullptr;
-    std::uint64_t divisor_stride = 0;
     // Indexed addresses refer into this backing; the owner retains selected entries through
     // execution.
     ConstMemorySpan indexed_storage;
     QType format = QType::BF16;
     const std::byte* rotation_signs = nullptr; // One shared sign domain across this bank.
     int tile_columns = 0;
+    const ops::PackedExpertSlots* slots = nullptr;
 };
 
 struct ExpertBankDeviceView {
     ExpertMatrixDeviceView gate_up, down;
     std::uint32_t count = 0;
     Device device;
+    const cuda_slots::ExpertSlotLayer* cache = nullptr;
 };
 
 [[nodiscard]] ExpertMatrixEntryLayout plan_expert_matrix(LayoutBuilder&, const WeightBankLayout&);
 [[nodiscard]] ExpertMatrixDeviceView indexed_weight_matrix(const WeightParent&,
                                                            const std::uint64_t* offsets,
-                                                           const float* divisors,
                                                            ConstMemorySpan storage);
 
 [[nodiscard]] WeightBankLayout describe_weight_bank(const WeightGeometry& geometry,
                                                     const WeightBankRegion& region);
 [[nodiscard]] WeightBankView bind_weight_bank(const WeightParent& parent,
                                               const WeightBankLayout& layout);
-[[nodiscard]] Weight matrix_weight(const WeightBankView& bank, std::uint32_t expert,
-                                   float input_divisor = 0.0F);
-// Borrows resident CUDA planes and their original divisor arrays; performs no allocation.
+[[nodiscard]] Weight matrix_weight(const WeightBankView& bank, std::uint32_t expert);
+// Borrows resident CUDA planes; performs no allocation.
 [[nodiscard]] ExpertMatrixDeviceView device_weight_bank(const WeightBankView& bank);
 [[nodiscard]] ExpertBankDeviceView device_expert_bank(const WeightBankView& gate_up,
                                                       const WeightBankView& down);

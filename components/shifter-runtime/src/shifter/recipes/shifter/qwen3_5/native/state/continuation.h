@@ -11,7 +11,6 @@ struct ContinuationMetadata {
     std::int32_t rope_delta               = 0;
     std::uint32_t text_kv_valid           = 0;
     std::uint32_t backend_kv_valid        = 0;
-    std::uint32_t dflash_context_frontier = 0;
     bool tail_hidden_valid                = false;
 };
 

@@ -2,7 +2,7 @@
 #include "shifter/kernels/cuda/linear/pquant/a16_sliced.cuh"
 #include "shifter/kernels/cuda/common/quant/channel_bf16.cuh"
 #include "shifter/kernels/cuda/linear/pquant/g16_small_bf16.cuh"
-#include "shifter/kernels/cuda/linear/kernels/rowsplit/rowsplit_mma.cuh"
+#include "shifter/kernels/cuda/linear/common/gemm_config.cuh"
 namespace shifter_native::ops::detail {
 // NInfer grouped projection schedule, adapted to exact G16 integer decoding.
 // Prepared CI-scaled BF16 activations and all scratch remain caller-owned.
@@ -139,7 +139,7 @@ template<int T,int W=8>
 __global__ __launch_bounds__(W*32,1) void g16_pair_sliced_mma(const __grid_constant__ G16PairGemv v,const __nv_bfloat16* input){
  int block=blockIdx.x,projection=0;for(int i=0;i<3;++i){if(block<v.blocks[projection])break;block-=v.blocks[projection];++projection;}
  auto p=v.p[projection];p.x=input+std::int64_t(v.input_offset[projection]+v.ds[projection].index(block*16))*p.tokens*p.k;
- using S=Fp8A16SlicedKMmaSchedule<W,T,1>;
+ using S=A16SlicedKMmaSchedule<W,T,1>;
  if(projection<2)pquant_a16_sliced_body<false,S,LinearBf16StridedOutput,LinearIdentityEpilogue,PquantIdentityRows,4>(p,v.output[projection],{},PquantIdentityRows{},0,block);
  else pquant_a16_sliced_body<false,S,LinearBf16StridedOutput,LinearIdentityEpilogue,PquantIdentityRows,5>(p,v.output[projection],{},PquantIdentityRows{},0,block);
 }

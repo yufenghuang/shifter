@@ -1,5 +1,6 @@
 #pragma once
 #include "shifter/native/include/shifter_native/ops/linear.h"
+#include <functional>
 #include <span>
 
 namespace shifter_native::ops::detail {
@@ -25,6 +26,8 @@ inline constexpr int kPackedBalancedDenseMinTokens = 128;
 void prepare_a1s1_tiled_weight(Weight&, void* scratch, std::size_t scratch_bytes, cudaStream_t);
 std::size_t pquant_capacity(QType type, int rows, int k, int first, int last, bool allow_a4=false);
 bool try_flat_h512_a8(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t);
+// Apply the weight's signed H512 transform into caller-owned BF16 storage.
+void rotate_pquant_bf16_input(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void pquant_linear(const Tensor&, const Weight&, Tensor&, MemoryArena*, cudaStream_t, bool allow_a8=false, bool allow_a4=false);
 void pquant_add(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t, bool allow_a8=false, bool allow_a4=false);
 void pquant_swiglu(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t, bool allow_a8=false, bool allow_a4=false);
@@ -34,4 +37,11 @@ std::size_t pquant_pair_capacity(int first_rows,int second_rows,int k,int first,
 std::size_t pquant_pair_repack_capacity(QType type, int rows, int columns, int first, int last);
 void pquant_pair_split(const Tensor&,const Weight&,const Weight&,std::span<const Tensor>,MemoryArena&,cudaStream_t,LinearPolicy first_policy=LinearPolicy::A16Only,LinearPolicy second_policy=LinearPolicy::A16Only);
 void pquant_embedding(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+// Whether INT8 activation outliers are protected (selects a different A8 contraction).
+bool pquant_int8_outlier_protection();
+// Down projection of a SQ8 H512 bank whose per-token INT8 activations and scales are produced by a fused kernel
+// (`prepare` receives their storage). The epilogue applies the hyperconnection's scale-and-SiLU: with
+// a = bf16(bf16(dot) * 0.25), the stored value is bf16(a * sigmoid(a)).
+void hc_down_a8(const Weight& w, int tokens, MemoryArena& workspace, Tensor& out, cudaStream_t stream,
+                const std::function<void(std::int8_t* codes, float* scales)>& prepare);
 } // namespace shifter_native::ops::detail

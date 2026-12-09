@@ -319,14 +319,12 @@ inline void channel_group_products_tiled(const Tensor& x,const RoutedSwiGLUProfi
  CUDA_CHECK(cudaGetLastError());
 }
 inline void channel_group_products(const Tensor& x,const RoutedSwiGLUProfile& p,const CudaSwiGLUExperts& e,const ExpertStorage& s,CudaExecutionView v) {
-    constexpr std::string_view architecture = SHIFTER_NATIVE_COMPILED_ARCHITECTURE;
-    constexpr bool sm86 = architecture == "86" || architecture == "86-real";
     const bool appended = p.ffn.gate_up_type == QType::PQ_INT4_G8_A1S1_BF16 &&
         (p.ffn.down_type == QType::PQ_INT5_G8_A1S1_BF16 ||
          p.ffn.down_type == QType::PQ_INT6_G8_A1S1_BF16);
     if (channel_group_columns(x.ne[1]) == 32) {
-        if constexpr (sm86) {
-            if (x.ne[1] <= 32 && appended) {
+        if constexpr (SHIFTER_NATIVE_HAS_SM8X_TARGET) {
+            if (x.ne[1] <= 32 && appended && v.capabilities().capability == 86) {
                 channel_group_products_tiled<32, true, false, true>(x, p, e, s, v);
                 return;
             }

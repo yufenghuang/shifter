@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,6 +66,9 @@ def _execution_error(error):
         return _error(503, str(error), "server_draining")
     if isinstance(error, RuntimeError) and str(error) == "server is closed":
         return _error(503, str(error), "model_unavailable")
+    if os.environ.get("SHIFTER_DEBUG_ERRORS"):
+        import traceback
+        traceback.print_exception(error)
     return _error(500, "inference execution failed", "execution_error")
 
 

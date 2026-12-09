@@ -13,12 +13,10 @@ enum class KvCacheVectorFormat : std::uint8_t {
     BFloat16,
     Float16,
     Int8Group64F16,
-    Fp8E4m3fnGroup128Ue8m0,
-    Nvfp4Group16Ue4m3,
-    Int8VectorF16,
+    Int8VectorF16 = 5,
 };
 
-enum class KvCacheScaleFormat : std::uint8_t { None, Float16, Ue8m0, Ue4m3 };
+enum class KvCacheScaleFormat : std::uint8_t { None, Float16 };
 
 struct KvCacheFormatInfo {
     int value_bits;
@@ -27,7 +25,7 @@ struct KvCacheFormatInfo {
     bool per_vector = false; // One scale for the complete vector, independent of its width.
 
     [[nodiscard]] constexpr int scale_bytes() const noexcept {
-        return scale == KvCacheScaleFormat::None ? 0 : scale == KvCacheScaleFormat::Float16 ? 2 : 1;
+        return scale == KvCacheScaleFormat::None ? 0 : 2;
     }
 };
 
@@ -36,12 +34,7 @@ struct KvCacheFormatInfo {
 // with zero codes when the represented s is zero.
 // INT8 vector uses the same scalar codec over the complete vector. The
 // int8-hadamard consuming attention Op rotates Q/K/V and restores output coordinates.
-// FP8: a=max(abs(x)); e=max(-127,ceil(log2(a/448))); s=2^e; scale=e+127;
-// codes=E4M3FN_RNE_SATFINITE(x/s). A zero group stores scale=127 and zero codes.
-// UE8M0 byte b in [0,254] represents 2^(b-127); 255 is not emitted.
-// NVFP4: s=UE4M3_RNE_SATFINITE(clamp(a/6,2^-9,448)); codes=E2M1_RNE_SATFINITE(x/s).
-// A zero group stores zero scale/codes. The lower feature occupies the low nibble;
-// there is no matrix-level divisor. Writers consume finite FP32 codec inputs.
+// Writers consume finite FP32 codec inputs.
 [[nodiscard]] constexpr KvCacheFormatInfo kv_cache_format_info(KvCacheVectorFormat format) {
     switch (format) {
     case KvCacheVectorFormat::BFloat16:
@@ -52,10 +45,6 @@ struct KvCacheFormatInfo {
         return {8, 0, KvCacheScaleFormat::Float16, true};
     case KvCacheVectorFormat::Int8Group64F16:
         return {8, 64, KvCacheScaleFormat::Float16};
-    case KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0:
-        return {8, 128, KvCacheScaleFormat::Ue8m0};
-    case KvCacheVectorFormat::Nvfp4Group16Ue4m3:
-        return {4, 16, KvCacheScaleFormat::Ue4m3};
     }
     throw std::invalid_argument("unknown KV-cache vector format");
 }
@@ -64,10 +53,7 @@ struct KvCacheFormatInfo {
 enum class KvCacheStorage : std::uint8_t {
     BFloat16               = 0,
     Int8Group64            = 1,
-    Fp8E4m3fnGroup128Ue8m0 = 2,
-    Nvfp4Group16           = 3,
-    Fp8KeyNvfp4Value       = 4,
-    Int8HadamardVector      = 5,
+    Int8HadamardVector     = 5,
 };
 
 struct KvCacheProfileInfo {
@@ -85,20 +71,13 @@ struct KvCacheProfileInfo {
         return {F::Int8VectorF16, F::Int8VectorF16, "int8-hadamard"};
     case KvCacheStorage::Int8Group64:
         return {F::Int8Group64F16, F::Int8Group64F16, "int8"};
-    case KvCacheStorage::Fp8E4m3fnGroup128Ue8m0:
-        return {F::Fp8E4m3fnGroup128Ue8m0, F::Fp8E4m3fnGroup128Ue8m0, "fp8"};
-    case KvCacheStorage::Nvfp4Group16:
-        return {F::Nvfp4Group16Ue4m3, F::Nvfp4Group16Ue4m3, "nvfp4"};
-    case KvCacheStorage::Fp8KeyNvfp4Value:
-        return {F::Fp8E4m3fnGroup128Ue8m0, F::Nvfp4Group16Ue4m3, "k8v4"};
     }
     throw std::invalid_argument("unknown KV-cache storage profile");
 }
 
 [[nodiscard]] constexpr KvCacheStorage kv_cache_storage_from_option(std::string_view option) {
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
-                         KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
-                         KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Int8HadamardVector})
+                         KvCacheStorage::Int8HadamardVector})
         if (option == kv_cache_profile_info(storage).name) return storage;
     throw std::invalid_argument("unknown KV-cache storage option");
 }

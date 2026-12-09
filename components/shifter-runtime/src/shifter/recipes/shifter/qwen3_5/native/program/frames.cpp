@@ -35,8 +35,7 @@ void validate(const FrameSpec& spec) {
     if ((spec.backend == SpeculativeBackend::None && spec.draft_window != 0) ||
         (spec.backend == SpeculativeBackend::Mtp &&
          (spec.draft_window == 0 || spec.draft_window > 5)) ||
-        (is_masked_draft_backend(spec.backend) &&
-         (spec.draft_window == 0 || spec.draft_window > 15))) {
+        (spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp)) {
         throw std::invalid_argument("Qwen3.5 frame draft extent does not match its backend");
     }
     if (spec.causal_scoring &&
@@ -102,22 +101,6 @@ FrameLayout plan_frames(LayoutBuilder& builder, const FrameSpec& spec) {
         mtp.history_rope_positions =
             add(builder, DType::I32, {inputs, 3}, "MTP history rope positions");
     }
-    if (is_masked_draft_backend(spec.backend)) {
-        auto& draft        = out.dflash.emplace();
-        draft.proposal_ids = add(builder, DType::I32, {width, batch}, "DFlash proposal ids");
-        draft.proposal_positions =
-            add(builder, DType::I32, {width, batch}, "DFlash proposal positions");
-        draft.append_positions =
-            add(builder, DType::I32, {width, batch}, "DFlash context append positions");
-        draft.append_counts = add(builder, DType::I32, {batch}, "DFlash context append counts");
-        draft.drafts        = add(builder, DType::I32, {width - 1, batch}, "DFlash current drafts");
-        if (spec.backend == SpeculativeBackend::DFlash2) {
-            draft.candidate_ids =
-                add(builder, DType::I32, {16, width - 1, batch}, "DFlash2 proposal candidates");
-            draft.proposal_q =
-                add(builder, DType::FP32, {16, width - 1, batch}, "DFlash2 proposal probabilities");
-        }
-    }
 
     LayoutBuilder host;
     out.host.ingress         = host.add(sizeof(FrameIngress), kAlignment, "Host execution ingress");
@@ -174,15 +157,6 @@ MtpStepView MtpFrame::step_view(std::int32_t step, std::int32_t batch) const {
             .rope_positions =
                 step_rope_positions.slice(1, step, 1).slice(0, 0, 3 * batch).view({batch, 3}),
             .valid_columns = view(step_valid_columns)};
-}
-
-DFlashFrame::DFlashFrame(MemorySpan backing, const DFlashFrameLayout& layout)
-    : proposal_ids(layout.proposal_ids.bind(backing)),
-      proposal_positions(layout.proposal_positions.bind(backing)),
-      append_positions(layout.append_positions.bind(backing)),
-      append_counts(layout.append_counts.bind(backing)), drafts(layout.drafts.bind(backing)) {
-    if (layout.candidate_ids) candidate_ids = layout.candidate_ids->bind(backing);
-    if (layout.proposal_q) proposal_q = layout.proposal_q->bind(backing);
 }
 
 ExecutionFrame::ExecutionFrame(MemorySpan backing, const FrameLayout& layout)
@@ -245,7 +219,6 @@ ExecutionFrame::ExecutionFrame(MemorySpan backing, const FrameLayout& layout)
     if (layout.score_targets) score_targets = layout.score_targets->bind(backing);
     if (layout.score_logprobs) score_logprobs = layout.score_logprobs->bind(backing);
     if (layout.mtp) mtp.emplace(backing, *layout.mtp);
-    if (layout.dflash) dflash.emplace(backing, *layout.dflash);
 
     const auto host      = host_storage.span();
     host_ingress         = static_cast<FrameIngress*>(layout.host.ingress.bind(host).data);

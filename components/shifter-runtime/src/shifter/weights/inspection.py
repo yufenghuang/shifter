@@ -72,6 +72,16 @@ def _weight_components(meta):
 
 def inspect_artifact(path):
     path=Path(path).expanduser().resolve(strict=True)
+    if not path.is_file():
+        raise ValueError("expected a Shifter GGUF file")
+    if _artifact_schema(path, key="shifter.profile") == "qwen4exp-mapped-sq":
+        from .adapters.ggml_qwen4 import PROFILE as qwen4_profile, reader_for as qwen4_reader
+
+        reader = qwen4_reader(path)
+        name = reader.kv.get("general.name", path.stem)
+        return Artifact(path, "qwen4_moe", False, {"default": None},
+                        {"artifact_format": qwen4_profile, "name": name, "serving_name": name,
+                         "config": reader.config})
     with_reader=reader_for(path)
     try:
         m=with_reader.meta

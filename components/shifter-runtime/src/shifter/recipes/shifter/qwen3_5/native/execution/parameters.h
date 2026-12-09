@@ -2,8 +2,10 @@
 
 #include "shifter/recipes/shared/native/common/qwen/vision/parameters.h"
 
+#include "shifter/recipes/shifter/qwen3_5/native/execution/profile.h"
 #include "shifter/regions/shared/cuda/dense_mlp.h"
 #include "shifter/regions/shared/cuda/moe_execution.h"
+#include "shifter/regions/shifter/qwen3_5/cuda/operands.h"
 #include "shifter/recipes/shifter/qwen3_5/native/model.h"
 #include "shifter/native/include/shifter_native/ops/weight_input.h"
 
@@ -28,20 +30,9 @@ using LinearParameters = ops::SingleProjectionWeight;
 
 using FfnParameters = std::variant<DenseParameters, moe::Parameters>;
 
-struct AttentionParameters {
-    ops::ProjectionWeights projection;
-    std::array<std::int32_t, 4> projection_rows;
-    Tensor query_norm, key_norm;
-    LinearParameters output;
-};
-
-struct GdnParameters {
-    ops::ProjectionWeights projection;
-    std::array<std::int32_t, 2> projection_rows;
-    ops::ProjectionWeights control;
-    Tensor a_log, dt_bias, convolution, norm;
-    LinearParameters output;
-};
+[[nodiscard]] inline RopeOperands rope_operands(const RopeConfig& config) {
+    return {dimension(config.rotary_dim), config.rope_theta, config.pair_axes};
+}
 
 struct BlockParameters {
     Tensor input_norm, post_attention_norm;
@@ -75,33 +66,6 @@ struct MtpParameters {
     LinearParameters output_head;
 };
 
-struct DynamicConvParameters {
-    Tensor base_kernel;
-    LinearParameters kernel_projection;
-};
-
-struct DraftBlockParameters {
-    Tensor input_norm, post_attention_norm;
-    LinearParameters query_key_value, context_key, context_value;
-    Tensor query_norm, key_norm;
-    LinearParameters output;
-    DenseParameters mlp;
-    std::optional<DynamicConvParameters> attention_conv, mlp_conv;
-};
-
-struct SelectorParameters {
-    LinearParameters hidden_projection;
-    Tensor predecessor_codebook, successor_codebook;
-};
-
-struct DraftParameters {
-    LinearParameters feature_projection;
-    Tensor context_norm, final_norm;
-    std::vector<DraftBlockParameters> layers;
-    std::optional<SelectorParameters> selector;
-    LinearParameters output_head;
-};
-
 struct ProposalParameters {
     LinearParameters head;
     std::optional<Tensor> token_ids;
@@ -125,7 +89,6 @@ public:
     TextParameters text;
     std::optional<MtpParameters> mtp;
     std::optional<qwen::VisionParameters> vision;
-    std::optional<DraftParameters> draft;
     std::optional<ProposalParameters> proposal;
 };
 

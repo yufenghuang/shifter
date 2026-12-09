@@ -44,10 +44,9 @@ void gdn_input_proj_conv_update(const Tensor& x, const ProjectionWeights& weight
  * Logical shapes / supported domain:
  *   H=input rows, Q=query/key rows (2048 unless stated), V=value/z rows, C=2*Q+V.
  *   Single Q8-G32/FP16 weights use [12288,2048] (V=4096), [16384,2560] (V=6144), or
- *   on DGX Spark [8192,2560] (Q=1024,V=3072). FP8 row-scale and NVFP4 block-scale
- *   weights use [16384,5120] (V=6144). Paired Q4-G64/FP16 [4096,5120] and Q5-G64/FP16
- *   [12288,5120] use V=6144. The logical row order is [q,k,v,z]. Q8 and paired weights
- *   use A16. Single-parent LinearPolicy permits A8 for FP8 or A4 for NVFP4.
+ *   on DGX Spark [8192,2560] (Q=1024,V=3072). Paired Q4-G64/FP16 [4096,5120] and
+ *   Q5-G64/FP16 [12288,5120] use V=6144. The logical row order is [q,k,v,z]. Q8 and paired
+ *   weights use A16.
  *
  *   x BF16 [H,T,B], conv_weight BF16 [C,4], query/key BF16 [Q,T,B], value/z BF16 [V,T,B].
  *   Source is a BF16 [C,3] field in each record, selected by device I64 [B] byte offsets.

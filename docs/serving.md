@@ -1,12 +1,109 @@
 # Serve a model
 
+## Qwen4 artifacts and memory
+
+Serve Qwen4-35B-A3B from the [Shifter GGUF repository](https://huggingface.co/hif1000/qwen4-35b-a3b-gguf) or a local GGUF file. The repository provides `SQ2_K_XL`, `SQ3_K_XL`, and `SQ4_K_S`. Select a variant by appending its name to the repository ID:
+
+```sh
+shifter serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL \
+  --ram-limit-gib 24 --engram-backing file
+```
+
+On first launch, Shifter downloads the selected GGUF and prepares it for the GPU. Context size, concurrency, and memory settings affect placement and memory use. Leave room for the OS and other applications.
+
+For a smaller VRAM budget, the following profile uses a local GGUF with RAM-backed routed experts, file-backed Engram, and automatic sparse KV placement.
+
+```yaml
+model: ./models/Qwen4-35B-A3B-SQ4_K_S.gguf
+context_size: 8192
+speculative:
+  method: mtp
+  max_tokens: 3
+memory:
+  vram_limit_gib: 12
+  ram_limit_gib: 64
+  backing:
+    experts: ram
+    kv: auto
+    engram: file
+```
+
+Use `shifter serve --profile profile.yaml`. The direct CLI equivalents include
+`--vram-limit-gib`, `--ram-limit-gib`, `--experts-backing`, `--kv-backing`,
+`--engram-backing` and `--mtp-experts-backing`. Enable `memory.ssd_offload` or
+`--ssd-offload` when using explicit file-backed experts. The recipe resolves
+each permitted backing to its execution mechanism. The model endpoint reports
+the selected backing, memory usage and allocation budget in `pquant.placement`,
+and the prepared bindings in `pquant.bindings`. For Qwen4, the prepared
+record maps each weight bank to a reusable projection schedule and includes
+the selected region preparations. Its width bands are in activation columns.
+Dispatch can still depend on the live batch shape and tensor strides. Native
+placement diagnostics use the startup report and the server logger. Use
+`--log-level debug` for more detailed diagnostics. Kernel schedules and cache
+tuning are selected automatically; normal serving does not require development
+overrides.
+
+| Backing key | Accepted values |
+| --- | --- |
+| `experts` | `auto`, `device`, `ram`, `file` |
+| `kv` | `auto`, `device`, `ram` |
+| `engram` | `auto`, `ram`, `file` |
+| `mtp_experts` | `auto`, `device`, `ram` |
+
+Qwen3.5 MoE supports RAM-backed routed experts. Dense Qwen3.5 has no routed
+expert tier. Unsupported explicit backing hints fail during preparation.
+
+### Portable validation
+
+The single-profile option `--export-profile replay.json` writes launch inputs
+and the prepared binding expectations. Launch with `--profile replay.json`
+to verify that the settings resolve to the same bindings. Supply a new file
+path for each export. Server authentication settings are excluded.
+
+Build the portable CUDA targets described in [installation](install.md).
+Set `dev_overrides.capability_ceiling` to `86` or `89` to lower the
+dispatch capability on newer hardware. Use the release tool to check the
+resolved configuration, token hashes and, when requested, teacher-forced NLL.
+
+```sh
+python tools/release_check.py --build /path/to/portable/build --models ./models \
+  --case quant-SQ4_K_S --tokens 32 --capability-ceiling 86 --output ./results-sm86
+```
+
+Production device eligibility belongs in kernels and regions. Keep the
+recipe's phases and arithmetic contracts independent of the GPU model.
+
+## Matched RTX 5090 checks
+
+These release checks used a 115-token prompt, 64 generated tokens, fixed
+MTP3 depth, and an identically warmed server within each pair. The rates
+include prefill and generation. The release allows up to a 5% slowdown and
+accepts throughput gains.
+
+| Quant | Reference P0 (tok/s) | Release candidate (tok/s) | Token hash |
+| --- | ---: | ---: | --- |
+| SQ2_K_L | 251.6 | 256.6 | Match |
+| SQ3_K_L | 234.5 | 226.0 | Match |
+| SQ4_K_S | 178.8 | 175.5 | Match |
+| SQ4_K_L | 225.8 | 224.2 | Match |
+| SQ5_K_L | 190.6 | 221.4 | Match |
+| SQ6_K_L | — | 212.4 | — |
+| SQ8 | 98.3 | 98.9 | Match |
+
+SQ2_K_L used a 64-token warm-up. The other rows used eight warm-up tokens.
+SQ3_K_L and SQ8 use archived P0 rates. For SQ5_K_L, the archived P0 rate
+was 224.8 tok/s. The fresh pair and archived result both pass the throughput
+floor. P0 could not serve SQ6_K_L under the fixture, so only the candidate
+has a recorded rate.
+
+
 ## Quick start
 
-Start with our [first request in the README](../README.md#quickstart). Choose
+Start with our [first request in the README](../README.md#quick-start). Choose
 either command below to launch a server.
 
 ```sh
-shifter serve hif1000/Qwen3.8-27B-SQ4-GGUF
+shifter serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL --ram-limit-gib 24 --engram-backing file
 shifter serve -m ./models/model.gguf --context-size 8192 --parallel 2
 ```
 
@@ -46,11 +143,12 @@ timings for end-to-end latency.
 
 ## Model files and storage
 
-Use Shifter to run these GGUF checkpoints. They contain SQ and SHI tensor
+Use Shifter to run these GGUF checkpoints. They contain SQ, SHI, and SIQ tensor
 formats that require a compatible reader.
 
 | Model | Hugging Face repository |
 | --- | --- |
+| Qwen4-35B-A3B SQ2_K_XL, SQ3_K_XL, SQ4_K_S | [hif1000/qwen4-35b-a3b-gguf](https://huggingface.co/hif1000/qwen4-35b-a3b-gguf) |
 | Qwen3.8-27B SQ2 | [hif1000/Qwen3.8-27B-SQ2-GGUF](https://huggingface.co/hif1000/Qwen3.8-27B-SQ2-GGUF) |
 | Qwen3.8-27B SHI2 | [hif1000/Qwen3.8-27B-SHI2-GGUF](https://huggingface.co/hif1000/Qwen3.8-27B-SHI2-GGUF) |
 | Qwen3.8-27B SQ4 | [hif1000/Qwen3.8-27B-SQ4-GGUF](https://huggingface.co/hif1000/Qwen3.8-27B-SQ4-GGUF) |
@@ -58,22 +156,52 @@ formats that require a compatible reader.
 | Qwen3.8-27B SQ8 | [hif1000/Qwen3.8-27B-SQ8-GGUF](https://huggingface.co/hif1000/Qwen3.8-27B-SQ8-GGUF) |
 | Qwen3.6-35B-A3B SQ4 | [hif1000/Qwen3.6-35B-A3B-SQ4-GGUF](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) |
 
-For a direct launch, pass a repository ID that resolves to exactly one GGUF. We
-pin the Hub revision before downloading the file into your Hugging Face cache.
-By default, we use your exact model argument as the API model ID.
-For example, `hif1000/Qwen3.8-27B-SQ4-GGUF` and `./models/model.gguf` are valid
-IDs for their respective launches. Use `--served-model-name my-model` to choose
-an ID independently of the source.
+For a direct launch, pass a repository ID that resolves to one GGUF. For a
+repository containing multiple GGUFs, append `:QUANT`, such as
+`hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL`. Shifter pins the Hub revision before
+downloading the selected file into your Hugging Face cache. The exact model
+argument is the default API model ID; use `--served-model-name my-model` to
+choose a different ID.
 
-Use a local path to serve a specific file, including files from repositories
-with multiple GGUFs. Prefix a relative path with `./` if it looks like a
-repository ID. YAML and JSON profiles take local paths.
+You can also serve a specific local GGUF. Prefix a relative path with `./` if it
+looks like a repository ID. YAML and JSON profiles take local paths.
 
 | Storage | Option | Behavior |
 |---|---|---|
 | Downloaded checkpoints | `HF_HOME` or `HF_HUB_CACHE` | Select the Hugging Face cache location. The Hub manages downloaded snapshots. |
 | Temporary preparation | `TMPDIR` | Choose temporary scratch before launching. The default serving path prepares weights for the running process. |
 | Persistent prepared weights | `--prepared-cache --cache-dir PATH` | Save or reuse a compatible cache. If enabled without a directory, the default is `~/.cache/shifter-runtime`. This is separate from the downloaded GGUF. |
+
+## Qwen4 memory limits
+
+Set these fields in the serving profile's `memory` mapping.
+
+| Field | Default | Behavior |
+|---|---|---|
+| `vram_limit_gib` | Available VRAM on the assigned GPU | Cap engine-managed GPU allocations in GiB. Profiles on the same GPU must use the same explicit cap. |
+| `ram_limit_gib` | Unset | Allow host-resident model weights and KV within this cap. The engine also leaves system memory headroom. |
+| `ssd_offload` | `false` | Allow the engine to read cold weights from the prepared model files. Required pinned staging counts against a supplied RAM cap. |
+
+The engine first tries to keep routed experts resident. If they exceed the
+GPU budget, it selects adaptive expert slots backed by RAM when the host
+budget can hold the experts. With SSD offload enabled, it can use file-backed
+slots and file-backed Engram. An artifact with a large Engram table needs
+either enough authorized RAM for that table or permission to read it from
+disk. Startup prints the selected placements and allocation totals.
+
+For example, this profile allows file-backed weights under an 8 GiB GPU cap.
+
+```yaml
+model: ./models/Qwen4-35B-A3B-SQ3_K_XL.gguf
+memory:
+  vram_limit_gib: 8
+  ssd_offload: true
+```
+
+There is no serving scratch file for SSD offload. The filesystem page cache
+is managed by the OS and sits outside the engine-managed host cap. Existing
+profiles that explicitly select a RAM or file placement continue to authorize
+that placement. Add a RAM cap to bound legacy host offload settings.
 
 ## Scheduling, KV, and MTP
 
@@ -84,8 +212,8 @@ repository ID. YAML and JSON profiles take local paths.
 | `--no-chunked-prefill` | Require each prompt to fit one scheduler step. A larger prompt fails; omit an explicit chunk size when using this switch. |
 | `--kv-cache-dtype auto\|int8-protected\|int8\|bf16\|bfloat16` | Default `auto` uses `int8-protected`. Both INT8 modes use the same full-head rotated KV cache. Explicitly setting rotation to `none` with `auto` selects BF16. |
 | `--kv-cache-rotation none\|qk\|v\|qkv` | Native CUDA uses full-head `qkv` rotation for INT8 and `none` for BF16. The default follows the selected precision. |
-| `--speculative mtp\|none` | Default `mtp`. If the GGUF has no NextN draft block, Shifter warns at startup and uses standard decode. Use `none` to disable MTP explicitly. |
-| `--speculative-tokens N` | MTP draft depth from 1 to 5; default 3. |
+| `--speculative mtp\|none`, `--spec-type draft-mtp\|none` | Default `mtp`. If the GGUF has no NextN draft block, Shifter warns at startup and uses standard decode. Use `none` to disable MTP explicitly. |
+| `--speculative-tokens N`, `--spec-draft-n-max N` | Maximum MTP draft depth from 1 to 5; default 3. |
 | `--mtp-draft-head HEAD` | `auto` uses the checkpoint's declaration when present and otherwise reuses the language-model head. `full` always reuses that head. A compatible `SQx-GyAmSn` or `INTx-Hy` selects a generated proposal head. The unqualified integer format uses H512. |
 | `--mtp-draft-arithmetic int8\|bf16` | Arithmetic for a generated proposal head, default `int8`. Applies only when the recipe generates a proposal head. |
 | `--recipe ID` | Default `auto` selects a compatible bundled recipe. Use `shifter recipes list --model PATH` to see candidates. |
