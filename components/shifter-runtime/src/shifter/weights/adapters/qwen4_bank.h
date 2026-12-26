@@ -119,7 +119,7 @@ struct BankDescriptor {
     std::map<std::string, Field, std::less<>> fields;
     ops::PackedRowEncoding encoding{};
     int width = 0, rows = 0;
-    bool packed = false, grouped = false, host_resident = false;
+    bool packed = false, grouped = false, host_resident = false, sq9 = false;
 };
 
 inline DType dtype(const std::string& name) {
@@ -156,7 +156,20 @@ inline BankDescriptor describe_bank(const Json& description) {
     }
     bank.packed = !bank.fields.contains("weight");
     bank.grouped = bank.fields.contains("r");
-    if (bank.packed) {
+    bank.sq9 = bank.packed && description.at("codec") == "SQ9";
+    if (bank.sq9) {
+        const auto valid = [&](std::string_view name, DType type, const std::vector<int>& shape) {
+            const auto field = bank.fields.find(name);
+            return field != bank.fields.end() && field->second.dtype == type && field->second.shape == shape;
+        };
+        const bool rotated = bank.fields.contains("signs");
+        if (bank.host_resident || bank.shape.size() != 2 || bank.width % 32 ||
+            bank.width / 8 > std::numeric_limits<int>::max() / 9 || bank.fields.size() != (rotated ? 3 : 2) ||
+            !valid("q", DType::U8, {bank.rows, bank.width / 8 * 9}) ||
+            !valid("co", DType::BF16, {bank.rows}) ||
+            (rotated && (bank.width % 512 || !valid("signs", DType::I8, {bank.width}))))
+            throw std::invalid_argument("invalid Qwen4 SQ9 projection operands");
+    } else if (bank.packed) {
         bank.encoding = packed_weights::packed_row_encoding(description.at("codec").get<std::string>());
         packed_weights::validate_rows(bank.encoding,bank.rows,bank.width,bank.fields.contains("signs"),
             [&](std::string_view name,DType type,std::vector<int> shape) {

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <condition_variable>
 #include <deque>
@@ -29,10 +30,89 @@ bool file_expert_field(std::string_view name, std::size_t bytes) {
     return (name == "q" || name == "r" || name == "fields") && bytes >= TieredBuffer::kChunk;
 }
 
+std::uint16_t bf16(float value) {
+    auto word = std::bit_cast<std::uint32_t>(value);
+    return std::uint16_t((word + 0x7fffU + ((word >> 16) & 1U)) >> 16);
+}
+
+// SQ9 uses signed 9-bit disk operands and enters the existing BF16
+// projection path after one load-time expansion in native source order.
+Bank load_sq9(const io::ReadOnlyFile& input, const qwen4_artifact::BankDescriptor& view, Device device) {
+    Bank bank;
+    bank.shape = view.shape;
+    bank.width = view.width;
+    bank.rows = view.rows;
+    const auto& codes = view.fields.at("q");
+    const auto& scales = view.fields.at("co");
+    const auto row_bytes = codes.row_bytes;
+    std::vector<std::int8_t> signs;
+    if (const auto field = view.fields.find("signs"); field != view.fields.end()) {
+        signs.resize(view.width);
+        field->second.read(input, 0, std::as_writable_bytes(std::span(signs)));
+    }
+
+    BankField weight;
+    weight.shape = view.shape;
+    weight.dtype = DType::BF16;
+    weight.gpu = DeviceBuffer(device, std::size_t(view.rows) * view.width * sizeof(std::uint16_t));
+    constexpr int batch_rows = 128;
+    constexpr int rotation_width = 512;
+    const float normalize = 1.0f / std::sqrt(float(rotation_width));
+    std::vector<std::uint8_t> packed(batch_rows * row_bytes);
+    std::array<std::uint16_t, batch_rows> co{};
+    std::vector<float> values(view.width);
+    HostBuffer staging(std::size_t(batch_rows) * view.width * sizeof(std::uint16_t));
+    auto* output = static_cast<std::uint16_t*>(staging.data());
+    for (int first = 0; first < view.rows; first += batch_rows) {
+        const auto count = std::min(batch_rows, view.rows - first);
+        codes.read(input, std::size_t(first) * row_bytes,
+                   std::as_writable_bytes(std::span(packed).first(count * row_bytes)));
+        scales.read(input, std::size_t(first) * sizeof(std::uint16_t),
+                    std::as_writable_bytes(std::span(co).first(count)));
+        for (int row = 0; row < count; ++row) {
+            const auto* bytes = packed.data() + row * row_bytes;
+            const auto scale = std::bit_cast<float>(std::uint32_t(co[row]) << 16);
+            for (int column = 0; column < view.width; ++column) {
+                const auto bit = std::size_t(column) * 9;
+                const auto byte = bit / 8;
+                const unsigned word = bytes[byte] | (unsigned(bytes[byte + 1]) << 8);
+                const int code = int(((word >> (bit % 8)) & 511u) ^ 256u) - 256;
+                values[column] = float(code) * scale;
+            }
+            if (!signs.empty()) {
+                for (int base = 0; base < view.width; base += rotation_width) {
+                    for (int stride = 1; stride < rotation_width; stride *= 2) {
+                        for (int group = base; group < base + rotation_width; group += 2 * stride) {
+                            for (int lane = group; lane < group + stride; ++lane) {
+                                const auto a = values[lane], b = values[lane + stride];
+                                values[lane] = a + b;
+                                values[lane + stride] = a - b;
+                            }
+                        }
+                    }
+                }
+                for (int column = 0; column < view.width; ++column)
+                    values[column] = (values[column] * normalize) * float(signs[column]);
+            }
+            for (int column = 0; column < view.width; ++column)
+                output[std::size_t(row) * view.width + column] = bf16(values[column]);
+        }
+        const auto row_output = std::size_t(view.width) * sizeof(std::uint16_t);
+        weight.gpu.copy_from_host(output, count * row_output, first * row_output);
+    }
+    bank.fields.emplace("weight", std::move(weight));
+    return bank;
+}
+
 Bank load_bank(const std::filesystem::path& path, const Json& description, Device device,
                std::map<std::string, DeviceBuffer, std::less<>>& transforms, bool tiered, bool file_rows, bool file_plane, bool direct_expert_io) {
     io::ReadOnlyFile input(path);
     const auto view = qwen4_artifact::describe_bank(description);
+    if (view.sq9) {
+        if (tiered || file_rows || file_plane)
+            throw std::invalid_argument("packed SQ9 requires a resident Qwen4 projection");
+        return load_sq9(input, view, device);
+    }
     Bank bank;
     bank.shape = view.shape;
     bank.width = view.width;
@@ -103,11 +183,6 @@ Bank load_bank(const std::filesystem::path& path, const Json& description, Devic
         } else bank.row_file = std::make_unique<io::ReadOnlyFile>(std::move(input));
     }
     return bank;
-}
-
-std::uint16_t bf16(float value) {
-    auto word = std::bit_cast<std::uint32_t>(value);
-    return std::uint16_t((word + 0x7fffU + ((word >> 16) & 1U)) >> 16);
 }
 
 template<int bits>
@@ -264,8 +339,14 @@ std::size_t WeightBanks::file_weight_bytes() const {
 std::size_t WeightBanks::resident_weight_bytes(const Json& artifact, bool include_mtp, bool include_proposal) {
     std::size_t bytes = 0;
     for (const auto& [name, bank] : artifact.at("banks").items())
-        if (include_bank(name, include_mtp, include_proposal) && bank.at("residency") == "device")
-            bytes += operand_bytes(bank);
+        if (include_bank(name, include_mtp, include_proposal) && bank.at("residency") == "device") {
+            if (bank.value("codec", "") == "SQ9") {
+                const auto shape = bank.at("shape").get<std::array<std::size_t, 2>>();
+                bytes += shape[0] * shape[1] * sizeof(std::uint16_t);
+            } else {
+                bytes += operand_bytes(bank);
+            }
+        }
     return bytes;
 }
 

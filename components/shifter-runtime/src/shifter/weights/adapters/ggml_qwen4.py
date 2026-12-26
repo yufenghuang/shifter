@@ -11,11 +11,13 @@ from shifter.weights.shifter_gguf import read_json_object, read_metadata
 PROFILE = "qwen4exp-mapped-sq"
 FEATURES = ("channel-scales-v1", "packed-projection-v1", "row-domains-v1",
             "signed-h512-v1", "siq-codebooks-v1")
-TYPES = {0: (1, 4), 1: (1, 2), 24: (1, 1), 26: (1, 4), 30: (1, 2),
+SQ9_TYPE_ID = 0x7F040009
+TYPES = {SQ9_TYPE_ID: (32, 36), 0: (1, 4), 1: (1, 2), 24: (1, 1), 26: (1, 4), 30: (1, 2),
          0x7F050005: (32, 12), 0x7F050006: (32, 14), 0x7F050007: (32, 17)}
 RAW_TYPES = {"F32": (0, "F32"), "F16": (1, "F16"), "BF16": (30, "BF16"), "I32": (26, "I32")}
 PACKED = {"SQ4-G4A1S1": (0x7F030494, "sq4-g4a1s1"), "SQ5-G4A1S1": (0x7F030495, "sq5-g4a1s1"),
           "SQ6-G4A1S1": (0x7F030496, "sq6-g4a1s1"), "SQ8": (0x7F040008, "int8"),
+          "SQ9": (SQ9_TYPE_ID, "int9"),
           "SIQ3.00": (0x7F050005, "siq3.00"), "SIQ3.50": (0x7F050006, "siq3.50"),
           "SIQ4.25": (0x7F050007, "siq4.25")}
 
@@ -202,7 +204,7 @@ class Reader:
                         or any(self.projections[n] != dict(codec=disk_codec, rotation=r, a4_products=0)
                                for n,r in zip(weights,rotations))):
                     raise ValueError(f"unsupported Qwen4 projection metadata: {name}")
-                if codec.startswith("SQ") and codec != "SQ8" and any(
+                if codec in ("SQ4-G4A1S1", "SQ5-G4A1S1", "SQ6-G4A1S1") and any(
                     self.kv.get(f"shifter.projection.{weight}.arithmetic") != [0, 0, 0, 0, 0]
                     for weight in weights
                 ):
@@ -268,8 +270,10 @@ class Reader:
                         fields["book1"], _ = same_companion(".codebook_alt",24,"I8",(512,2))
                     fields["layout"] = {**field([4],"I32",1,[]),
                                         "values": [entries,512,2,8] if lane==2 else [entries,lane,0,8]}
-                elif codec == "SQ8":
-                    fields["q"] = field([rows,width],"U8",rows,segments(weights_t,width))
+                elif codec in ("SQ8", "SQ9"):
+                    if codec == "SQ9" and (residency != "device" or len(shape) != 2):
+                        raise ValueError(f"SQ9 requires a device-resident Qwen4 matrix: {name}")
+                    fields["q"] = field([rows,row_bytes],"U8",rows,segments(weights_t,row_bytes))
                 else:
                     base_size = block_bytes - 2
                     payload = segments(weights_t,row_bytes)
