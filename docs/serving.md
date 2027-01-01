@@ -22,9 +22,12 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
     "model": "qwen4",
     "messages": [{"role": "user", "content": "Explain a solar eclipse in two sentences."}],
     "stream": true,
-    "max_tokens": 128
+    "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
+
+Qwen4 thinks before it answers by default. This request turns thinking off. If
+you leave it on, the thinking appears in the message content before `</think>`.
 
 Check the startup log for the selected GPUs, context size, memory placement,
 and decoding method. Use `curl http://127.0.0.1:8000/v1/models` to see the
