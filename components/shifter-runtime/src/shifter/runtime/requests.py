@@ -13,6 +13,10 @@ from typing import Any
 from shifter.processing import GenerationSampler
 
 
+class RequestCancelled(RuntimeError):
+    """The client left, or the server stopped, before the scheduler had the request."""
+
+
 class RequestStatus(str, Enum):
     WAITING = "waiting"
     RUNNING = "running"
@@ -71,9 +75,18 @@ class Request:
     draft_tokens_produced: int = 0
     speculative_accepted: int = 0
     speculative_emitted: int = 0
+    lookup: Any = field(default=None, repr=False)       # PromptLookup, if copies of the text may replace drafts
+    copied: tuple = field(default=(), repr=False)       # the copy that the planned round verifies
+    declined: set = field(default_factory=set, repr=False)      # optional features that its execution refused: "lookup", "drafting"
+    turn: int = 0                                       # the scheduler's last step that this request led or shared
     finalize_turn: bool = False
     parked: Any = field(default=None, repr=False)
+    # Tokens of a round that some stage has not committed yet. The request goes on from them, but nobody sees them.
+    _held: list[int] = field(default_factory=list, init=False, repr=False, compare=False)
     preemptions: int = 0
+    media: Any = field(default=None, repr=False)        # PromptMedia of a prompt with images
+    media_share: Any = field(default=None, repr=False)  # its host bytes (runtime/allowance.py)
+    number: int = 0                                     # the server's short name for it in the console
 
     def __post_init__(self):
         if not self.input_tokens:
@@ -83,6 +96,12 @@ class Request:
     @property
     def history(self):
         return [*self.input_tokens, *self.output_tokens]
+
+    def cache_tokens(self, count=None):
+        """The sequence as the prefix cache keys it: equal keys mean equal state."""
+        tokens = self.history if count is None or count > len(self.input_tokens) else self.input_tokens
+        tokens = tokens if self.media is None else self.media.cache_tokens(tokens)
+        return tokens if count is None else tokens[:count]
 
     @property
     def verification_history(self):
@@ -100,9 +119,10 @@ class Request:
 
     @property
     def cancelled(self):
-        return self._cancel_requested or (
+        """Not once the answer is whole (`finalize_turn`): whoever reads the tokens may be gone then, the state of the turn is still to be kept."""
+        return not self.finalize_turn and (self._cancel_requested or (
             self.cancellation is not None and self.cancellation.is_set()
-        )
+        ))
 
     def cancel(self):
         self._cancel_requested = True
@@ -118,11 +138,26 @@ class Request:
         self.started_at = time.monotonic()
         self.events.put(Started(self.started_at))
 
-    def emit_token(self, token):
+    def emit_token(self, token, held=False):
+        """With ``held`` the token joins the sequence but is delivered only by `release_held`."""
         token = int(token)
+        if self._held and not held:
+            raise RuntimeError("a token cannot overtake those that wait for their commit")
         self.output_tokens.append(token)
         if self._packed_history is not None:
             self._packed_history.append(token)
+        if held:
+            self._held.append(token)
+        else:
+            self._deliver(token)
+
+    def release_held(self):
+        """Every stage has committed what the held tokens depend on."""
+        held, self._held = self._held, []
+        for token in held:
+            self._deliver(token)
+
+    def _deliver(self, token):
         self.last_token_at = time.monotonic()
         self.first_token_at = self.first_token_at or self.last_token_at
         self.events.put(Token(token, self.last_token_at))
@@ -130,6 +165,11 @@ class Request:
     def finish(self, status=RequestStatus.COMPLETED, error=None):
         if self.terminal:
             return
+        if self._held:
+            if status is RequestStatus.COMPLETED:
+                raise RuntimeError("a request cannot complete before its last round is committed")
+            del self.output_tokens[-len(self._held):]       # never delivered, so not part of the answer
+            self._held, self._packed_history = [], None
         self.status = status
         self.parked = None
         self.completed_at = time.monotonic()

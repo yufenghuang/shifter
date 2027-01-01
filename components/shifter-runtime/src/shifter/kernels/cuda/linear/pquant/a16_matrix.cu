@@ -1,3 +1,4 @@
+#include "shifter/kernels/cuda/linear/pquant/float_rows.h"
 #include "shifter/kernels/cuda/linear/pquant/a1s1_s8_sliced.cuh"
 #include "shifter/kernels/cuda/linear/pquant/a1s1_simt.cuh"
 #include "shifter/kernels/cuda/common/numeric/hadamard.cuh"
@@ -384,6 +385,7 @@ void pquant_a16_matrix(const Tensor& x,const Weight& w,Tensor& out,MemoryArena& 
     CUDA_CHECK(cudaGetLastError());
 }
 void pquant_a16_split(const Tensor& x,const Weight& w,std::span<const Tensor> out,MemoryArena& ws,cudaStream_t stream) {
+    if (float_rows_weight(w)) return float_split(x, w, out, &ws, stream);
     validate_pquant_weight(w);auto scope=ws.scope();auto p=pquant_operands(x,w);
     if (w.n == 9216 && w.k == 2048 && w.unit_pquant_input_scales && out.size() == 3 &&
         out[0].ne[0] == 8192 && out[1].ne[0] == 512 && out[2].ne[0] == 512) {

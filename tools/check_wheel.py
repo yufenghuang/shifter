@@ -15,6 +15,7 @@ CUDA_LIBRARIES = (
     "libshifter_native_core.so", "libshifter_native_cpu.so",
     "libshifter_native_ops.so", "libshifter_native_pquant_e0.so",
 )
+SYCL_MODULES = ("_sycl_intel", "_sycl_intel_prefill", "_transfer_sycl")
 QUANT_BLACKWELL = "shifter_quant/libshifter_quant_e0m3.so"
 
 
@@ -33,7 +34,18 @@ def blackwell_members(wheel, metadata_path):
     return required | bindings
 
 
-def check_wheel(path: Path, *, cuda: bool, blackwell: bool = False, runtime_only: bool = False) -> str:
+# Shifter runs on CUDA, HIP and SYCL. A wheel holds no Vulkan code, compiled shaders or loader dependency.
+VULKAN_MEMBER = re.compile(r"vulkan|\.(?:spv|slang|glsl|comp)$", re.IGNORECASE)
+VULKAN_BINARY = re.compile(rb"libvulkan|vkGetInstanceProcAddr|vkCreateInstance|vkCreateDevice")
+
+
+def vulkan_members(wheel):
+    """Members of an open wheel that name Vulkan, are shaders, or are libraries that use its loader."""
+    return sorted(name for name in wheel.namelist() if VULKAN_MEMBER.search(name)
+                  or (re.search(r"\.(?:so|pyd|dll)(?:\.[\d.]+)?$", name) and VULKAN_BINARY.search(wheel.read(name))))
+
+
+def check_wheel(path: Path, *, cuda: bool, blackwell: bool = False, runtime_only: bool = False, hip: bool = False, sycl: bool = False) -> str:
     with ZipFile(path) as wheel:
         names = set(wheel.namelist())
         (metadata_path,) = (name for name in names if name.endswith(".dist-info/METADATA"))
@@ -41,14 +53,14 @@ def check_wheel(path: Path, *, cuda: bool, blackwell: bool = False, runtime_only
         metadata = BytesParser().parsebytes(wheel.read(metadata_path))
         if metadata["Name"] != "shifter-runtime":
             raise ValueError("expected the combined shifter-runtime distribution")
-        runtime_dependencies = {"nvidia-cuda-runtime", "nvidia-cublas"}
+        runtime_dependencies = {"nvidia-cuda-runtime", "nvidia-cublas", "intel-sycl-rt"}
         requirements = {
             re.split(r"[ ;<>=!~\[(]", requirement, maxsplit=1)[0].lower().replace("_", "-")
             for requirement in metadata.get_all("Requires-Dist", [])
         }
-        expected = runtime_dependencies if cuda else set()
+        expected = ({"nvidia-cuda-runtime", "nvidia-cublas"} if cuda else set()) | ({"intel-sycl-rt"} if sycl else set())
         if requirements & runtime_dependencies != expected:
-            raise ValueError("NVIDIA runtime dependencies do not match the requested wheel type")
+            raise ValueError("vendor runtime dependencies do not match the requested wheel type")
 
         entry_points = ConfigParser()
         entry_points.read_string(wheel.read(info + "entry_points.txt").decode("utf-8"))
@@ -69,6 +81,8 @@ def check_wheel(path: Path, *, cuda: bool, blackwell: bool = False, runtime_only
             info + "licenses/THIRD_PARTY_NOTICES",
             info + "licenses/components/shifter-runtime/third_party/attribution/basalt-LICENSE",
             info + "licenses/components/shifter-runtime/third_party/attribution/strata-LICENSE",
+            info + "licenses/components/shifter-runtime/third_party/attribution/radiance-LICENSE",
+            info + "licenses/components/shifter-runtime/third_party/attribution/radiance-NOTICE",
             info + "licenses/components/shifter-runtime/NOTICE",
             info + "licenses/components/shifter-quant/NOTICE",
             info + "licenses/components/shifter-runtime/third_party/attribution/native-cuda-LICENSE",
@@ -80,11 +94,18 @@ def check_wheel(path: Path, *, cuda: bool, blackwell: bool = False, runtime_only
         if missing:
             raise ValueError("missing wheel files: " + ", ".join(sorted(missing)))
 
+        if found := vulkan_members(wheel):
+            raise ValueError("Vulkan files in the wheel: " + ", ".join(found))
+
         libraries = {name for name in names if name.endswith((".so", ".pyd"))}
         if not any(name.startswith("shifter_quant/_shifter_quant.") for name in libraries):
             raise ValueError("missing native Quant library")
         if any(name.startswith("shifter/_cuda.") for name in libraries) != cuda:
             raise ValueError("CUDA extension does not match the requested wheel type")
+        for wanted, name, modules in ((hip, "HIP", ("_hip",)), (sycl, "SYCL", SYCL_MODULES)):
+            for module in modules:
+                if any(library.startswith(f"shifter/{module}.") for library in libraries) != wanted:
+                    raise ValueError(f"{name} extension {module} does not match the requested wheel type")
         if blackwell:
             blackwell_members(wheel, BLACKWELL_METADATA)
         return metadata["Version"]
@@ -94,7 +115,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--hip", action="store_true")
+    parser.add_argument("--sycl", action="store_true")
     parser.add_argument("--blackwell", action="store_true", help="require both CUDA backends")
     parser.add_argument("--runtime-only", action="store_true", help="require only the direct runtime command")
     args = parser.parse_args()
-    print(f"Verified Shifter {check_wheel(args.wheel, cuda=args.cuda or args.blackwell, blackwell=args.blackwell, runtime_only=args.runtime_only)} wheel")
+    print(f"Verified Shifter {check_wheel(args.wheel, cuda=args.cuda or args.blackwell, blackwell=args.blackwell, runtime_only=args.runtime_only, hip=args.hip, sycl=args.sycl)} wheel")

@@ -1,0 +1,273 @@
+#include "shifter/regions/shared/hip/moe/operands.h"
+#include "shifter/kernels/hip/linear/pquant/dispatch.h"
+#include "shifter/recipes/types/hip/native/core/platform.h"
+
+#include <array>
+#include <cmath>
+#include <stdexcept>
+
+namespace shifter_native::ops::detail {
+namespace {
+namespace operand = common::operand;
+
+void require(bool condition, const char* message) {
+    if (!condition) { throw std::invalid_argument(message); }
+}
+
+struct MatrixBytes {
+    std::size_t codes, high, scales;
+};
+
+MatrixBytes matrix_bytes(QType type, QuantLayout layout, int rows, int columns) {
+    const auto geometry = weight_geometry(
+        type, layout, std::array<std::uint64_t, 2>{std::uint64_t(rows), std::uint64_t(columns)});
+    return {geometry.code_bytes, geometry.high_bytes, geometry.scale_bytes};
+}
+} // namespace
+
+void validate_route_profile(const RouteProfile& p) {
+    require((p.hidden == 2048 && p.experts == 256 && p.top_k == 8) ||
+                (p.hidden == 2560 && p.experts == 512 && p.top_k == 10),
+            "topk softmax route: unsupported geometry");
+}
+
+void validate_expert_profile(const RoutedSwiGLUProfile& p) {
+    require(!p.ffn.clamp_limit, "routed SwiGLU: clamped profile is not registered");
+    validate_route_profile({p.ffn.hidden, p.experts, p.top_k});
+    const auto& f = p.ffn;
+    if (f.gate_up_type == QType::PQ_INT8_CHANNEL_BF16) {
+        require(f.hidden == 2048 && f.intermediate == 512 && p.experts == 256 && p.top_k == 8 &&
+                    f.down_type == QType::PQ_INT8_CHANNEL_BF16 &&
+                    f.gate_up_layout == QuantLayout::PquantChannelM128 &&
+                    f.down_layout == QuantLayout::PquantChannelM128 &&
+                    f.gate_up_policy == LinearPolicy::A16Only &&
+                    f.down_policy == LinearPolicy::A16Only,
+                "routed SwiGLU: unsupported INT8 channel profile");
+        return;
+    }
+    if ((f.gate_up_type == QType::PQ_INT4_G8_INT2_BF16 || f.gate_up_type == QType::PQ_INT4_G8_A1S1_BF16 || f.gate_up_type == QType::PQ_INT4_G16_A2S2_MSB_BF16)) {
+        require(f.hidden==2048 && f.intermediate==512 && p.experts==256 && p.top_k==8 &&
+                (f.down_type==QType::PQ_INT5_G8_INT2_BF16 || f.down_type==QType::PQ_INT6_G8_INT2_BF16 || f.down_type==QType::PQ_INT5_G8_A1S1_BF16 || f.down_type==QType::PQ_INT6_G8_A1S1_BF16 || f.down_type==QType::PQ_INT5_G16_A2S2_MSB_BF16) &&
+                f.gate_up_layout==QuantLayout::PquantChannelM128 && f.down_layout==QuantLayout::PquantChannelM128 && valid_linear_policy(f.gate_up_policy) && valid_linear_policy(f.down_policy),
+                "routed SwiGLU: unsupported channel integer profile");
+        return;
+    }
+    throw std::invalid_argument("routed SwiGLU: unsupported expert format");
+
+}
+
+void validate_shared_profile(const SwiGLUProfile& p, int hidden) {
+    require(!p.clamp_limit, "shared SwiGLU: clamped profile is not registered");
+    if(p.gate_up_type==QType::PQ_INT8_CHANNEL_BF16) {
+        require(p.hidden==hidden && p.intermediate==512 && p.down_type==QType::PQ_INT8_CHANNEL_BF16 &&
+                p.gate_up_layout==QuantLayout::PquantChannelM128 && p.down_layout==QuantLayout::PquantChannelM128 && valid_linear_policy(p.gate_up_policy) && valid_linear_policy(p.down_policy),
+                "shared SwiGLU: unsupported channel integer profile");
+        return;
+    }
+    throw std::invalid_argument("shared SwiGLU: unsupported expert format");
+
+}
+
+void validate_moe_profile(const MoeProfile& p) {
+    validate_expert_profile(p.routed);
+    validate_shared_profile(p.shared, p.routed.ffn.hidden);
+}
+
+void validate_interval(int first, int last) {
+    require(first > 0 && last >= first, "MoE workspace: invalid token interval");
+}
+
+void validate_subset_kind(ExpertSubsetKind kind) {
+    require(kind == ExpertSubsetKind::All || kind == ExpertSubsetKind::None ||
+                kind == ExpertSubsetKind::MaskOnes || kind == ExpertSubsetKind::MaskZeros,
+            "routed SwiGLU: invalid expert subset");
+}
+
+void validate_output(DType type, MoeEpilogue mode) {
+    require((type == DType::BF16 || type == DType::FP32) &&
+                (mode == MoeEpilogue::Write || mode == MoeEpilogue::AddResidual) &&
+                (type == DType::BF16 || mode == MoeEpilogue::Write),
+            "MoE: output requires FP32 Write, BF16 Write or BF16 AddResidual");
+}
+
+MoeOperands::MoeOperands(const char* operation, CudaExecutionView execution)
+    : op_(operation), device_(execution.device()) {
+    require(device_.type() == DeviceType::CUDA && execution.multiprocessor_count() > 0,
+            "MoE: invalid CUDA execution view");
+}
+
+void MoeOperands::read(const void* pointer, std::size_t bytes) {
+    if (bytes) { reads_.at(read_count_++) = operand::range(pointer, bytes, op_); }
+}
+
+void MoeOperands::write(const Tensor& tensor) {
+    writes_.at(write_count_++) = operand::range(tensor, op_);
+}
+
+int MoeOperands::input(const Tensor& x, int hidden) {
+    require(x.ne[1] > 0, "MoE: T must be positive");
+    operand::tensor(x, DType::BF16, {hidden, x.ne[1]}, 16, op_, "x", device_);
+    read(x.data, x.bytes());
+    return x.ne[1];
+}
+
+void MoeOperands::output(const Tensor& y, int hidden, int tokens, MoeEpilogue mode) {
+    validate_output(y.dtype, mode);
+    operand::tensor(y, y.dtype, {hidden, tokens}, 16, op_, "destination", device_);
+    write(y);
+}
+
+void MoeOperands::control(const Weight& w, const RouteProfile& p) {
+    operand::device(w.device, device_, op_, "control");
+    require(w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous && w.n == p.experts + 1 &&
+                w.k == p.hidden && w.ndim == 2 && w.shape[0] == w.n && w.shape[1] == w.k &&
+                w.shape[2] == 1 && w.shape[3] == 1 && w.padded_shape[0] == w.n &&
+                w.padded_shape[1] == w.k && operand::aligned(w.qdata, 16) && !w.qhigh && !w.scales,
+            "MoE: invalid control weight");
+    const auto bytes = std::size_t(w.n) * w.k * 2;
+    require(w.payload_bytes >= bytes, "MoE: truncated control weight");
+    read(w.qdata, bytes);
+}
+
+void MoeOperands::sigmoid_control(const Weight& w, const RouteProfile& p) {
+    require(w.group == 0 && w.group_size == 0 && w.high_plane_bytes == 0,
+            "MoE: invalid sigmoid control metadata");
+    matrix(w, p.experts, p.hidden, QType::BF16);
+}
+
+void MoeOperands::routes(const ExpertRoutes& r, int top_k, int tokens, bool writing) {
+    operand::tensor(r.ids, DType::I32, {top_k, tokens}, 16, op_, "route IDs", device_);
+    operand::tensor(r.coefficients, DType::FP32, {top_k, tokens}, 16, op_, "route coefficients",
+                    device_);
+    if (writing) {
+        write(r.ids);
+        write(r.coefficients);
+    } else {
+        read(r.ids.data, r.ids.bytes());
+        read(r.coefficients.data, r.coefficients.bytes());
+    }
+}
+
+void MoeOperands::coefficient(const Tensor& value, int tokens, bool writing) {
+    operand::tensor(value, DType::FP32, {tokens}, 4, op_, "shared coefficients", device_);
+    if (writing) {
+        write(value);
+    } else {
+        read(value.data, value.bytes());
+    }
+}
+
+void MoeOperands::subset(ExpertSubset subset, int experts) {
+    validate_subset_kind(subset.kind);
+    if (subset.kind == ExpertSubsetKind::MaskOnes || subset.kind == ExpertSubsetKind::MaskZeros) {
+        operand::tensor(subset.mask, DType::I32, {experts}, 4, op_, "expert mask", device_);
+        read(subset.mask.data, subset.mask.bytes());
+    }
+}
+
+void MoeOperands::experts(const CudaSwiGLUExperts& w, const RoutedSwiGLUProfile& p) {
+    operand::device(w.bank.device, device_, op_, "expert bank");
+    require(w.bank.count == std::uint32_t(p.experts) &&
+                bool(w.bank.gate_up.offsets) == bool(w.bank.down.offsets),
+            "MoE: expert bank count or addressing differs");
+    const auto matrix = [&](const ExpertMatrixDeviceView& view, QType type, QuantLayout layout,
+                            int n, int k) {
+        const auto bytes = matrix_bytes(type, layout, n, k);
+        if(view.rotation_signs){require(operand::aligned(view.rotation_signs,16), "MoE: unaligned H512 sign domain");read(view.rotation_signs,std::size_t(k)*2);}
+        if (view.offsets) {
+            require(operand::aligned(view.offsets, 8), "MoE: unaligned expert offsets");
+            read(view.offsets, std::size_t(p.experts) * 8);
+            operand::device(view.indexed_storage.device, device_, op_, "indexed expert storage");
+            require(view.indexed_storage.data && view.indexed_storage.bytes,
+                    "MoE: missing indexed expert storage");
+            read(view.indexed_storage.data, view.indexed_storage.bytes);
+        }
+        const auto plane = [&](const std::byte* base, std::size_t size, std::uint64_t stride,
+                               std::size_t alignment = 16) {
+            if (!size) {
+                require(!base && !stride, "MoE: unexpected encoded plane");
+                return;
+            }
+            require(operand::aligned(base, alignment), "MoE: missing or unaligned encoded plane");
+            if (view.offsets) {
+                const auto begin   = reinterpret_cast<std::uintptr_t>(view.indexed_storage.data);
+                const auto address = reinterpret_cast<std::uintptr_t>(base);
+                require(address >= begin && address - begin <= view.indexed_storage.bytes &&
+                            size <= view.indexed_storage.bytes - (address - begin),
+                        "MoE: indexed plane lies outside its storage");
+            } else {
+                require(stride >= size && stride % alignment == 0 &&
+                            stride <= (SIZE_MAX - size) / std::size_t(p.experts - 1),
+                        "MoE: invalid expert stride");
+                read(base, (p.experts - 1) * stride + size);
+            }
+        };
+        plane(view.codes, bytes.codes, view.code_stride);
+        plane(view.high, bytes.high, view.high_stride);
+        plane(view.scales, bytes.scales, view.scale_stride);
+    };
+    matrix(w.bank.gate_up, p.ffn.gate_up_type, p.ffn.gate_up_layout, 2 * p.ffn.intermediate,
+           p.ffn.hidden);
+    matrix(w.bank.down, p.ffn.down_type, p.ffn.down_layout, p.ffn.hidden, p.ffn.intermediate);
+}
+
+void MoeOperands::matrix(const Weight& w, int rows, int columns, QType type) {
+    operand::device(w.device, device_, op_, "shared weight");
+    if(type==QType::PQ_INT8_CHANNEL_BF16) {
+        require(w.qtype==type && w.n==rows && w.k==columns,"MoE: invalid channel shared matrix shape");
+        validate_pquant_weight(w);
+        const auto bytes=matrix_bytes(type,w.layout,rows,columns);
+        require(w.payload_bytes>=bytes.codes+bytes.scales && !w.high_plane_bytes,"MoE: truncated channel shared matrix");
+        read(w.qdata,bytes.codes);read(w.scales,bytes.scales);
+        return;
+    }
+    require(type == QType::BF16 && w.qtype == type && w.n == rows &&
+                w.k == columns && w.ndim == 2 && w.shape[0] == rows && w.shape[1] == columns &&
+                w.shape[2] == 1 && w.shape[3] == 1 && w.padded_shape[0] == rows &&
+                w.padded_shape[1] == columns && !w.qhigh && !w.high_plane_bytes &&
+                operand::aligned(w.qdata, 16),
+            "MoE: invalid shared matrix");
+    require(w.layout == QuantLayout::Contiguous && !w.scales, "MoE: invalid shared matrix encoding");
+    const auto bytes = matrix_bytes(type, w.layout, rows, columns);
+    require(w.payload_bytes >= bytes.codes + bytes.scales, "MoE: truncated shared matrix");
+    read(w.qdata, bytes.codes);
+    read(w.scales, bytes.scales);
+}
+
+void MoeOperands::shared(const SwiGLUWeights& weights, const SwiGLUProfile& profile) {
+    validate_shared_profile(profile, profile.hidden);
+    const auto actual = swiglu_profile(weights);
+    require(actual.gate_up_policy == profile.gate_up_policy &&
+                actual.down_policy == profile.down_policy,
+            "MoE: shared weight policy differs from profile");
+    matrix(weights.gate_up.weight, 2 * profile.intermediate, profile.hidden, profile.gate_up_type);
+    matrix(weights.down.weight, profile.hidden, profile.intermediate, profile.down_type);
+}
+
+void MoeOperands::unscaled_shared(const SwiGLUWeights& weights, const SwiGLUProfile& p) {
+    auto prepared        = swiglu_profile(weights);
+    prepared.clamp_limit = p.clamp_limit;
+    require(prepared == p, "MoE: unscaled shared weights differ from profile");
+    for (const Weight* w : {&weights.gate_up.weight, &weights.down.weight})
+        if (w->qtype == QType::BF16)
+            require(w->group == 0 && w->group_size == 0 && w->high_plane_bytes == 0,
+                    "MoE: invalid unscaled BF16 shared metadata");
+    matrix(weights.gate_up.weight, 2 * p.intermediate, p.hidden, p.gate_up_type);
+    matrix(weights.down.weight, p.hidden, p.intermediate, p.down_type);
+}
+
+void MoeOperands::workspace(ConstMemorySpan scratch) {
+    operand::device(scratch.device, device_, op_, "workspace");
+    if (scratch.bytes) {
+        writes_.at(write_count_++) = operand::range(scratch.data, scratch.bytes, op_);
+    }
+}
+
+void MoeOperands::finish() const {
+    const auto writes = std::span(writes_).first(write_count_);
+    operand::disjoint(writes, op_);
+    for (const auto w : writes) {
+        for (const auto r : std::span(reads_).first(read_count_)) { operand::disjoint(w, r, op_); }
+    }
+}
+} // namespace shifter_native::ops::detail

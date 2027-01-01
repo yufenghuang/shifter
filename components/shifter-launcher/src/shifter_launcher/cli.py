@@ -77,7 +77,7 @@ def check_platform():
         or not libc.startswith("glibc ")
         or tuple(map(int, libc.split()[1].split("."))) < (2, 35)
     ):
-        raise ValueError("the managed CUDA runtime requires Linux x86-64 with glibc 2.35 or newer")
+        raise ValueError("the managed runtime requires Linux x86-64 with glibc 2.35 or newer")
 
 
 def release_manifest(requested):

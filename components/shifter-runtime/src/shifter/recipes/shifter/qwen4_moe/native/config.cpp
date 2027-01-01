@@ -74,7 +74,7 @@ int validate_capacity(int capacity, int chunk, int model_limit) {
 }
 
 std::size_t workspace_bytes(const Geometry& g, int context, int columns, int sequences,
-                            int mtp_depth, int output_rows) {
+                            int mtp_depth, int output_rows, int supplied_rows) {
     const int full = g.full_width();
     const int query = g.attn_dim * g.attn_heads, kv = g.attn_dim * g.kv_heads;
     const int key = g.gdn_dim * g.qk_heads, value = g.gdn_value_dim * g.v_heads;
@@ -82,8 +82,8 @@ std::size_t workspace_bytes(const Geometry& g, int context, int columns, int seq
     const int selected = g.selection_budget + g.compression - 1;
     const int blocks = (context + g.compression - 1) / g.compression;
     const int lanes = std::min(sequences, columns);
-    const int verifier = std::min(columns, lanes * (mtp_depth + 1));
-    const int catch_up = mtp_depth && lanes > 1 ? std::min(verifier, lanes * mtp_depth) : 0;
+    const int verifier = std::min(columns, verifier_columns(lanes, mtp_depth, supplied_rows));
+    const int catch_up = mtp_depth && lanes > 1 ? std::min(verifier, std::max(lanes * mtp_depth, supplied_rows)) : 0;
     const int scored = std::min(columns, std::max(output_rows, verifier));
 
     // Every projection can use a decoded BF16 tile. Channel A8 may keep
@@ -188,6 +188,7 @@ std::size_t workspace_bytes(const Geometry& g, int context, int columns, int seq
                 const auto scope = l.scope();
                 (void)ops::allocate_fused_moe_gate(l, g.width, n, a8);
                 (void)ops::allocate_fused_moe_down(l, g.intermediate, n, g.paths, a8);
+                if (a8) (void)l.alloc_bytes(std::size_t(std::min(n, 32)) * (g.paths + 1) * g.width * sizeof(float));   // route outputs
             }
             (void)l.alloc_bytes(ops::packed_routed_swiglu_workspace(n));
         }
@@ -247,10 +248,33 @@ std::size_t workspace_bytes(const Geometry& g, int context, int columns, int seq
     return l.peak_bytes();
 }
 
+int kv_layer_count(const Geometry& geometry, const std::vector<int>& owned, bool native_draft) {
+    const auto attends = [&](std::size_t layer) { return geometry.layers.at(layer) == "full_attention"; };
+    int count = native_draft;
+    if (owned.empty())
+        for (std::size_t layer = 0; layer < geometry.layers.size(); ++layer) count += attends(layer);
+    else
+        for (const int layer : owned) count += attends(std::size_t(layer));
+    return std::max(count, 1);
+}
+
+LinearAttentionStateSpec linear_state_spec(const Geometry& geometry, const std::vector<int>& owned) {
+    const auto recurs = [&](std::size_t layer) { return geometry.layers.at(layer) == "linear_attention"; };
+    int count = 0;
+    if (owned.empty())
+        for (std::size_t layer = 0; layer < geometry.layers.size(); ++layer) count += recurs(layer);
+    else
+        for (const int layer : owned) count += recurs(std::size_t(layer));
+    return {std::uint32_t(std::max(count, 1)), geometry.gdn_channels(), 3, geometry.v_heads, geometry.gdn_value_dim,
+            geometry.gdn_dim, DType::BF16};
+}
+
 ResourceSizes resource_sizes(const nlohmann::json& root, int context, int chunk, int sequences,
                              int mtp_depth, const std::string& proposal_head, std::string_view kv_format,
-                             bool elastic_workspace, bool direct_expert_io, int output_rows) {
+                             bool elastic_workspace, bool direct_expert_io, int output_rows, bool external_drafter,
+                             const std::vector<int>& owned_layers, int supplied_rows) {
     const Geometry geometry(root);
+    const bool native_draft = mtp_depth > 0 && !external_drafter;
     validate_capacity(context, chunk, geometry.max_context);
     ResourceSizes sizes;
     const auto base = WeightBanks::host_weight_requirement(root, false, true);
@@ -258,22 +282,35 @@ ResourceSizes resource_sizes(const nlohmann::json& root, int context, int chunk,
     sizes.fixed_host = base;
     sizes.engram = host > base ? host - base : 0;
     sizes.experts = WeightBanks::host_weight_requirement(root, true, false) - host;
-    sizes.resident = WeightBanks::resident_weight_bytes(root, mtp_depth > 0, proposal_head != "full");
-    const int verifier_columns = sequences * (mtp_depth + 1);
+    sizes.resident = WeightBanks::resident_weight_bytes(root, native_draft, loads_short_head(proposal_head));
+    const int verifier = verifier_columns(sequences, mtp_depth, supplied_rows);
     sizes.workspace = workspace_bytes(geometry, context,
-        elastic_workspace ? verifier_columns : std::max(chunk, verifier_columns), sequences, mtp_depth, output_rows);
+        elastic_workspace ? verifier : std::max(chunk, verifier), sequences, mtp_depth, output_rows, supplied_rows);
     sizes.file_staging = WeightBanks::file_staging_requirement(root, direct_expert_io);
+    sizes.expert_staging = WeightBanks::expert_staging_floor(root);
     sizes.ingress = std::size_t(geometry.width) * sizeof(std::uint16_t);
     sizes.staging_chunk = TieredBuffer::kChunk;
     LayoutBuilder kv_tables;
-    const auto attention_layers = std::count(geometry.layers.begin(), geometry.layers.end(), "full_attention");
     const auto kv_layout = models::context::plan_paged_kv_cache(kv_tables,
-        attention_layers + (mtp_depth > 0), context, geometry.kv_heads, geometry.attn_dim,
+        kv_layer_count(geometry, owned_layers, native_draft), context, geometry.kv_heads, geometry.attn_dim,
         resolve_qsa_storage(kv_format, geometry.attn_dim, geometry.attn_heads, geometry.kv_heads), sequences);
     sizes.kv_page = kv_layout.pages.page_bytes;
     sizes.kv_context = kv_layout.execution_tables.spec.logical_page_capacity * sizes.kv_page;
     sizes.kv_tables = kv_tables.finish(256);
+    StateImageBuilder linear_state;
+    (void)plan_linear_attention_state(linear_state, linear_state_spec(geometry, owned_layers));
+    sizes.linear_state = std::size_t(sequences) * linear_state.finish().image_bytes;
     sizes.request_reserve = kRequestReserve;
+    const auto slots = std::size_t(sequences);
+    sizes.draft_state = slots * kv_layer_count(geometry, owned_layers, native_draft) *
+        index_ring_rows(context, chunk, geometry.compression) * geometry.index_dim * sizeof(std::uint16_t);
+    if (mtp_depth) sizes.draft_state += (sequences > 1 ? slots + 1 : 1) * (sizes.linear_state / slots);
+    if (native_draft) {
+        const std::size_t row = std::size_t(geometry.full_width()) * sizeof(std::uint16_t), wide = std::size_t(chunk) + 1;
+        sizes.draft_state += sequences == 1 ? wide * row : (wide + slots * (mtp_depth + 2)) * row;
+    }
+    sizes.headroom = score_headroom(verifier, geometry.vocab);
+    sizes.graph_budget = kInitialGraphBudget;
     return sizes;
 }
 

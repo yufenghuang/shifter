@@ -4,6 +4,10 @@ namespace shifter_native::models::qwen4_moe {
 
 void Program::Impl::ensure_pages(int end, std::span<const std::shared_ptr<const CachedPage>> shared) {
     if (end < 0 || end > context_size) throw std::invalid_argument("Qwen4 sequence exceeds its context");
+    // The headroom is promised to the pass that follows. Memory that no reservation saw (library modules, driver pools) may have taken from it since,
+    // so a prompt chunk begins by taking it back from the KV window. Offloaded experts do the same at their own checks (adapt_experts).
+    constexpr int prompt_rows = 64;
+    if (kv_stream && !warming && !expert_device_bytes && end - int(history.size()) > prompt_rows) claim(regions.state, 0, "the headroom");
     const int used = (end + geometry.compression - 1) / geometry.compression;
     ensure_index(std::span<const int>(&active, 1), std::max(used, index_block_capacity(end)));
     if (sequences == 1) {
@@ -106,14 +110,14 @@ void Program::Impl::rebalance_kv() {
     }
     // The window was planned before later allocations (buffers, library workspaces, graphs) took
     // their memory: a chunk maps only while the runtime headroom stays free, else it streams.
-    const auto runtime = runtime_headroom();
-    const auto room = [&] { return device_available() >= runtime + TieredBuffer::kChunk; };
+    set_device_headroom(runtime_headroom());
+    const auto room = [&] { return device_grant(regions.window.id()) >= TieredBuffer::kChunk; };
     for (std::size_t c = 0; c < chunks; ++c) {
         if (!want[c] || kv_tier.on_device(c)) continue;
         while (!room() && !idle.empty()) { kv_tier.place(idle.back(), false); idle.pop_back(); }
         if (!room() || !kv_tier.place(c, true)) break;
     }
-    if (kv_resident.size()) {
+    if (kv_blocks.table_stride()) {
         // A page is read in place when every chunk under it is on the device.
         std::vector<unsigned char> resident(page_owner.size());
         for (std::size_t p = 0; p < resident.size(); ++p) {
@@ -122,7 +126,7 @@ void Program::Impl::rebalance_kv() {
                 on = on && kv_tier.on_device(c);
             resident[p] = on;
         }
-        CUDA_CHECK(cudaMemcpy(kv_resident.data(), resident.data(), resident.size(), cudaMemcpyHostToDevice));
+        kv_blocks.publish_resident(resident);
         kv_resident_host = std::move(resident);
     }
 }
@@ -132,188 +136,121 @@ void Program::Impl::prime_kv_window() {
     // chunks on the device: map them now rather than one synchronized move at a time in a request.
     if (!kv_stream || sequences != 1) return;
     setup_prefill_staging();   // every prefill needs its scratch; the window takes what remains
-    const auto runtime = runtime_headroom();
+    // It could give back what a later part of the program needs, but moving chunks twice only makes the load slower.
+    set_device_headroom(runtime_headroom());
     const std::size_t before = kv_tier.device_bytes();
     for (std::size_t c = 0; c < std::min(kv_tier.chunks(), kv_device_chunks); ++c) {
         if (kv_tier.on_device(c)) continue;
-        if (device_available() < runtime + TieredBuffer::kChunk || !kv_tier.place(c, true)) break;
+        if (device_uncommitted(regions.window.id()) < std::int64_t(TieredBuffer::kChunk) || !kv_tier.place(c, true)) break;
     }
     if (tuning.memory_log)
         report(tuning.diagnostics, LogLevel::Debug, "Qwen4 memory: KV window %zu -> %zu MiB of %zu chunks (free %zu MiB, headroom %zu MiB)\n",
-               before >> 20, kv_tier.device_bytes() >> 20, kv_device_chunks, device_available() >> 20, runtime >> 20);
+               before >> 20, kv_tier.device_bytes() >> 20, kv_device_chunks, device_available() >> 20, runtime_headroom() >> 20);
     rebalance_kv();
+}
+
+void Program::Impl::claim(const MemoryRegion& region, std::size_t bytes, const char* what, bool keep_headroom) {
+    context.synchronize();
+    set_device_headroom(runtime_headroom());
+    try {
+        claim_device(region.id(), bytes, keep_headroom && !warming);
+    } catch (const RegionShortfall& error) {
+        throw LowMemory(std::string(what) + " (" + error.what() + ")", error.missing);
+    }
+}
+
+void Program::Impl::narrow_kv_window(std::size_t bytes) {
+    if (!kv_stream) return;
+    context.synchronize();
+    std::size_t held = 0, freed = 0;
+    for (std::size_t c = 0; c < kv_tier.chunks(); ++c) held += kv_tier.on_device(c);
+    for (std::size_t c = kv_tier.chunks(); c-- > 0 && freed < bytes;)
+        if (kv_tier.on_device(c)) { kv_tier.place(c, false); --held; freed += TieredBuffer::kChunk; }
+    kv_device_chunks = std::min(kv_device_chunks, held);
+    kv_elastic_chunks = std::min(kv_elastic_chunks, held - kv_device_chunks);
+    rebalance_kv();
+    if (tuning.memory_log)
+        report(tuning.diagnostics, LogLevel::Debug, "Qwen4 memory: KV window gave way to %zu chunks (%zu MiB asked for, free %zu MiB)\n",
+               held, bytes >> 20, device_available() >> 20);
+}
+
+std::size_t Program::Impl::prefill_staging_bytes() const {
+    std::size_t need = 0;
+    for (int l = 0; l < kv_layers; ++l)
+        need = std::max(need, std::min(prefill_cap() / kv_blocks.span(l), 2 * std::size_t(logical_pages)) * kv_blocks.span(l));
+    return need;
 }
 
 std::vector<int> Program::Impl::prefill_host_pages(int layer, int visible, bool halves) const {
     const int last_page = std::min(logical_pages - 1, (visible - 1) / kPagedKVPageSize);
     std::vector<int> host;
     for (int i = 0; i <= last_page; ++i) if (!kv_resident_host[prefill_pool_page(i)]) host.push_back(i);
-    const std::size_t fit = (halves ? kv_prefill_scratch.size() / 2 : kv_prefill_scratch.size()) / std::size_t(kv_spans[layer]);
+    const std::size_t fit = (halves ? kv_prefill_scratch.size() / 2 : kv_prefill_scratch.size()) / kv_blocks.span(layer);
     if (host.size() > fit) host.erase(host.begin(), host.end() - std::ptrdiff_t(fit));
     return host;
 }
 
 void Program::Impl::copy_prefill_pages(int layer, bool halves, const std::vector<int>& host, std::size_t from, std::size_t to,
                         cudaStream_t stream) {
-    const std::size_t span = std::size_t(kv_spans[layer]);
+    const std::size_t span = kv_blocks.span(layer);
     const auto* arena = static_cast<const char*>(kv_span().data);
     auto* scratch = prefill_buffer(layer, halves);
     for (std::size_t j = from; j < to;) {
         std::size_t run = 1;
         while (j + run < to && prefill_pool_page(host[j + run]) == prefill_pool_page(host[j]) + run) ++run;
-        CUDA_CHECK(cudaMemcpy2DAsync(scratch + j * span, span, arena + kv_lows[layer] + prefill_pool_page(host[j]) * page_bytes,
+        CUDA_CHECK(cudaMemcpy2DAsync(scratch + j * span, span, arena + kv_blocks.low(layer) + prefill_pool_page(host[j]) * page_bytes,
                                      page_bytes, span, run, cudaMemcpyDefault, stream));
         j += run;
     }
 }
 
 void Program::Impl::publish_shared_kv_pages() {
-    if (!kv_shared_owner.size()) return;
+    if (!kv_blocks.shared()) return;
     std::vector<int> owner(page_owner.size(), -1);
     for (std::size_t i = 0; i < page_users.size(); ++i)
         if (page_users[i] > 1) owner[i] = page_owner[i];
-    kv_shared_owner.copy_from_host(owner.data(), kv_shared_owner.size());
-    kv_shared_logical.copy_from_host(page_index.data(), kv_shared_logical.size());
+    kv_blocks.publish_shared(owner, page_index);
 }
 
 void Program::Impl::setup_kv_slots() {
-    const int layers = kv_layers, S = sequences;
-    kv_cache_active = kv_slots;
-    // Keep one additional quota doubling as virtual capacity. Every rank holds a
-    // slot page for each layer and lane, so sizing does not move the page tables.
-    const bool adaptive_quota = allocate_kv_by_heat && !tuning.kv_cache_slots;
-    if (adaptive_quota)
-        kv_slots = std::max(kv_cache_active, std::min(2 * kv_cache_active, logical_pages * 16));
-    const int slot_pages = kv_slots / 16;
-    const bool shared = share_kv_blocks && sequences > 1;
-    kv_stride_ext = logical_pages + slot_pages * (shared ? S : 1);
-    const auto dev = context.device();
-    const auto* arena = static_cast<const char*>(kv_span().data);
-    auto& spans = kv_spans; auto& lows = kv_lows;
-    spans.assign(layers, 0); lows.assign(layers, 0);
-    std::size_t total = 0;
-    kv_resolve.assign(layers, {});
-    for (int l = 0; l < layers; ++l) {
-        const auto view = kv->batch_layer_view(l);
-        const PagedPlaneView* planes[4] = {&view.k_pages, &view.v_pages, &view.k_scale_pages, &view.v_scale_pages};
-        std::int64_t lo = std::numeric_limits<std::int64_t>::max(), hi = 0;
-        for (int p = 0; p < 4; ++p) {
-            const auto offset = static_cast<const char*>(planes[p]->data()) - arena;
-            lo = std::min<std::int64_t>(lo, offset);
-            hi = std::max<std::int64_t>(hi, offset + std::int64_t(planes[p]->head_stride_bytes()) * view.num_kv_heads);
-            kv_resolve[l].planes[p] = {static_cast<char*>(const_cast<void*>(planes[p]->data())),
-                                       int(planes[p]->head_stride_bytes()), int(planes[p]->row_stride_bytes())};
-        }
-        lows[l] = lo;
-        spans[l] = (hi - lo + 255) / 256 * 256;
-        kv_resolve[l].heads = view.num_kv_heads;
-        total += std::size_t(spans[l]) * S * slot_pages;
-    }
-    kv_cache_rank_bytes = slot_pages ? total / slot_pages : 0;
-    kv_slot_memory = DemandDeviceBuffer(dev, total);
-    kv_slot_memory.ensure(kv_cache_rank_bytes * (kv_cache_active / 16), context.stream());
-    if (adaptive_quota) {
-        kv_cache_control = DeviceBuffer(dev, sizeof(int));
-        kv_cache_control.copy_from_host(&kv_cache_active, sizeof(int));
-    }
-    kv_ext = DeviceBuffer(dev, std::size_t(layers) * S * kv_stride_ext * sizeof(std::int64_t));
-    const std::size_t blocks = std::size_t(logical_pages) * 16;
-    kv_slot_of_block = DeviceBuffer(dev, std::size_t(layers) * S * blocks * sizeof(int));
-    kv_block_of_slot = DeviceBuffer(dev, std::size_t(layers) * S * kv_slots * sizeof(int));
-    kv_stamp = DeviceBuffer(dev, std::size_t(layers) * S * kv_slots * sizeof(unsigned));
-    kv_referenced = DeviceBuffer(dev, std::size_t(layers) * S * kv_slots);
-    kv_clock = DeviceBuffer(dev, std::size_t(layers) * S * 2 * sizeof(unsigned));
-    // Per layer: the MTP catch-up resolves its layer on a side stream while the trunk resolves others.
-    kv_resolve_work = DeviceBuffer(dev, std::size_t(layers) * S * (1 + 2 * 2048) * sizeof(int));
-    kv_stats = DeviceBuffer(dev, 5 * sizeof(unsigned long long));
-    kv_stats.fill(0);
-    if (shared) {
-        kv_shared_owner = DeviceBuffer(dev, page_owner.size() * sizeof(int));
-        kv_shared_logical = DeviceBuffer(dev, page_owner.size() * sizeof(int));
-        kv_shared_owner.fill(0xff);
-    }
-    if (allocate_kv_by_heat) {
-        kv_page_misses = DeviceBuffer(dev, page_owner.size() * sizeof(unsigned));
-        kv_page_misses.fill(0);
-        kv_chunk_heat.resize(kv_tier.chunks());
-    }
-    kv_resident = DeviceBuffer(dev, page_owner.size());
-    kv_resident.fill(0);
+    KvBlockCache::Setup setup;
+    setup.sequences = sequences;
+    setup.logical_pages = logical_pages;
+    setup.page_bytes = page_bytes;
+    setup.pool_pages = page_owner.size();
+    setup.blocks = kv_slots;
+    setup.resizable = (allocate_kv_by_heat || tuning.shared_arbitration) && !tuning.kv_cache_slots;
+    setup.shared = share_kv_blocks;
+    // The draft layer can materialize historical KV during catch-up. Its cache
+    // must follow the lane's own proposal history even when target pages are shared.
+    setup.unshared_layer = native_draft ? draft_layer.indexed : -1;
+    setup.count_page_misses = allocate_kv_by_heat;
+    const RegionScope scope(regions.kv.id());
+    kv_blocks.prepare(context.device(), *kv, kv_span().data, kv_layers, setup, context.stream());
+    if (allocate_kv_by_heat) kv_chunk_heat.resize(kv_tier.chunks());
     kv_resident_host.assign(page_owner.size(), 0);
-    kv_clock.fill(0);
-    // Slot pages: record offsets that land each layer's planes in its slot memory.
-    std::vector<std::int64_t> ext(std::size_t(layers) * S * kv_stride_ext, 0);
-    auto* memory = static_cast<char*>(kv_slot_memory.data());
-    for (int l = 0; l < layers; ++l) {
-        // The draft layer can materialize historical KV during catch-up. Its cache
-        // must follow the lane's own proposal history even when target pages are shared.
-        const bool share_layer = shared && (!mtp_depth || l != draft_layer.indexed);
-        for (int q = 0; q < S; ++q)
-            for (int p = 0; p < slot_pages * (share_layer ? S : 1); ++p) {
-                const auto sequence = share_layer ? p / slot_pages : q;
-                const auto rank = p % slot_pages;
-                ext[(std::size_t(l) * S + q) * kv_stride_ext + logical_pages + p] =
-                    (memory + std::size_t(rank) * kv_cache_rank_bytes + sequence * spans[l]) - arena - lows[l];
-            }
-        memory += std::size_t(spans[l]) * S;
-        auto& a = kv_resolve[l];
-        a.tables = static_cast<const std::int64_t*>(kv->batch_layer_view(l).k_pages.records.page_offsets.data);
-        a.ext = static_cast<std::int64_t*>(kv_ext.data()) + std::size_t(l) * S * kv_stride_ext;
-        a.resident = static_cast<const unsigned char*>(kv_resident.data());
-        a.page_bytes = std::int64_t(page_bytes);
-        a.logical_pages = logical_pages; a.stride_ext = kv_stride_ext; a.slots = kv_slots;
-        a.slot_of_block = static_cast<int*>(kv_slot_of_block.data()) + std::size_t(l) * S * blocks;
-        a.block_of_slot = static_cast<int*>(kv_block_of_slot.data()) + std::size_t(l) * S * kv_slots;
-        a.stamp = static_cast<unsigned*>(kv_stamp.data()) + std::size_t(l) * S * kv_slots;
-        a.referenced = static_cast<unsigned char*>(kv_referenced.data()) + std::size_t(l) * S * kv_slots;
-        a.clock = static_cast<unsigned*>(kv_clock.data()) + std::size_t(l) * S * 2;
-        a.stats = static_cast<unsigned long long*>(kv_stats.data());
-        a.quota = static_cast<const int*>(kv_cache_control.data());
-        a.page_misses = static_cast<unsigned*>(kv_page_misses.data());
-        a.shared_owner = share_layer ? static_cast<const int*>(kv_shared_owner.data()) : nullptr;
-        a.shared_logical = share_layer ? static_cast<const int*>(kv_shared_logical.data()) : nullptr;
-        a.work = static_cast<int*>(kv_resolve_work.data()) + std::size_t(l) * S * (1 + 2 * 2048);
-    }
-    CUDA_CHECK(cudaMemcpy(kv_ext.data(), ext.data(), ext.size() * sizeof(std::int64_t), cudaMemcpyHostToDevice));
     report(tuning.diagnostics, LogLevel::Info, "Qwen4 offload: KV block cache, %d blocks per sequence and layer, %.2f GiB\n",
-                 kv_cache_active, kv_slot_memory.committed_bytes() / 1073741824.0);
+                 kv_blocks.active(), kv_blocks.bytes() / 1073741824.0);
 }
 
 void Program::Impl::resize_kv_cache(int slots) {
-    if (slots < 16 || slots > kv_slots || slots % 16) throw std::invalid_argument("invalid KV block cache quota");
     context.synchronize();
-    const auto bytes = kv_cache_rank_bytes * (slots / 16);
-    kv_slot_memory.ensure(bytes, context.stream());
-    for (int lane = 0; lane < sequences; ++lane) clear_kv_slots(lane);
+    regions.kv.declare(0, std::max(regions.kv.held(), kv_blocks.bytes_for(slots)));
+    kv_blocks.resize(slots, context.stream(), cache_resize);
     context.synchronize();
-    kv_slot_memory.trim(bytes);
-    kv_cache_active = slots;
-    kv_cache_control.copy_from_host(&slots, sizeof(slots));
-}
-
-void Program::Impl::clear_kv_slots(int slot) {
-    if (!kv_slots) return;
-    const std::size_t blocks = std::size_t(logical_pages) * 16;
-    for (auto& a : kv_resolve) {
-        CUDA_CHECK(cudaMemsetAsync(a.slot_of_block + slot * blocks, 0xff, blocks * sizeof(int), context.stream()));
-        CUDA_CHECK(cudaMemsetAsync(a.block_of_slot + std::size_t(slot) * kv_slots, 0xff, kv_slots * sizeof(int), context.stream()));
-        CUDA_CHECK(cudaMemsetAsync(a.stamp + std::size_t(slot) * kv_slots, 0, kv_slots * sizeof(unsigned), context.stream()));
-        CUDA_CHECK(cudaMemsetAsync(a.referenced + std::size_t(slot) * kv_slots, 0, kv_slots, context.stream()));
-    }
+    regions.kv.declare(regions.kv.held());
 }
 
 bool Program::Impl::adapt_kv_budget(const std::vector<double>& counts, bool allow_move) {
-    if (!kv_page_misses.size() || measured_link_bytes_per_ms <= 0) return false;
+    if (!kv_blocks.counts_page_misses() || measured_link_bytes_per_ms <= 0) return false;
     // Compare displaced bus bytes over the same routing window. Overlap and reuse make these
     // estimates noisy, so require a clear gain before moving even one allocation chunk.
     for (auto& value : kv_chunk_heat) value *= 0.5;
     if (!allow_move) {
-        kv_page_misses.fill(0);
+        kv_blocks.reset_page_misses();
         return false;
     }
-    std::vector<unsigned> misses(page_owner.size());
-    kv_page_misses.copy_to_host(misses.data(), kv_page_misses.size());
-    kv_page_misses.fill(0);
+    const auto misses = kv_blocks.take_page_misses();
     const double block_bytes = double(page_bytes) * geometry.compression / (kPagedKVPageSize * kv_layers);
     for (std::size_t page = 0; page < misses.size(); ++page) {
         if (!misses[page] || page_owner[page] < 0) continue;

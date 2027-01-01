@@ -8,7 +8,7 @@
 namespace shifter_native::ops {
 
 // SQ values are bits per weight; SIQ (codebook) values are bits per 4 weights.
-enum class PackedRowEncoding : int { SQ4 = 4, SQ5 = 5, SQ6 = 6, SQ8 = 8, SIQ300 = 12, SIQ350 = 14, SIQ425 = 17 };
+enum class PackedRowEncoding : int { SQ4 = 4, SQ5 = 5, SQ6 = 6, SQ8 = 8, SQ9 = 9, SIQ300 = 12, SIQ350 = 14, BF16 = 16, SIQ425 = 17 };
 
 #if defined(__CUDACC__)
 #define SHIFTER_ENCODING_FN __host__ __device__
@@ -19,6 +19,15 @@ enum class PackedRowEncoding : int { SQ4 = 4, SQ5 = 5, SQ6 = 6, SQ8 = 8, SIQ300 
 // SIQ3.50 one book of 4 INT8 magnitudes (256 or 1,024 entries) with 4 sign bits above the index.
 SHIFTER_ENCODING_FN constexpr bool codebook_encoding(PackedRowEncoding e) {
     return e == PackedRowEncoding::SIQ300 || e == PackedRowEncoding::SIQ350 || e == PackedRowEncoding::SIQ425;
+}
+// Rows that kernels compute in floating point: SQ9 codes and plain BF16 values (no scales, no rotation).
+SHIFTER_ENCODING_FN constexpr bool float_encoding(PackedRowEncoding e) {
+    return e == PackedRowEncoding::SQ9 || e == PackedRowEncoding::BF16;
+}
+// Encodings with two state bits for every four weights. SQ8 and SQ9 are plain signed integers. SQ9 packs 32 values in
+// 36 bytes, least significant bit first; every value is exact in BF16 and FP16, and no 8-bit operand holds it.
+SHIFTER_ENCODING_FN constexpr bool grouped_encoding(PackedRowEncoding e) {
+    return e == PackedRowEncoding::SQ4 || e == PackedRowEncoding::SQ5 || e == PackedRowEncoding::SQ6;
 }
 SHIFTER_ENCODING_FN constexpr int quad_bits(PackedRowEncoding e) { return codebook_encoding(e) ? int(e) : 4 * int(e); }
 // Packed code bytes of `columns` weights (a multiple of 32 for SIQ, 8 for SQ).
@@ -31,6 +40,10 @@ struct PackedExpertSlots {
     const std::uint8_t* groups;
     const std::uint8_t* scales;
     long long code_stride, group_stride, scale_stride;
+    const int* transient_slots = nullptr;
+    const std::uint8_t* transient_codes = nullptr;
+    const std::uint8_t* transient_groups = nullptr;
+    const std::uint8_t* transient_scales = nullptr;
 };
 
 struct PackedRows {
@@ -52,7 +65,15 @@ __device__ inline int resolve_packed_expert(PackedRows& bank, int expert) {
     if (!bank.expert_slots) return expert;
     const auto& layout = *bank.expert_slots;
     const int slot = layout.slots[expert];
-    if (slot < 0) return expert;
+    if (slot < 0) {
+        if (!layout.transient_slots) return expert;
+        const int transient = layout.transient_slots[expert];
+        if (transient < 0) return expert;
+        bank.codes = layout.transient_codes + transient * layout.code_stride;
+        if (bank.groups) bank.groups = layout.transient_groups + transient * layout.group_stride;
+        bank.scales = layout.transient_scales + transient * layout.scale_stride;
+        return 0;
+    }
     bank.codes = layout.codes + slot * layout.code_stride;
     if (bank.groups) bank.groups = layout.groups + slot * layout.group_stride;
     bank.scales = layout.scales + slot * layout.scale_stride;
@@ -65,8 +86,9 @@ bool prepare_packed_expert_layout(PackedRows&, PackedRowEncoding, int rows, int 
 
 // BF16 router projection for width 2048: output[column][row] = bf16(sum_k input[column][k] * weights[row][k])
 // with FP32 accumulation on tensor cores. Windows of 17..384 columns are far faster than the generic GEMM.
+// `uniform` keeps one tensor-core schedule for one to sixteen columns, so a column's logits do not depend on the window.
 cudaError_t router_logits_mma(const void* weights, const void* input, void* output, int rows,
-                              int width, int columns, cudaStream_t stream);
+                              int width, int columns, cudaStream_t stream, bool uniform = false);
 
 cudaError_t materialize_packed_rows(PackedRows rows, PackedRowEncoding encoding, int width,
                                     int first, int count, void* output, cudaStream_t stream);
@@ -113,7 +135,7 @@ cudaError_t prepare_packed_a16(const void* input, const std::int8_t* signs, floa
 // Packed SQ6-G4A1S1 head, up to 32 FP32 H512 columns. Scratch holds two BF16 parts per input.
 // Past four columns one CTA covers every column, so each head row is read once.
 cudaError_t project_sq6_g4_head(PackedRows bank, const float* input, void* scratch,
-                                int width, int rows, int columns, void* output, cudaStream_t stream);
+                                int width, int rows, int columns, void* output, cudaStream_t stream, bool fp32 = false);
 // Packed SQ4-G4A1S1 head, two to 32 FP32 H512 columns, with the same scratch.
 cudaError_t project_sq4_g4_head(PackedRows bank, const float* input, void* scratch,
                                 int width, int rows, int columns, void* output, cudaStream_t stream);
@@ -134,6 +156,17 @@ cudaError_t round_columns_bf16(const float* input, void* output, int width, int 
 // share one rounded input.
 cudaError_t project_g4_rounded(PackedRows bank, int bits, const void* rounded, int width, int rows, int columns,
                                void* output, cudaStream_t stream);
+// The same for chosen rows of a packed SQ4, SQ5, SQ6 or SQ8 bank: output row r is bank row row_map[r], or bank row 0 where the
+// map is negative. Up to 32 columns; `rows` is a multiple of 16 and the bank is untiled.
+[[nodiscard]] constexpr bool projects_mapped_rows(PackedRowEncoding encoding) {
+    using E = PackedRowEncoding;
+    return encoding == E::SQ4 || encoding == E::SQ5 || encoding == E::SQ6 || encoding == E::SQ8;
+}
+// The rows list[0 .. *count), read on the device, with the arithmetic of project_g4_rounded, each into its own place of `output` [columns][rows].
+cudaError_t project_listed_rows(PackedRows bank, int bits, const std::int32_t* list, const std::int32_t* count, const void* rounded, int width,
+                                int rows, int columns, void* output, cudaStream_t stream);
+cudaError_t project_mapped_rows(PackedRows bank, PackedRowEncoding encoding, const std::int32_t* row_map, const void* rounded,
+                                int width, int rows, int columns, void* output, cudaStream_t stream);
 // Groups of four contiguous columns share each packed row; columns is two, three, or a multiple of four.
 cudaError_t project_packed_a16_four(PackedRows, PackedRowEncoding, const float*, int width, int rows,
                                     int first, void* output, cudaStream_t stream, int columns = 4);

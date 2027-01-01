@@ -5,21 +5,58 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  backend:
+    strategy:
+      matrix:
+        include:
+          - {name: hip, target: rocm}
+          - {name: sycl, target: oneapi}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Build the compact wheels
+      - name: Make room for the vendor toolchain
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+      - name: Build the wheel
+        run: |
+          docker build --target ${{ matrix.target }} -f tools/release/Dockerfile -t shifter-release-${{ matrix.name }} tools/release
+          mkdir backend
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/source:ro" -v "$PWD/backend:/backend" \
+            shifter-release-${{ matrix.name }} python3.12 /source/tools/release/build_backend.py ${{ matrix.name }} \
+            --work /tmp/shifter-build --output /backend --jobs "$(nproc)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backend-${{ matrix.name }}
+          path: backend/
+          compression-level: 0
+          if-no-files-found: error
+
+  build:
+    needs: backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: backend-*
+          path: backend/
+          merge-multiple: true
+      - name: Make room for the CUDA toolchain
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+      - name: Build the compact wheel with all backends
         run: |
           docker build --target build -f tools/release/Dockerfile -t shifter-release-build tools/release
           mkdir dist
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD:/source:ro" -v "$PWD/dist:/release" shifter-release-build \
+            -v "$PWD:/source:ro" -v "$PWD/dist:/release" -v "$PWD/backend:/backend:ro" shifter-release-build \
             /opt/python/cpython-3.12-linux-x86_64-gnu/bin/python3.12 /source/tools/release/build_wheels.py \
-            --work /tmp/shifter-build --output /release --revision "$GITHUB_SHA" --jobs "$(nproc)"
+            --work /tmp/shifter-build --output /release --revision "$GITHUB_SHA" --jobs "$(nproc)" \
+            --hip-wheel /backend/hip --sycl-wheel /backend/sycl
       - name: Archive the pinned Python runtime
         run: |
           docker run --rm --user "$(id -u):$(id -g)" \
@@ -37,8 +74,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [sm8x, sm120a]
-    runs-on: [self-hosted, linux, x64, cuda, "${{ matrix.backend }}"]
+        backend: [sm8x, sm120a, hip, sycl, mixed]
+    runs-on: [self-hosted, linux, x64, "${{ matrix.backend }}"]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -48,17 +85,25 @@ jobs:
         with:
           name: release-candidates
           path: dist/
-      - name: Install and serve with each wheel on Ubuntu 22.04
+      - name: Install and serve with the release wheel
         env:
-          SHIFTER_TEST_SERVING_MODEL: ${{ vars.SHIFTER_TEST_SERVING_MODEL }}
+          SHIFTER_QWEN4_MODEL: ${{ vars.SHIFTER_QWEN4_MODEL }}
           BACKEND: ${{ matrix.backend }}
         run: |
-          test -n "$SHIFTER_TEST_SERVING_MODEL"
-          model="$(realpath -e "$SHIFTER_TEST_SERVING_MODEL")"
+          test -n "$SHIFTER_QWEN4_MODEL"
+          model="$(realpath -e "$SHIFTER_QWEN4_MODEL")"
           test -f "$model" && test -r "$model"
-          docker build --target runtime -f tools/release/Dockerfile -t shifter-release-runtime tools/release
+          target=runtime; devices=()
+          case "$BACKEND" in sm8x|sm120a|mixed) devices+=(--gpus all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility);; esac
+          case "$BACKEND" in hip|mixed) devices+=(--device /dev/kfd);; esac
+          case "$BACKEND" in sycl|mixed) target=runtime-intel;; esac
+          case "$BACKEND" in hip|sycl|mixed)
+            devices+=(--device /dev/dri)
+            for node in /dev/dri/renderD*; do devices+=(--group-add "$(stat -c %g "$node")"); done;;
+          esac
+          docker build --target "$target" -f tools/release/Dockerfile -t shifter-release-runtime tools/release
           mkdir -p qualification
-          docker run --rm --gpus all --user "$(id -u):$(id -g)" -e HOME=/tmp -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+          docker run --rm "${devices[@]}" --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/source:ro" -v "$PWD/dist:/release:ro" -v "$PWD/qualification:/qualification" \
             -v "$model:/checkpoint.gguf:ro" shifter-release-runtime \
             /opt/python/cpython-3.12-linux-x86_64-gnu/bin/python3.12 /source/tools/release/verify_wheels.py qualify \
@@ -85,7 +130,7 @@ jobs:
         with:
           pattern: qualification-*
           path: reports/
-      - name: Match the tested hashes for both GPU paths
+      - name: Match the tested hashes for every backend
         run: |
           python3 tools/release/verify_wheels.py confirm --output dist --reports reports --revision "$GITHUB_SHA"
       - name: Stage GitHub runtime assets and PyPI launcher

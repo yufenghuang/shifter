@@ -1,4 +1,5 @@
 import threading
+import json
 import time
 
 import numpy as np
@@ -196,7 +197,9 @@ def test_unchunked_prefill_rejects_work_larger_than_iteration_budget():
     assert execution.batches == []
 
 
-def test_speculative_work_uses_transaction_and_reports_request_local_counts():
+def test_speculative_work_uses_transaction_and_reports_request_local_counts(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHIFTER_ROUND_LOG", str(log := tmp_path / "rounds.jsonl"))
+
     class Session:
         depth = 2
         vocabulary = 64
@@ -256,6 +259,9 @@ def test_speculative_work_uses_transaction_and_reports_request_local_counts():
     live = scheduler.serving_snapshot()
     assert (live.prefill, live.decode, live.proposed, live.accepted) == (1, 3, 2, 2)
     assert live.prefill_seconds > 0 and not live.prefill_in_flight
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [event[3:] for event in events if event[0] == "commit"] == [[None, 0, 1, []], [2, 2, 3, []]]     # the exact committed tokens
+    assert [event[3:] for event in events if event[0] == "step"] == [["prefill", 1, 0, 0, 1, 1], ["verify", 1, 1, 0, 1, 3]]
 
 
 def test_serial_speculative_binding_queues_additional_requests():
@@ -441,6 +447,61 @@ def test_turn_end_consumes_final_token_before_checkpoint_and_cleanup():
     assert any(not batch.outputs.any() for batch in execution.batches)
 
 
+def test_a_reader_that_leaves_with_the_last_token_does_not_lose_the_turn():
+    """The service stops reading, and cancels, when it sees the end token: the state behind the whole answer is kept all the same."""
+    execution = StatefulExecution(capacity=1)
+    model = deployment("demo", execution)
+    model = ModelDeployment(**{**vars(model), "recurrent_checkpoints": {"boundaries": ["turn_end"]}})
+    scheduler = ContinuousBatchScheduler([model])
+    first = scheduler.submit(model, [1], policy(1))
+    stream = scheduler.generate(first)
+    assert next(stream) == 2
+    stream.close()                      # as the service does: the request may not be over yet
+    second = scheduler.submit(model, [1, 2, 7], policy(1))
+    assert collect(scheduler, second) == [8]
+    scheduler.close()
+    assert second.cached_prompt_tokens == 2
+
+
+def test_a_whole_answer_gives_its_slot_back_while_others_go_on():
+    """Its last step comes before the rounds of the requests that still generate, with or without a drafter."""
+    from types import SimpleNamespace
+    from shifter.runtime.scheduler import Operation
+
+    execution = StatefulExecution(capacity=2)
+    model = deployment("demo", execution)
+    scheduler = ContinuousBatchScheduler([model])
+    lane = next(iter(scheduler._lanes.values()))
+    def running(ident, **more):
+        return SimpleNamespace(**{**dict(id=ident, terminal=False, cancelled=False, finalize_turn=False, speculative_session=None, speculative_pending=None,
+                                         prompt_position=1, input_tokens=[1], output_tokens=[2], history_length=2, slot=0), **more})
+    whole = running("whole", finalize_turn=True)
+    for other in (running("rounds", slot=1, speculative_session=object(), speculative_pending=2), running("steps", slot=1)):
+        lane.running[:] = [other, whole]
+        work = scheduler._plan(lane)
+        assert work.plan.operation is Operation.FINALIZE and work.requests == (whole,)
+    lane.running.clear()
+    scheduler.close()
+
+
+def test_the_first_token_does_not_wait_for_the_checkpoint_of_the_prompt():
+    execution = StatefulExecution(capacity=1)
+    model = deployment("demo", execution)
+    model = ModelDeployment(**{**vars(model), "recurrent_checkpoints": {"boundaries": ["prefill_end"]}})
+    scheduler = ContinuousBatchScheduler([model])
+    snapshot, release, seen = execution.resources.snapshot, threading.Event(), []
+    def held(slot):
+        seen.append(release.wait(10))
+        return snapshot(slot)
+    execution.resources.snapshot = held
+    request = scheduler.submit(model, [1, 2, 3], policy(2))
+    stream = scheduler.generate(request)
+    assert next(stream) == 4 and not release.is_set()
+    release.set()
+    assert list(stream) == [5] and seen == [True]
+    scheduler.close()
+
+
 def test_checkpoint_configuration_rejects_a_backend_without_state_snapshots():
     execution = Execution()
     model = deployment("demo", execution)
@@ -540,6 +601,111 @@ def test_speculative_verification_batches_when_recipe_declares_support(joint_com
     assert (live.decode, live.accepted) == ((2, 1) if cancel_during_verify else (4, 2))
 
 
+def _overlapping_speculation(events, fail_begin=False):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    class Session:
+        depth = 1
+        vocabulary = 64
+
+        def __init__(self, slot):
+            self.slot = slot
+
+        def prefill_chunk(self, tokens, _start, final):
+            if not final:
+                return None
+            scores = np.zeros(64, np.float32)
+            scores[tokens[-1] + 1] = 10
+            return scores
+
+        def accept_initial(self, _token):
+            pass
+
+        def close(self):
+            pass
+
+    class Speculation:
+        depth = 1
+        capacity = 4
+        supports_batch_verification = True
+        supports_batch_commit = True
+        supports_overlapped_rounds = True
+
+        def admit(self, slot):
+            return Session(slot)
+
+        def begin_round(self, sessions, pending, counts, samplers):
+            events.append(("begin", tuple(s.slot for s in sessions)))
+            if fail_begin:
+                raise RuntimeError("draft failed")
+            proposals = tuple(SpeculativeProposal(tuple([token + 1] * count)) for token, count in zip(pending, counts))
+            future = Future()
+            future.set_result(None)
+            return SimpleNamespace(sessions=sessions, proposals=proposals, future=future)
+
+        def finish_round(self, handle):
+            events.append(("finish", tuple(s.slot for s in handle.sessions)))
+            handle.future.result()
+            verifications = []
+            for proposal in handle.proposals:
+                scores = []
+                for token in (*proposal.tokens, proposal.tokens[-1] + 1):
+                    row = np.zeros(64, np.float32)
+                    row[token] = 10
+                    scores.append(row)
+                verifications.append(SpeculativeVerification(proposal, np.asarray(scores)))
+            return handle.proposals, tuple(verifications)
+
+        def commit_round(self, sessions, verifications, decisions):
+            events.append(("commit", tuple(s.slot for s in sessions)))
+
+        def abandon_rounds(self):
+            events.append(("abandon",))
+
+        def flush_rounds(self):
+            events.append(("flush",))
+
+    return Speculation()
+
+
+def test_overlapped_speculative_rounds_keep_two_groups_in_flight_and_match_serial_tokens():
+    events = []
+    execution = Execution(capacity=2)
+    execution.speculation = lambda: _overlapping_speculation(events)
+    model = deployment("demo", execution, max_sequences=2)
+    scheduler = ContinuousBatchScheduler([model])
+    with scheduler._condition:
+        first = scheduler.submit(model, [1], policy(7))
+        second = scheduler.submit(model, [5], policy(7))
+    assert collect(scheduler, first) == [2, 3, 4, 5, 6, 7, 8]
+    assert collect(scheduler, second) == [6, 7, 8, 9, 10, 11, 12]
+    scheduler.close()
+    kinds = [event[0] for event in events]
+    # both groups are begun before the first is finished; a finished group is committed, then begun again before the
+    # other group finishes; the queue is flushed once the rounds end
+    assert kinds[:5] == ["begin", "begin", "finish", "commit", "begin"]
+    assert events[0][1] != events[1][1] and events[4][1] == events[2][1]
+    assert kinds.count("flush") >= 1 and kinds[-1] == "flush"
+    assert execution.resources.released and sorted(execution.resources.released) == [0, 1]
+
+
+def test_overlapped_round_failure_fails_the_requests_and_still_flushes():
+    events = []
+    execution = Execution(capacity=2)
+    execution.speculation = lambda: _overlapping_speculation(events, fail_begin=True)
+    model = deployment("demo", execution, max_sequences=2)
+    scheduler = ContinuousBatchScheduler([model])
+    with scheduler._condition:
+        first = scheduler.submit(model, [1], policy(5))
+        second = scheduler.submit(model, [5], policy(5))
+    for request in (first, second):
+        with pytest.raises(RuntimeError, match="draft failed"):
+            collect(scheduler, request)
+    scheduler.close()
+    assert events[-2:] == [("abandon",), ("flush",)]      # work that waits for a round that will not commit is released first
+
+
 def test_completed_argmax_avoids_resampling_only_for_neutral_greedy_policy(monkeypatch):
     from shifter.processing import GenerationSampler
     from dataclasses import replace
@@ -574,6 +740,64 @@ def test_completed_argmax_avoids_resampling_only_for_neutral_greedy_policy(monke
             assert bool(samples)==should_sample
             assert omitted == ([] if should_sample else [0, 1])
         finally:scheduler.close()
+
+
+@pytest.mark.parametrize("offered", [False, True])
+def test_a_step_of_several_requests_takes_the_backends_tokens_or_draws_them_together(offered):
+    """Greedy requests take the backend's best tokens where it offers them; any other step draws all its rows in one call, if the
+    backend has one. Each request gets the tokens it gets alone."""
+    from dataclasses import replace
+    from shifter.processing import GenerationSampler
+
+    class Rows(Execution):
+        batch_argmax = offered
+
+        def __init__(self, joint):
+            super().__init__(capacity=2, block_first=True)
+            self.joint, self.drawn, self.asked = joint, [], []
+
+        def create_sampler(self, policy):
+            execution = self
+
+            class Sampler(GenerationSampler):
+                @staticmethod
+                def batch_sample(samplers, scores, histories):
+                    if not execution.joint:
+                        return None
+                    execution.drawn.append(len(samplers))
+                    return [s.sample(row, history) for s, row, history in zip(samplers, scores, histories)]
+            return Sampler(policy)
+
+        def execute_batch(self, batch):
+            result = super().execute_batch(batch)
+            if len(set(batch.sequences.tolist())) == 2:
+                self.asked.append(batch.request_argmax and not batch.return_scores)
+            if batch.request_argmax and not batch.return_scores:
+                return replace(result, scores=None, greedy_tokens=result.scores.argmax(-1))
+            return result
+
+    def run(settings, joint=True):
+        execution = Rows(joint)
+        model = deployment("demo", execution)
+        scheduler = ContinuousBatchScheduler([model])
+        requests = [scheduler.submit(model, [1], resolve_generation({"max_tokens": 6, **settings[0]}, {}, set(), 100))]
+        assert execution.entered.wait(1)
+        requests.append(scheduler.submit(model, [20], resolve_generation({"max_tokens": 6, **settings[1]}, {}, set(), 100)))
+        execution.release.set()
+        try:
+            assert [collect(scheduler, request) for request in requests] == [[2, 3, 4, 5, 6, 7], [21, 22, 23, 24, 25, 26]]
+        finally:
+            scheduler.close()
+        assert execution.asked
+        return execution
+
+    greedy, sampled = {"temperature": 0}, {"temperature": 0.1, "top_k": 1, "seed": 3}
+    both = run([greedy, greedy])
+    assert all(both.asked) == any(both.asked) == offered
+    assert bool(both.drawn) == (not offered)
+    mixed = run([greedy, sampled])
+    assert not any(mixed.asked) and set(mixed.drawn) == {2}
+    assert not run([greedy, sampled], joint=False).drawn
 
 
 def test_speculative_argmax_reuse_preserves_penalty_fallback(monkeypatch):
@@ -627,7 +851,7 @@ def test_greedy_commit_respects_each_rejection_stop_budget_and_cancellation():
                     request=Request(model,(1,),policy)
                     calls=[];request.speculative_session=SimpleNamespace(commit=lambda *args:calls.append(args))
                     scheduler=ContinuousBatchScheduler.__new__(ContinuousBatchScheduler)
-                    scheduler._lanes={id(execution):SimpleNamespace(checkpoint_boundaries=(), checkpoint_interval=0)}
+                    scheduler._lanes={id(execution):SimpleNamespace(checkpoint_token_ids=(), checkpoint_boundaries=(), checkpoint_interval=0)}
                     proposal=SpeculativeProposal((11,12,13))
                     verification=SpeculativeVerification(proposal,None,greedy_tokens=np.asarray(ids,np.int32))
                     scheduler._commit_speculative(request,proposal,verification)
@@ -653,6 +877,7 @@ def test_greedy_commit_respects_each_rejection_stop_budget_and_cancellation():
     (4096, 1024, 1024, 1024),
 ])
 def test_prefill_uses_turn_budget(speculative, chunk, batch, idle, mixed):
+    from types import SimpleNamespace
     from shifter.runtime.planning import Operation
     from shifter.runtime.requests import Request
 
@@ -666,7 +891,7 @@ def test_prefill_uses_turn_budget(speculative, chunk, batch, idle, mixed):
     prompt.slot, stream.slot = 0, 1
     stream.prompt_position = 1
     if speculative:
-        prompt.speculative_session = stream.speculative_session = object()
+        prompt.speculative_session = stream.speculative_session = SimpleNamespace(depth=1)
         stream.speculative_pending = 3
     try:
         with scheduler._condition:
@@ -676,8 +901,7 @@ def test_prefill_uses_turn_budget(speculative, chunk, batch, idle, mixed):
                 assert work.plan.operation is Operation.PREFILL
                 assert work.plan.token_count == idle
                 lane.running.append(stream)
-                lane.iteration = 3
-                lane.cursor = 0
+                lane.iteration, prompt.turn = 3, -1         # the prompt's turn
                 work = scheduler._plan(lane)
                 assert work.plan.operation is Operation.PREFILL
                 assert work.plan.token_count == mixed
@@ -720,6 +944,29 @@ def test_auto_mixed_prefill_budget_is_shared_across_prompts_and_lanes():
         scheduler.close()
 
 
+def test_a_prompt_chunk_ends_where_it_would_without_other_prompts():
+    from shifter.runtime.requests import Request
+
+    execution = Execution()
+    execution.resources.batch_size = 64
+    model = deployment("prefill", execution, prefill_chunk_size=8, max_batch_tokens=12)
+    scheduler = ContinuousBatchScheduler([model])
+    lane = scheduler._lanes[id(execution)]
+    first, second = (Request(model, (token,) * 20, policy()) for token in (1, 2))
+    first.slot, second.slot = 0, 1
+    try:
+        with scheduler._condition:
+            try:
+                lane.running = [first, second]
+                assert [item.token_count for item in scheduler._plan(lane).plan.items] == [8]     # not 8 and a rest of 4
+                second.prompt_position = 16
+                assert sorted(item.token_count for item in scheduler._plan(lane).plan.items) == [4, 8]    # its own end fits
+            finally:
+                lane.running.clear()
+    finally:
+        scheduler.close()
+
+
 def test_ready_speculative_batches_do_not_starve_prefill_rows():
     from types import SimpleNamespace
     from shifter.runtime.planning import Operation
@@ -728,13 +975,13 @@ def test_ready_speculative_batches_do_not_starve_prefill_rows():
     for index in range(6):
         pending_prefill = index in (1, 3)
         requests.append(SimpleNamespace(
-            id=str(index), slot=index, terminal=False, cancelled=False,
+            id=str(index), slot=index, terminal=False, cancelled=False, finalize_turn=False,
             speculative_session=SimpleNamespace(depth=1),
             speculative_pending=None if pending_prefill else 2,
             input_tokens=[1], prompt_position=0 if pending_prefill else 1, checkpoint_branch=0,
-            policy=SimpleNamespace(max_tokens=100), output_tokens=[2], history_length=2,
+            policy=SimpleNamespace(max_tokens=100), output_tokens=[2], history_length=2, media=None, turn=0, deployment=SimpleNamespace(context_size=128),
         ))
-    lane = SimpleNamespace(running=requests, cursor=0, execution=object(),
+    lane = SimpleNamespace(running=requests, turn=0, iteration=0, drafted_last=False, execution=object(),
                            speculation=SimpleNamespace(supports_batch_verification=True),
                            max_batch_tokens=8, max_sequences=6, prefill_chunk_size=4,
                            chunked_prefill=True, checkpoint_interval=0)
@@ -744,6 +991,78 @@ def test_ready_speculative_batches_do_not_starve_prefill_rows():
         if work.plan.operation is Operation.PREFILL:
             prefilled.add(work.requests[0].id)
     assert prefilled == {'1', '3'}
+
+
+def test_a_new_method_inherits_batching_rollback_completion_and_slot_reuse():
+    """A method with a window of five and its own acceptance lengths (Review 007 R03): the scheduler knows neither. Requests finish inside a
+    window while their neighbours go on, near-finished ones stay in the shared round, and later requests take over the slots."""
+    kept, rounds, open_slots = {}, [], set()
+
+    class Session:
+        depth, vocabulary = 5, 64
+
+        def __init__(self, slot):
+            assert slot not in open_slots
+            open_slots.add(slot)
+            self.slot, self.rounds = slot, 0
+            kept[slot] = []
+
+        def prefill_chunk(self, tokens, _start, final):
+            scores = np.zeros(64, np.float32)
+            scores[tokens[-1] + 1] = 10
+            return scores if final else None
+
+        def accept_initial(self, _token):
+            pass
+
+        def propose(self, pending, count, _sampler):
+            self.pending, self.rounds = pending, self.rounds + 1
+            right = (self.slot + self.rounds) % (count + 1)          # so many drafts are right, then one is wrong
+            return SpeculativeProposal(tuple(pending + 1 + i if i < right else 60 for i in range(count)))
+
+        def verify(self, proposal):
+            scores = np.zeros((len(proposal.tokens) + 1, 64), np.float32)
+            for row, token in enumerate((self.pending, *proposal.tokens)):
+                scores[row, min(token + 1, 63)] = 10
+            return SpeculativeVerification(proposal, scores)
+
+        def commit(self, _verification, tokens, *_rest):
+            kept[self.slot].extend(tokens)
+
+        def close(self):
+            open_slots.discard(self.slot)
+
+    class Speculation:
+        depth, capacity = 5, 3
+        supports_batch_verification = supports_batch_commit = True
+
+        def admit(self, slot):
+            return Session(slot)
+
+        def verify_batch(self, sessions, proposals):
+            assert len({len(proposal.tokens) for proposal in proposals}) == 1
+            rounds.append(len(sessions))
+            return tuple(session.verify(proposal) for session, proposal in zip(sessions, proposals))
+
+        def commit_batch(self, sessions, verifications, decisions):
+            for session, verification, decision in zip(sessions, verifications, decisions):
+                if decision is not None:
+                    session.commit(verification, *decision)
+
+    execution = Execution(capacity=3)
+    execution.resources.batch_size = 32         # room for three windows of six
+    speculation = Speculation()
+    execution.speculation = lambda: speculation
+    model = deployment("demo", execution, max_sequences=3, max_batch_tokens=32)
+    scheduler = ContinuousBatchScheduler([model])
+    lengths = (3, 11, 17, 6, 2, 9)
+    with scheduler._condition:
+        requests = [scheduler.submit(model, [first], policy(length)) for first, length in enumerate(lengths, 1)]
+    for first, (request, length) in enumerate(zip(requests, lengths), 1):
+        assert collect(scheduler, request) == list(range(first + 1, first + 1 + length))       # exactly as many as asked, none wrong
+    scheduler.close()
+    assert max(rounds) == 3 and not open_slots
+    assert len(execution.resources.released) == len(lengths) and set(execution.resources.released) == {0, 1, 2}
 
 
 @pytest.mark.parametrize("cancel_on_batch", [1, 2], ids=["prefill", "decode"])
@@ -905,3 +1224,35 @@ def test_weighted_prefix_history_keeps_multiple_points_for_one_serving_slot():
     assert index.statistics()["entries"] == 4
     assert index.lookup("model", list(range(9))).position == 8
     assert index.lookup("model", [0, 1, 2, 99]).position <= 3
+
+
+@pytest.mark.parametrize("error", [TypeError("takes 2 arguments"), ValueError("bad shape"), KeyError("layer"),
+                                   PermissionError("denied"), OverflowError("too large"), NotImplementedError("no kernel")])
+@pytest.mark.parametrize("speculative", [False, True])
+def test_a_failure_of_the_engine_is_not_reported_as_a_fault_of_the_request(error, speculative, caplog):
+    from shifter.server.http import _execution_error
+
+    class Broken(Execution):
+        def execute_batch(self, batch):
+            raise error
+
+    execution = Broken(capacity=2)
+    if speculative:
+        execution = Execution(capacity=2)
+        speculation = _overlapping_speculation([])
+        def begin(*args, **kwargs):
+            raise error
+        speculation.begin_round = begin
+        execution.speculation = lambda: speculation
+    model = deployment("demo", execution, max_sequences=2)
+    scheduler = ContinuousBatchScheduler([model])
+    with scheduler._condition:
+        requests = [scheduler.submit(model, [token], policy(5)) for token in (1, 5)]
+    for request in requests:
+        with pytest.raises(RuntimeError) as failure:
+            collect(scheduler, request)
+        assert failure.value.__cause__ is error
+        caplog.clear()
+        assert _execution_error(failure.value).status == 500
+        assert caplog.records[0].exc_info[1].__cause__ is error     # the client gets no reason, the log does
+    scheduler.close()

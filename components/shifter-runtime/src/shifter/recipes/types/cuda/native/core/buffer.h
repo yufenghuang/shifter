@@ -59,7 +59,7 @@ private:
 class CudaHostRegistration {
 public:
     CudaHostRegistration() noexcept = default;
-    // A read-only registration is the only kind that read-only pages (HostBuffer::seal) allow.
+    // Read-only pages (HostBuffer::seal) need `read_only`. A card without read-only registration gets them opened meanwhile.
     CudaHostRegistration(ConstMemorySpan host, Device cuda_device, bool read_only = false);
     ~CudaHostRegistration();
     CudaHostRegistration(const CudaHostRegistration&)            = delete;

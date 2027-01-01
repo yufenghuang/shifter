@@ -28,6 +28,7 @@ include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/ple/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/normalization/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/rope/sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/softmax_attention/sources.cmake")
+target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/block_drafter/block_drafter.cu")
 target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/residual_mix/residual_mix.cu")
 target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/sigmoid_topk/sigmoid_topk.cu")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/moe/sources.cmake")
@@ -38,4 +39,10 @@ target_sources(shifter_native_ops PRIVATE "${qwen4_pointwise}")
 target_sources(shifter_native_ops PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shifter/qwen4_moe/native/qsa.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/expert_slots.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/kv_blocks.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/largest_score.cu"
   "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shifter/qwen4_moe/native/rows.cu")
+# The driver launches kernels of the archive below: as relocatable code the attention tile takes twice as long.
+target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/vision/encoder.cpp")
+target_sources(shifter_native_ops_non_rdc PRIVATE
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/regions/shared/cuda/vision/kernels.cu")

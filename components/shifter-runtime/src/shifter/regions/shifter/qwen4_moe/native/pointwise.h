@@ -1,11 +1,17 @@
 #pragma once
 
+#include "shifter/recipes/types/cuda/native/core/window_tree_rows.h"
+#include "shifter/kernels/cuda/linear/pquant/packed_moe_decode.h"
+#include <span>
+
+#include "shifter/kernels/cuda/linear/pquant/materialize.h"
 #include <cstddef>
 #include <cstdint>
 
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/tensor.h"
 #include "shifter/recipes/types/cuda/native/core/arena.h"
+
 
 namespace shifter_native::models::qwen4_moe {
 
@@ -24,11 +30,12 @@ void inject_and_normalize_segments(Tensor& residual, const Tensor& value, const 
                                   CudaExecutionView execution);
 void prefill_up_mix(const Tensor& low, const Tensor& weights, const Tensor& norm, Tensor& out, CudaExecutionView exec);
 // Large-window hyperconnection stages (see hc_large_prepare in pointwise.cu). The prepare stage updates the
-// residual in place, writes per-token INT8 rotated activations and scales for the down GEMM, the inverse RMS
+// residual in place, writes the activations of the down GEMM (rotated INT8 with a scale per token for SQ8 rows, rotated BF16
+// for SQ9, normalized BF16 for BF16 rows; the four rows of `inject` have that encoding), the inverse RMS
 // of every stream and the four injection logits. The up-mix rebuilds the normalized streams from them.
 void hc_large_prepare(Tensor& residual, const Tensor* pending_value, const Tensor* pending_gates, const float* norm,
-                      const std::int8_t* signs, const std::int8_t* inject_codes, const void* inject_scales,
-                      std::int8_t* codes, float* code_scales, Tensor& inverse, Tensor& injection, float epsilon,
+                      const ops::PackedRows& inject, ops::PackedRowEncoding encoding,
+                      void* codes, float* code_scales, Tensor& inverse, Tensor& injection, float epsilon,
                       CudaExecutionView exec);
 bool supports_hc_large_up_mix_int8(const DeviceCapabilities&);
 // INT8 up-mix (large windows): low is coded per token (amax / 127), the SQ8 up codes/scales are used directly.
@@ -49,13 +56,44 @@ void gdn_control(const Tensor& a, const Tensor& b, const Tensor& a_log, const Te
 void split_attention_query(const Tensor& combined, Tensor& query, Tensor& gate, int head_dim,
                            CudaExecutionView execution);
 bool supports_engram_projection_window(const DeviceCapabilities&, int input_width, int rows);
-void engram_project_four(const Tensor& input, const Tensor& weight, Tensor& output,
-                         CudaExecutionView exec);
+void engram_project_window(const Tensor& input, const Tensor& weight, Tensor& output,
+                           CudaExecutionView exec);
+// Tensor-core form of the window projection for consistent execution (one to eight columns of width 2048, 16-row tiles).
+void engram_project_window_mma(const Tensor& input, const Tensor& weight, Tensor& output, CudaExecutionView exec);
 void add_ple(const Tensor& key, const Tensor& query, const Tensor& value, Tensor& update,
              int columns, CudaExecutionView execution);
+// The Engram update of up to 32 columns, `sequences` windows of columns / sequences each, in two kernels: the same values as
+// normalize_segments, add_ple, dilated_silu and add_rows one after another. `histories[s]` is the sequence's convolution
+// history [full width][history]; `records[s]`, if set, receives the history after each column, else the history advances.
+struct EngramStep {
+    Tensor key, value, residual;                    // [full][columns], [width][columns], [full][columns]
+    Tensor key_gain, query_gain, conv_gain;         // FP32 [full]
+    Tensor convolution;                             // BF16 [taps][full]
+    Tensor gate, norm;                              // scratch like residual
+    std::span<const Tensor> histories;
+    std::span<void* const> records;
+    int dilation = 1;
+    float epsilon = 0.f;
+    // Set: `key` and `value` are written beside this step, on another stream whose work is launched before; they hold once this is not zero.
+    const std::uint32_t* ready = nullptr;
+    // One for each window, whose columns are the rows of a draft tree: each follows its ancestors.
+    const WindowTreeRows* tree = nullptr;
+};
+bool engram_step_supported(const EngramStep& step);
+void launch_engram_step(EngramStep& step, CudaExecutionView execution);
+// Holds the stream until `ready`, as in EngramStep, is not zero.
+void await_word(const std::uint32_t* ready, CudaExecutionView execution);
 void dilated_silu(const Tensor& x, const Tensor& weights, const Tensor& previous, Tensor& next,
                   Tensor& output, int dilation, CudaExecutionView execution);
 void add_rows(Tensor& output, const Tensor& addend, CudaExecutionView execution);
+// Copies each column of `x` (bf16 [2048][count]) to row (pos[i] mod `ring_rows`) of tap `tap` of a bf16 ring
+// [taps][ring_rows][2048] (device-visible memory, such as mapped pinned host memory).
+void record_taps(const Tensor& x, const Tensor& pos, void* ring, int tap, int ring_rows, CudaExecutionView execution);
+// Several sequences: column c belongs to sequence slots.slot[c / slots.width], whose ring follows the rings of the
+// slots before it (`taps` rings of `ring_rows` rows each per slot).
+struct TapColumns { int slot[32]; int width = 1; int taps = 5; };
+void record_taps_batch(const Tensor& x, const Tensor& pos, void* ring, int tap, int ring_rows, const TapColumns& slots,
+                       CudaExecutionView execution);
 void add_shared_expert(Tensor& output, const Tensor& shared, const Tensor& coefficients,
                        CudaExecutionView execution);
 void gather_columns(const Tensor& source, const Tensor& positions, Tensor& output, CudaExecutionView execution);
@@ -69,6 +107,14 @@ bool supports_rounded_route_overlap(const DeviceCapabilities&);
 // shared expert; logits.ne[0] >= experts + 1 is the column stride.
 void select_rounded_routes(const Tensor& logits, int experts, Tensor& ids, Tensor& coefficients,
                            Tensor& shared, CudaExecutionView execution, bool overlap = false);
+// The router projection and the route selection as one kernel, for a verification window of at most sixteen tokens:
+// BF16 weights [2048, 257] and input columns [2048, tokens], logits [257, tokens] as the router writes them, selected
+// into ids, coefficients and shared.  `ticket` is one zeroed word of device memory that only this kernel uses.
+// `prepare`: further blocks quantize the same input for the experts' gate/up projections.
+[[nodiscard]] bool supports_router_routes(const Tensor& input, int experts, int paths);
+void router_routes(const void* weights, const Tensor& input, Tensor& logits, Tensor& ids, Tensor& coefficients,
+                   Tensor& shared, unsigned* ticket, CudaExecutionView execution,
+                   const shifter_native::ops::PackedMoeGateInput& prepare = {});
 void reduce_routes(const Tensor& source, const Tensor& ids, const Tensor& coefficients,
                    Tensor& output, CudaExecutionView execution, const int* order = nullptr);
 

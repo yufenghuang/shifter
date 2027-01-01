@@ -10,9 +10,12 @@
 #include "shifter/regions/shifter/qwen4_moe/native/pointwise.h"
 #include "shifter/kernels/cuda/softmax_attention/kernels/causal/bf16/tiled_mma.cuh"
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 #include "shifter/kernels/cuda/common/host/launch.h"
 
 #include "shifter/regions/shifter/qwen4_moe/native/partitioned_index.cuh"
+#include "shifter/regions/shifter/qwen4_moe/native/listed_select.cuh"
+#include "shifter/regions/shifter/qwen4_moe/native/shared_attention.cuh"
 
 #include <algorithm>
 #include <cub/block/block_radix_sort.cuh>
@@ -20,6 +23,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include "shifter/kernels/cuda/common/cuda/mma.cuh"
+#include "shifter/kernels/cuda/normalization/rmsnorm/kernel/warp.cuh"
+#include "shifter/kernels/cuda/rope/kernels/rotate.cuh"
 
 namespace shifter_native::models::qwen4_moe {
 namespace {
@@ -71,6 +76,63 @@ template <class T> bool can_save_index_vectors(const B* input, const PerRow<T>& 
     bool ok = qwidth % 8 == 0 && kdim % 8 == 0 && aligned(input) && aligned(q);
     for (int i = 0; i < rows; ++i) ok = ok && aligned(keys.rows[i]);
     return ok;
+}
+
+// A warp a head: 16 query heads with their gates, two key heads, two value heads (copied).
+constexpr int kJoinedWarps = 10;
+template<ops::detail::RopeKernelMode Mode>
+__global__ __launch_bounds__(32 * kJoinedWarps) void prepare_joined(const B* joined, int stride, const B* q_gain, const B* k_gain,
+        const int* positions, int position_rows, B* q, B* gate, B* k, B* v, float epsilon) {
+    using B2 = __nv_bfloat162;
+    constexpr int Pairs = 128;
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
+    const int token = blockIdx.y, head = blockIdx.x * kJoinedWarps + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const bool query = head < 16;
+    const auto* row = reinterpret_cast<const B2*>(joined + std::int64_t(token) * stride);
+    const auto* from = row + (query ? head * 2 * Pairs : 16 * 2 * Pairs + (head - 16) * Pairs);
+    if (head >= 18) {
+        if (!v) return;
+        auto* to = reinterpret_cast<B2*>(v) + (token * 2 + head - 18) * Pairs;
+        #pragma unroll
+        for (int i = lane; i < Pairs; i += 32) to[i] = from[i];
+        return;
+    }
+    const auto* gain = reinterpret_cast<const B2*>(query ? q_gain : k_gain);
+    B2 values[4], gains[4];
+    float sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        values[i] = from[lane + 32 * i];
+        gains[i] = gain[lane + 32 * i];
+        if (query) reinterpret_cast<B2*>(gate)[(token * 16 + head) * Pairs + lane + 32 * i] = from[Pairs + lane + 32 * i];
+        const float2 x = __bfloat1622float2(values[i]);
+        sum += x.x * x.x + x.y * x.y;
+    }
+    sum = ops::common::warp_reduce_sum(sum);
+    float inverse = lane == 0 ? rsqrtf(sum / float(2 * Pairs) + epsilon) : 0.f;
+    inverse = __shfl_sync(0xffffffffu, inverse, 0);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        using namespace ops::detail::rmsnorm;
+        const float2 x = __bfloat1622float2(values[i]), g = __bfloat1622float2(gains[i]);
+        values[i] = __floats2bfloat162_rn(apply_epilogue<Epilogue::Offset>(x.x, inverse, g.x, 0.f),
+                                          apply_epilogue<Epilogue::Offset>(x.y, inverse, g.y, 0.f));
+    }
+    // The rotary half: pairs 0 to 15 against pairs 16 to 31, all in the first register.
+    const float2 mine = __bfloat1622float2(values[0]);
+    const float2 peer = {__shfl_xor_sync(0xffffffffu, mine.x, 16), __shfl_xor_sync(0xffffffffu, mine.y, 16)};
+    const bool high = lane & 16;
+    const float2 first = high ? peer : mine, second = high ? mine : peer;
+    float s0, c0, s1, c1;
+    ops::detail::fixed_sincos<Mode>(positions, position_rows, token, 2 * (lane & 15), &s0, &c0);
+    ops::detail::fixed_sincos<Mode>(positions, position_rows, token, 2 * (lane & 15) + 1, &s1, &c1);
+    // The contractions rope_fixed_kernel compiles to, written out: the other order rounds differently.
+    values[0] = high ? __floats2bfloat162_rn(fmaf(first.x, s0, second.x * c0), fmaf(first.y, s1, second.y * c1))
+                     : __floats2bfloat162_rn(fmaf(first.x, c0, -(second.x * s0)), fmaf(first.y, c1, -(second.y * s1)));
+    auto* to = reinterpret_cast<B2*>(query ? q : k) + (query ? token * 16 + head : token * 2 + head - 16) * Pairs;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) to[lane + 32 * i] = values[i];
 }
 
 __device__ float represented(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -326,7 +388,7 @@ __global__ void score_bf16_decode_index(PerRow<const signed char> key_rows,PerRo
 
 __global__ void commit_index(PerRow<const B> raw_rows, const int* positions, const B* gain, PerRow<void> pooled_rows,
                              PerRow<__half> scale_rows, int width, int ratio, int rotary, float theta, float epsilon,
-                             int ring) {
+                             int ring, const int* axes, int axes_stride) {
     const B* raw = raw_rows.at(blockIdx.x);
     void* pooled = pooled_rows.at(blockIdx.x);
     __half* scales = scale_rows.at(blockIdx.x);
@@ -350,7 +412,8 @@ __global__ void commit_index(PerRow<const B> raw_rows, const int* positions, con
         const int half = rotary / 2;
         const bool high = col >= half;
         const int partner = high ? col - half : col + half;
-        normalized = rotated_element(z[col], z[partner], start, col % half, rotary, theta, high);
+        const int pair = col % half, phase = axes ? axes[(pair % 3) * axes_stride + blockIdx.x] : start;
+        normalized = rotated_element(z[col], z[partner], phase, pair, rotary, theta, high);
     }
     const int block = position / ratio;
     if (!scales) {
@@ -368,11 +431,11 @@ __global__ void commit_index(PerRow<const B> raw_rows, const int* positions, con
 }
 
 __global__ void rotary_index(B* x, int first, int step, int dim, int heads, int rotary, float theta,
-                            const int* positions) {
+                            const int* positions, const int* axes, int axes_stride) {
     const int token = blockIdx.x, h = blockIdx.y, pair = threadIdx.x;
     if (pair >= rotary / 2) return;
     const int p = (token * heads + h) * dim + pair;
-    const int position = positions ? positions[token] : first + token * step;
+    const int position = axes ? axes[(pair % 3) * axes_stride + token] : positions ? positions[token] : first + token * step;
     const float a = __bfloat162float(x[p]), b = __bfloat162float(x[p + rotary / 2]);
     x[p] = rotated_element(a, b, position, pair, rotary, theta, false);
     x[p + rotary / 2] = rotated_element(b, a, position, pair, rotary, theta, true);
@@ -992,6 +1055,24 @@ __global__ void merge_attention(const float* parts, const B* gate, B* output, in
 
 } // namespace
 
+bool supports_joined_attention(const Tensor& joined, const Tensor& positions, int dim, int heads, int kv_heads,
+                               int rotary, float theta) {
+    return dim == 256 && heads == 16 && kv_heads == 2 && rotary == 64 && theta == 1.0e7f && joined.dtype == DType::BF16 &&
+           joined.ne[0] == 36 * 256 && reinterpret_cast<std::uintptr_t>(joined.data) % 4 == 0 &&
+           (positions.ne[1] == 1 || positions.ne[1] == 3);
+}
+
+void prepare_joined_attention(const Tensor& joined, const Tensor& q_gain, const Tensor& k_gain, const Tensor& positions,
+                              float epsilon, Tensor& q, Tensor& gate, Tensor& k, Tensor& v, CudaExecutionView exec) {
+    using Mode = ops::detail::RopeKernelMode;
+    const auto kernel = positions.ne[1] == 3 ? prepare_joined<Mode::MropeD256R64> : prepare_joined<Mode::D256R64>;
+    CUDA_CHECK(pdl::launch_overlapped({dim3(2, joined.ne[1]), 32 * kJoinedWarps, 0, exec.stream()}, kernel,
+        bf(joined), int(joined.nb[1] / sizeof(B)), bf(q_gain),
+        bf(k_gain), static_cast<const int*>(positions.data), int(positions.ne[0]), bf(q), bf(gate), bf(k),
+        v.data ? bf(v) : nullptr, epsilon));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void save_index_rows(const Tensor& packed, Tensor& keys, Tensor& queries, const Tensor& positions, int key_dim, CudaExecutionView exec) {
     const auto rows = single(bf(keys));
     const int qwidth = packed.ne[0] - key_dim;
@@ -1006,12 +1087,12 @@ void save_index_rows(const Tensor& packed, Tensor& keys, Tensor& queries, const 
 
 void commit_index_blocks(const Tensor& keys, const Tensor& positions, const Tensor& gain,
                          Tensor& pooled, void* scales, int ratio, int rotary, float theta, float epsilon,
-                         CudaExecutionView exec) {
+                         CudaExecutionView exec, const Tensor& block_axes) {
     if (keys.ne[0] > 128) throw std::invalid_argument("QSA index head exceeds the pooling binding");
     commit_index<<<positions.numel(), 128, 0, exec.stream()>>>(
         single(bf(keys)), static_cast<const int*>(positions.data), bf(gain), single(pooled.data),
         single(static_cast<__half*>(scales)), keys.ne[0],
-        ratio, rotary, theta, epsilon, keys.ne[1]);
+        ratio, rotary, theta, epsilon, keys.ne[1], static_cast<const int*>(block_axes.data), int(block_axes.ne[0]));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1058,9 +1139,10 @@ void restore_index_scores(const Tensor& dots, const Tensor& keys, const void* sc
 }
 
 void index_rope(Tensor& x, int first, int step, int rotary, float theta, CudaExecutionView exec,
-                const int* positions) {
+                const int* positions, const Tensor& axes, int axes_offset) {
+    const auto* table = static_cast<const int*>(axes.data);
     rotary_index<<<dim3(x.ne[2], x.ne[1]), 128, 0, exec.stream()>>>(
-        bf(x), first, step, x.ne[0], x.ne[1], rotary, theta, positions);
+        bf(x), first, step, x.ne[0], x.ne[1], rotary, theta, positions, table ? table + axes_offset : nullptr, int(axes.ne[0]));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1086,8 +1168,23 @@ bool supports_tiled_selected_attention(const DeviceCapabilities& device, int com
 }
 
 bool can_use_compact_decode(int rows, int blocks, int compression, int shortlist_tokens) {
-    return rows >= 1 && rows <= 4 && blocks <= kSortThreads * kCompactSortItems && compression == 4 &&
+    return rows >= 1 && rows <= kCompactDecodeRows && blocks <= kSortThreads * kCompactSortItems && compression == 4 &&
            shortlist_tokens == 2048;
+}
+
+bool qsa_select_listed(const Tensor& packed, const Tensor& meta, const Tensor& keys, const void* scales, Tensor& selected, int first,
+                       MemoryArena& work, CudaExecutionView exec) {
+    const int blocks = keys.ne[1], rows = selected.ne[1];
+    if (exec.capabilities().capability < 80 || blocks < listed_select::kLeastBlocks || blocks > listed_select::kMostBlocks || rows < 128 ||
+        first < 4 * listed_select::kKeep || selected.ne[0] != listed_select::kStride) return false;
+    const auto scope = work.scope();
+    const auto plan = listed_select::plan(blocks, rows, exec.capabilities().multiprocessors, work.capacity() - std::min(work.capacity(), work.used() + 256));
+    if (!plan.parts) return false;
+    const listed_select::Index index{static_cast<const unsigned*>(packed.data), static_cast<const float*>(meta.data),
+                                     static_cast<const signed char*>(keys.data), static_cast<const __half*>(scales), blocks, rows, first};
+    listed_select::launch(index, plan, work.alloc_bytes(plan.bytes, 256).data, static_cast<int*>(selected.data), exec.stream());
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 void qsa_select(Tensor& scores, Tensor& selected, int first, int heads, int ratio,
@@ -1144,13 +1241,7 @@ constexpr int kUnionQueries = 4;
 constexpr int kQueryBlocks = 513;
 constexpr int kUnionCapacity = kUnionQueries * kQueryBlocks;
 constexpr int kUnionStride = kUnionCapacity + 1;
-struct SharedInt8Read {
-    static constexpr bool writes_cache = false;
-    const int2* groups;
-    int stride;
-};
-
-__global__ void build_query_block_union(const int* selected, int stride, int2* descriptors) {
+__global__ void build_query_block_union(const int* selected, int stride, int queries, int2* descriptors) {
     constexpr int Threads = 256;
     constexpr int Items = (kUnionCapacity + Threads - 1) / Threads;
     constexpr int Capacity = Threads * Items;
@@ -1171,7 +1262,7 @@ __global__ void build_query_block_union(const int* selected, int stride, int2* d
         const int query = index / kQueryBlocks;
         const int block = index % kQueryBlocks;
         keys[item] = Missing;
-        if (query >= kUnionQueries) continue;
+        if (query >= kUnionQueries || group + query >= queries) continue;
         const auto* list = selected + std::size_t(group + query) * stride;
         const int valid = list[stride - 1] - 4 * block;
         if (valid <= 0) continue;
@@ -1210,31 +1301,6 @@ __global__ void build_query_block_union(const int* selected, int stride, int2* d
     }
 }
 
-__global__ void merge_one(const float* numerator,const float* denominator,
-                          const __nv_bfloat16* gate,__nv_bfloat16* out,int tokens) {
-    using namespace shifter_native::ops::detail;
-    using G=CausalD256H16Kv2;
-    const int row=blockIdx.x*4+threadIdx.x/32, lane=threadIdx.x%32;
-    if(row>=tokens*G::QHeads)return;
-    const int token=row/G::QHeads,head=row%G::QHeads;
-    const float norm=denominator[causal_stat_index<G>(head,token,0,tokens)];
-    float values[8];
-    #pragma unroll
-    for(int i=0;i<8;++i) {
-        const int d=lane+32*i;
-        const float value=numerator[causal_partial_index<G>(head,d,token,0,tokens)];
-        values[i]=norm>0 ? value/norm : 0.f;
-    }
-    shifter_native::ops::detail::kv::normalized_hadamard_d256_inplace(values,lane);
-    #pragma unroll
-    for(int i=0;i<8;++i) {
-        const auto dst=causal_q_index<G>(head,lane+32*i,token);
-        const auto rounded=__float2bfloat16_rn(values[i]);
-        const float g=__bfloat162float(gate[dst]);
-        const auto multiplier=__float2bfloat16_rn(1.f/(1.f+expf(-g)));
-        out[dst]=__float2bfloat16_rn(__bfloat162float(rounded)*__bfloat162float(multiplier));
-    }
-}
 // Merge the per-split numerators in FP32, then perform the same BF16
 // rounding, inverse rotation and output gating as the separate launches.
 __global__ void merge_decode(const float* numerator, const float* maximum, const float* denominator,
@@ -1276,48 +1342,54 @@ struct IndexedInt8Read {
     const int* selected;
     int stride;
 };
+template<int BlockWidth>
+struct IndexedInt8TreeRead : IndexedInt8Read<BlockWidth> {
+    const WindowTreeRows* tree;
+};
 }
 bool can_share_qsa_blocks(int width, int capacity, int compression, int shortlist_stride,
                           CudaExecutionView exec) {
-    return compression == 4 && width % kUnionQueries == 0 && width >= exec.multiprocessor_count() &&
+    return compression == 4 && width >= exec.multiprocessor_count() &&
            shortlist_stride == 4 * kQueryBlocks && capacity <= (1 << 18);
 }
 
 void attend_selected_int8(const Tensor& q, const Tensor& selected, const Tensor& gate, Tensor& out,
-                          const Tensor& positions, int capacity, PagedKVLayerView cache, MemoryArena& work, CudaExecutionView exec, int compression) {
+                          const Tensor& positions, int capacity, PagedKVLayerView cache, MemoryArena& work, CudaExecutionView exec, int compression, const WindowTreeRows* tree) {
     using namespace shifter_native::ops::detail;
     using G=CausalD256H16Kv2;
     using S=Int8KvGroupedInstance<G,1>::Schedule;
     const auto scope=work.scope();
     const int width=q.ne[2];
-    const bool compact_decode = width <= 4 && selected.ne[0] == kCompactDecodeStride;
+    const bool compact_decode = width <= kCompactDecodeRows && selected.ne[0] == kCompactDecodeStride;
+    if (tree && !compact_decode) throw std::logic_error("this sparse attention takes no draft tree");
     // Compact verification rows keep the one-query partition, so each row reduces exactly as decode.
     const int splits = std::clamp(exec.multiprocessor_count() / (G::KVHeads * (compact_decode ? 1 : width)), 1, 16);
     CausalKvPartition partition{splits,splits,6};
     const bool share_blocks = can_share_qsa_blocks(width, capacity, compression, selected.ne[0], exec) &&
         gate.ne[0] == q.ne[0] * q.ne[1] && splits == 1;
-    const auto partial=allocate_causal_partials(work,G::QHeads,width,splits,1);
     const auto batch=single_row_paged_kv_batch_view(ConstPagedKVLayerView(cache));
     const auto planes=make_quantized_causal_cache_view<Int8KvReadView>(batch);
     const auto operands=make_causal_operands(q,positions,out,0.0625f,capacity);
     if (share_blocks) {
-        const int groups = width / kUnionQueries;
+        const int groups = (width + kUnionQueries - 1) / kUnionQueries;
         auto storage = work.alloc_bytes(std::size_t(groups) * kUnionStride * sizeof(int2));
         auto* descriptors = static_cast<int2*>(storage.data);
         build_query_block_union<<<groups, 256, 0, exec.stream()>>>(
-            static_cast<const int*>(selected.data), selected.ne[0], descriptors);
-        using SharedSchedule = Int8KvGroupedInstance<G, kUnionQueries>::Schedule;
-        launch_int8_kv_grouped_mma<G, SharedSchedule, false, false, false, SharedInt8Read, true, true>(
-            operands, planes, {descriptors, kUnionStride}, partition, partial.view(), exec.stream(), true);
-        const auto scratch = partial.view();
-        merge_one<<<(width * G::QHeads + 3) / 4, 128, 0, exec.stream()>>>(
-            scratch.acc, scratch.sum, bf(gate), bf(out), width);
+            static_cast<const int*>(selected.data), selected.ne[0], width, descriptors);
+        const shared_attention::Cache keys{planes.keys, planes.values, planes.key_scales, planes.value_scales,
+                                           planes.tables, planes.table_rows, planes.table_stride};
+        shared_attention::launch<kUnionQueries>(bf(q), descriptors, kUnionStride, keys, operands.scale, bf(gate), bf(out), width, exec.stream());
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    const auto partial=allocate_causal_partials(work,G::QHeads,width,splits,1);
     const auto* ids = static_cast<const int*>(selected.data);
     if (compact_decode) {
         using Read = IndexedInt8Read<4>;
+        if (tree)
+            launch_int8_kv_grouped_mma<G,S,false,false,false,IndexedInt8TreeRead<4>,true,true>(
+                operands, planes, {{ids, kCompactDecodeStride}, tree}, partition, partial.view(), exec.stream(), true);
+        else
         launch_int8_kv_grouped_mma<G,S,false,false,false,Read,true,true>(
             operands, planes, {ids, kCompactDecodeStride}, partition, partial.view(), exec.stream(), true);
         const auto scratch = partial.view();
@@ -1364,7 +1436,7 @@ void commit_index_blocks(const QsaRows& rows, const Tensor& positions, const Ten
     commit_index<<<positions.numel(), 128, 0, exec.stream()>>>(
         per_row<const B>(rows, rows.ring), static_cast<const int*>(positions.data), bf(gain),
         per_row<void>(rows, rows.pooled), per_row<__half>(rows, rows.scales), width, ratio, rotary, theta,
-        epsilon, ring);
+        epsilon, ring, nullptr, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1434,27 +1506,28 @@ std::size_t qsa_index_selection_workspace(int blocks, int rows) {
 std::size_t qsa_tiled_selection_workspace(int context, int rows) {
     const auto bitmap = std::size_t((std::min(context, kQsaSparseTiledMaxVisible) + 31) / 32)
         * rows * sizeof(int);
-    const auto descriptors = std::size_t(rows / kUnionQueries) * kUnionStride * sizeof(int2);
+    const auto descriptors = std::size_t((rows + kUnionQueries - 1) / kUnionQueries) * kUnionStride * sizeof(int2);
     return std::max(bitmap, descriptors);
 }
 
 bool qsa_resolves_sparse_pages(const Tensor& q, const Tensor& selected,
                                const QsaWorkload& workload, ConstPagedKVLayerView cache) {
-    return cache.storage == KvCacheStorage::Int8HadamardVector && q.ne[2] <= 4 &&
+    return cache.storage == KvCacheStorage::Int8HadamardVector && 
         (selected.ne[0] == kCompactDecodeStride ||
-         selected.ne[0] == workload.selection_budget + workload.compression);
+         (q.ne[2] <= 4 && selected.ne[0] == workload.selection_budget + workload.compression));
 }
 
 QsaBinding qsa_dense(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
                const Tensor& positions, const Tensor& row, PagedKVLayerView cache,
                PagedKVBatchLayerView batch_cache, const QsaWorkload& workload,
-               MemoryArena& work, Tensor& out, CudaExecutionView exec) {
+               MemoryArena& work, Tensor& out, CudaExecutionView exec, const WindowTreeRows* tree, const Tensor& slots) {
     const int rows = q.ne[2];
     const bool tuned = use_tuned_qsa(q.ne[0], q.ne[1], cache.num_kv_heads, workload.flexible);
     const bool protected_kv = cache.storage == KvCacheStorage::Int8HadamardVector;
     const auto binding = qsa_binding(false, tuned, protected_kv, rows, workload, false);
     const float scale = 1.f / std::sqrt(float(q.ne[0]));
-    if (binding != QsaBinding::Causal) ops::kv_cache_append(k, v, positions, cache, exec);
+    if (tree && binding != QsaBinding::CachedVerify) throw std::logic_error("only the cached verification attention reads a draft tree");
+    if (binding != QsaBinding::Causal) ops::kv_cache_append(k, v, tree ? slots : positions, cache, exec);
     if (binding == QsaBinding::Paged) {
         ops::paged_attention(q, positions, nullptr, scale, cache, out, exec);
     } else if (binding == QsaBinding::Fresh) {
@@ -1463,7 +1536,7 @@ QsaBinding qsa_dense(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     } else if (binding == QsaBinding::CachedVerify) {
         ops::detail::int8_vector_kv_verify_cached(q, positions, scale, cache,
             {1, std::uint32_t(std::min(workload.context_capacity, workload.dense_limit)), true},
-            work, out, exec);
+            work, out, exec, tree);
     } else if (binding == QsaBinding::ProtectedTiled) {
         attend_protected_tiled(q, nullptr, out, positions, workload.visible, cache, work, exec);
     } else {
@@ -1480,13 +1553,46 @@ QsaBinding qsa_dense(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     return binding;
 }
 
+namespace {
+__global__ void move_row(signed char* keys, signed char* values, __half* key_scales, __half* value_scales, const std::int64_t* table,
+                         B* index, int index_dim, int ring, int start, std::uint32_t path, int count) {
+    namespace kv = ops::detail::kv;
+    using Layout = kv::Int8VectorLayout;
+    const int plane = blockIdx.x, head = blockIdx.y, at = threadIdx.x * 4;
+    auto* codes = plane ? values : keys;
+    auto* scales = plane ? value_scales : key_scales;
+    // A path's row n is at least n, so in this order a thread reads every row before it is written.
+    for (int n = 1; n < count; ++n) {
+    const int from = start + int(window_tree::on_path(path, n)), to = start + n;
+    if (from == to) continue;
+    const auto source = table[from >> kv::kPageShift], target = table[to >> kv::kPageShift];
+    *reinterpret_cast<unsigned*>(codes + Layout::code_offset(target, head, at, to & kv::kPageMask)) =
+        *reinterpret_cast<const unsigned*>(codes + Layout::code_offset(source, head, at, from & kv::kPageMask));
+    if (!threadIdx.x) scales[Layout::scale_offset(target, head, to & kv::kPageMask)] = scales[Layout::scale_offset(source, head, from & kv::kPageMask)];
+    if (!plane && !head)
+        for (int i = threadIdx.x; i < index_dim; i += blockDim.x)
+            index[std::int64_t(to % ring) * index_dim + i] = index[std::int64_t(from % ring) * index_dim + i];
+    }
+}
+} // namespace
+
+void move_cache_path(PagedKVLayerView cache, const Tensor& index_keys, int start, std::uint32_t path, int count, CudaExecutionView exec) {
+    if (cache.storage != KvCacheStorage::Int8HadamardVector || cache.head_dim != 256) throw std::invalid_argument("no row move for this KV format");
+    move_row<<<dim3(2, cache.num_kv_heads), 64, 0, exec.stream()>>>(static_cast<signed char*>(cache.k_pages.data()),
+        static_cast<signed char*>(cache.v_pages.data()), static_cast<__half*>(cache.k_scale_pages.data()),
+        static_cast<__half*>(cache.v_scale_pages.data()), static_cast<const std::int64_t*>(cache.k_pages.records.page_offsets.data),
+        static_cast<B*>(index_keys.data), int(index_keys.ne[0]), int(index_keys.ne[1]), start, path, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 QsaBinding qsa_sparse(const Tensor& q, const Tensor& gate, const Tensor& positions, const Tensor& selected,
                 PagedKVLayerView cache, PagedKVLayerView staged, const QsaWorkload& workload,
-                MemoryArena& work, Tensor& out, CudaExecutionView exec) {
+                MemoryArena& work, Tensor& out, CudaExecutionView exec, const WindowTreeRows* tree) {
     const bool tuned = use_tuned_qsa(q.ne[0], q.ne[1], cache.num_kv_heads, workload.flexible);
     const bool protected_kv = cache.storage == KvCacheStorage::Int8HadamardVector;
     const auto binding = qsa_binding(true, tuned, protected_kv, q.ne[2], workload,
         supports_tiled_selected_attention(exec.capabilities(), workload.compression));
+    if (tree && binding != QsaBinding::SelectedInt8) throw std::logic_error("this sparse attention takes no draft tree");
     if (binding == QsaBinding::Paged || binding == QsaBinding::ProtectedTiled) {
         if (binding == QsaBinding::ProtectedTiled)
             attend_protected_tiled(q, &selected, out, positions, workload.visible, staged, work, exec);
@@ -1497,7 +1603,7 @@ QsaBinding qsa_sparse(const Tensor& q, const Tensor& gate, const Tensor& positio
         scale_sigmoid(flat, gate, exec);
     } else if (binding == QsaBinding::SelectedInt8) {
         attend_selected_int8(q, selected, gate, out, positions, workload.context_capacity,
-                             staged, work, exec, workload.compression);
+                             staged, work, exec, workload.compression, tree);
     } else if (binding == QsaBinding::SelectedTiled) {
         attend_selected_tiled(q, selected, gate, out, positions, workload.visible, cache, work, exec);
     } else {

@@ -4,6 +4,7 @@
 #include "shifter/kernels/cuda/kv_cache/kernels/write/bf16.cuh"
 #include "shifter/kernels/cuda/kv_cache/kernels/write/int8.cuh"
 #include "shifter/kernels/cuda/kv_cache/kernels/write/int8_vector.cuh"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 
 #include <stdexcept>
 
@@ -52,8 +53,13 @@ void launch_quantized(const WriteArguments& a, Metadata metadata, cudaStream_t s
     }();
     const dim3 grid  = Page ? dim3(common::div_up(a.width + 7, 8), G::KVHeads)
                             : dim3(common::div_up(a.width * G::KVHeads, 8), 1, Batch ? a.batch : 1);
-    kernel<<<grid, 256, 0, stream>>>(
-        a.k, a.v, a.positions, metadata, static_cast<std::int8_t*>(a.keys), static_cast<std::int8_t*>(a.values),
+    const auto launch = [&](auto&&... args) {
+        if constexpr (Storage == KvCacheStorage::Int8HadamardVector)   // waits for its producer
+            CUDA_CHECK(pdl::launch_overlapped({grid, 256, 0, stream}, kernel, args...));
+        else
+            kernel<<<grid, 256, 0, stream>>>(args...);
+    };
+    launch(a.k, a.v, a.positions, metadata, static_cast<std::int8_t*>(a.keys), static_cast<std::int8_t*>(a.values),
         static_cast<__half*>(a.key_scales), static_cast<__half*>(a.value_scales), a.width);
 }
 

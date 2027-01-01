@@ -107,11 +107,10 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
                                                gate_record, out);
     if (verifier_schedule().gdn_shared_qk && access.width == 4 && grid.y <= 2 &&
         access.heads.H_qk == 16 && access.heads.H_v == 32) {
-        recurrent_record_kernel<Masked, true><<<grid, block, 0, stream>>>(access);
+        CUDA_CHECK(pdl::launch_overlapped({grid, block, 0, stream}, recurrent_record_kernel<Masked, true>, access));
     } else {
-        recurrent_record_kernel<Masked><<<grid, block, 0, stream>>>(access);
+        CUDA_CHECK(pdl::launch_overlapped({grid, block, 0, stream}, recurrent_record_kernel<Masked, false>, access));
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
@@ -142,7 +141,15 @@ void launch_recurrent_commit_and_record(
 void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                              const Tensor& beta, float scale, ConstStateFieldView initial_state,
                              const Tensor& valid_columns, Tensor& key_record, Tensor& value_record,
-                             Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+                             Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                             const WindowTreeRows* trees) {
+    if (trees) {
+        // The columns of each window are the rows of a draft tree.
+        if (valid_columns.data || q.ne[2] > int(window_tree::kRows)) throw std::invalid_argument("invalid draft trees of a GDN recurrence");
+        CUDA_CHECK(pdl::launch_overlapped({dim3(unsigned(v.ne[1]), unsigned(q.ne[3]), unsigned(kStateDim / kBlockDv)), dim3(common::kWarpSize, kNumWarps, 1), 0, stream},
+            recurrent_record_tree_kernel, record_access<false>(q, k, v, g, beta, scale, initial_state, valid_columns, key_record, value_record, gate_record, out), trees));
+        return;
+    }
     if (valid_columns.data == nullptr) {
         launch_recurrent_record_fixed<false>(q, k, v, g, beta, scale, initial_state, valid_columns,
                                              key_record, value_record, gate_record, out, stream);

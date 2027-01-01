@@ -1,10 +1,12 @@
 #include "shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/packed_products.h"
 
+#include "shifter/kernels/cuda/common/host/launch.h"
 #include "shifter/kernels/cuda/common/cuda/mma.cuh"
 #include "shifter/kernels/cuda/common/cuda/pipeline.cuh"
 #include "shifter/kernels/cuda/linear/pquant/packed_codes.cuh"
 #include "shifter/kernels/cuda/linear/pquant/channel_quant.cuh"
 #include "shifter/regions/shared/cuda/moe/kernels/cuda/groupwise_int/workspace.h"
+#include "shifter/recipes/types/cuda/native/core/device_capabilities.h"
 
 #include <utility>
 #include <algorithm>
@@ -381,18 +383,20 @@ void launch_direct_t(PackedRows packed, const group::GroupedStorage& groups, int
                      int rb_first = 0, int rb_count = 0) {
     using Cfg = direct::PConfig<Code, Down, Warps, Tokens>;
     if (!rb_count) rb_count = Cfg::row_blocks;
-    static int sms = 0;
-    if (!sms) CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    const int sms = shifter_native::ops::common::per_device([] {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        return usable_multiprocessors(device);
+    });
     const int jobs = std::min(count, count / Tokens + S::experts);
     direct::build_job_meta<<<(jobs + 255) / 256, 256, 0, exec.stream()>>>(groups, job_meta, Tokens, jobs);
     CUDA_CHECK(cudaMemsetAsync(counter, 0, sizeof(int), exec.stream()));
     const auto run = [&]<bool SlotBacked>() {
         auto kernel = direct::direct_persistent<Code, Down, Warps, Tokens, CTAS, SlotBacked>;
-        static bool configured = false;
-        if (!configured) {
+        shifter_native::ops::common::per_device([&] {
             CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::psmem));
-            configured = true;
-        }
+            return 0;
+        });
         kernel<<<sms * CTAS, Cfg::threads, Cfg::psmem, exec.stream()>>>(packed, groups, job_meta, activations,
             static_cast<B*>(result.data), counter, rb_first, rb_count);
     };
@@ -568,10 +572,10 @@ PackedRoutedSchedule select_packed_routed_schedule(int tokens, PackedRowEncoding
     const bool siq = codebook_encoding(gate_format);
     const bool sq56 = gate_format == PackedRowEncoding::SQ5 || gate_format == PackedRowEncoding::SQ6;
     // Codebook banks use direct kernels for narrow batches. SM86 also uses them
-    // for SQ4 banks, where the direct schedule is preferred across these widths.
-    const bool sq4_direct = gate_format == PackedRowEncoding::SQ4 && device.capability == 86;
-    const int direct_min = siq || sq4_direct ? 9 : sq56 ? sq56_min : 768;
-    const int direct_tile = tokens >= 1536 ? kDirectTokens : (siq || sq56 || sq4_direct) && tokens < 128 ? 16 : 32;
+    // for SQ4, SQ5 and SQ6 banks, where the direct schedule is preferred across these widths.
+    const bool narrow_direct = siq || (device.capability == 86 && gate_format != PackedRowEncoding::SQ8);
+    const int direct_min = narrow_direct ? 9 : sq56 ? sq56_min : 768;
+    const int direct_tile = tokens >= 1536 ? kDirectTokens : (narrow_direct || sq56) && tokens < 128 ? 16 : 32;
     const bool narrow_gap = !siq && !sq56 && tokens >= 1408 && tokens < 1536;   // SQ4: the 32-token tile loses here
     const bool direct = direct_enabled && tokens >= direct_min && !narrow_gap && tokens <= 4096 && gate_tile == 128 &&
         down_tile == 128;

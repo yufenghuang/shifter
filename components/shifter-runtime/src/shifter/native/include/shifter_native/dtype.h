@@ -1,0 +1,19 @@
+#pragma once
+
+#include <cstdint>
+
+namespace shifter_native {
+
+enum class DType : std::uint8_t {
+    BF16       = 0,
+    FP32       = 1,
+    I32        = 2,
+    U8         = 3,
+    I64        = 4,
+    I8         = 5,
+    FP16       = 6,
+    U32        = 8,
+    U64        = 9,
+};
+
+} // namespace shifter_native

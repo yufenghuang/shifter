@@ -14,8 +14,8 @@ void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
     (void)detail::gated_delta_net::select_fold_geometry(spec);
-    if (spec.record_capacity <= 0 || spec.record_capacity > kMaximumReplayRows || spec.width < 2 ||
-        spec.width > 16 || spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
+    if (spec.record_capacity <= 0 || spec.record_capacity > kMaximumReplayRows || spec.width < 1 ||
+        spec.width > detail::gated_delta_net::kMaximumReplayColumns || spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
     if (spec.layers > std::numeric_limits<std::int32_t>::max() / spec.record_capacity) {

@@ -3,8 +3,10 @@
 #include <cuda_runtime.h>
 
 #include "shifter/recipes/types/cuda/native/core/allocation_budget.h"
+#include "shifter/recipes/types/cuda/native/core/device.h"
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace shifter_native {
@@ -68,6 +70,7 @@ public:
     [[nodiscard]] DecodeGraphDefinition finish();
 
 private:
+    std::unique_ptr<DeviceCaptureScope> device_;    // until the recording ends
     cudaStream_t stream_;
 };
 

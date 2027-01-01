@@ -1,5 +1,14 @@
 # Shifter changelog
 
+## 0.3.0
+
+- Add native AMD HIP and Intel SYCL support alongside NVIDIA CUDA.
+- Run a single model across multiple GPUs, including mixed vendors.
+- Add DFlash2 speculative decoding, tree verification and prompt lookup.
+- Support image inputs with BF16, SQ4 and SQ8 vision projectors.
+- Improve expert and KV cache offloading, memory management and concurrent inference.
+- Improve prefill and decoding performance and add live throughput reporting.
+
 ## 0.2.0
 
 - Add Qwen4-35B-A3B serving with SQ and SIQ quantization and MTP decoding.

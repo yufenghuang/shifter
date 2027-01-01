@@ -1,16 +1,13 @@
 """Assemble a general CUDA wheel and a staged Blackwell wheel of the same ABI."""
 
 import argparse
-import base64
-import csv
-from hashlib import sha256
-from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZipFile
 
 from check_wheel import BLACKWELL_METADATA, CUDA_METADATA, blackwell_members, check_wheel
+from combine_backend_wheels import write_wheel
 
 
 def combine(general: Path, blackwell: Path, output_dir: Path) -> Path:
@@ -41,23 +38,9 @@ def combine(general: Path, blackwell: Path, output_dir: Path) -> Path:
 
         with TemporaryDirectory(dir=output_dir) as directory:
             staged = Path(directory) / destination.name
-            with ZipFile(staged, "w", compression=ZIP_DEFLATED) as combined:
-                rows = []
-
-                def add(name, data):
-                    combined.writestr(name, data)
-                    digest = base64.urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=")
-                    rows.append((name, "sha256=" + digest, str(len(data))))
-
-                for entry in base.infolist():
-                    if not entry.is_dir() and entry.filename != record:
-                        add(entry.filename, base.read(entry))
-                for name in sorted(members):
-                    add(name, optimized.read(name))
-                add(BLACKWELL_METADATA, optimized.read(CUDA_METADATA))
-                contents = StringIO(newline="")
-                csv.writer(contents, lineterminator="\n").writerows(rows + [(record, "", "")])
-                combined.writestr(record, contents.getvalue())
+            files = [(entry.filename, base.read(entry)) for entry in base.infolist() if not entry.is_dir() and entry.filename != record]
+            files += [(name, optimized.read(name)) for name in sorted(members)] + [(BLACKWELL_METADATA, optimized.read(CUDA_METADATA))]
+            write_wheel(staged, record, files)
             check_wheel(staged, cuda=True, blackwell=True)
             staged.rename(destination)
     return destination

@@ -36,12 +36,6 @@ struct TileMass {
     float mass;
 };
 
-struct Draw {
-    int column;
-    int tile;
-    float target;
-};
-
 using Rank = unsigned long long;
 struct Filter {
     Rank cutoff;
@@ -125,8 +119,7 @@ __global__ void set_filter(const Rank* ranks, const float* cumulative, int domai
     *out = {cutoff, maximum};
 }
 
-// Use a local maximum for the sum. For a draft column the sum omits that draft,
-// so it can also be used directly as the correction distribution after rejection.
+// Use a local maximum for the sum.
 __global__ void reduce_tiles(const __nv_bfloat16* logits, int domain, int physical,
                              int columns, const SamplingConfig* configs,
                              const int* drafts, const int* extents,
@@ -138,7 +131,6 @@ __global__ void reduce_tiles(const __nv_bfloat16* logits, int domain, int physic
     const auto cfg = configs[row];
     const auto* filter = filters ? filters + blockIdx.y : nullptr;
     const TokenRow prefix{drafts ? drafts + row * (columns - 1) : nullptr, 1};
-    const int excluded = column < extent ? prefix[column] : -1;
     const auto* values = logits + static_cast<std::size_t>(blockIdx.y) * physical;
     const int begin = blockIdx.x * kTile;
     float logits_local[kItems];
@@ -146,7 +138,7 @@ __global__ void reduce_tiles(const __nv_bfloat16* logits, int domain, int physic
     #pragma unroll
     for (int i = 0; i < kItems; ++i) {
         const int token = begin + i * kThreads + threadIdx.x;
-        const float value = token < domain && token != excluded
+        const float value = token < domain
             ? logit(values, token, cfg, prefix, column, filter) : -CUDART_INF_F;
         logits_local[i] = isfinite(value) ? value : -CUDART_INF_F;
         best = fmaxf(best, logits_local[i]);
@@ -170,120 +162,81 @@ __device__ float scale_mass(TileMass tile, float maximum, float temperature) {
     return tile.mass > 0 ? tile.mass * expf((tile.maximum - maximum) / temperature) : 0.0f;
 }
 
-__global__ void choose_draw(const __nv_bfloat16* logits, int physical, int columns,
-                            int tile_count, const SamplingConfig* configs,
-                            const int* positions, int purpose, const int* drafts,
-                            const int* extents, const Filter* filters,
-                            const TileMass* tiles, Draw* draws,
-                            int* tokens, int* counts) {
-    const int row = blockIdx.x;
-    const int extent = extents ? extents[row] : 0;
+// The draw of ordinary decoding at every row's own position: the seed and the scores decide the token, not the round.
+__global__ void draw_rows(const __nv_bfloat16* logits, int domain, int physical, int columns,
+                          int tile_count, const SamplingConfig* configs,
+                          const int* positions, int purpose, const int* drafts,
+                          const int* extents, const Filter* filters,
+                          const TileMass* tiles, int* picks) {
+    const int index = blockIdx.x;
+    const int row = index / columns, col = index % columns;
+    if (col > (extents ? extents[row] : 0)) return;
     const TokenRow prefix{drafts ? drafts + row * (columns - 1) : nullptr, 1};
     const auto cfg = configs[row];
     const float temp = temperature(cfg);
-    __shared__ ReduceFloat::TempStorage scratch;
-    __shared__ float maximum;
-    __shared__ bool draw_here;
-    for (int col = 0; col <= extent; ++col) {
-        const auto* column_tiles = tiles + (row * columns + col) * tile_count;
-        float best = -CUDART_INF_F;
-        for (int tile = threadIdx.x; tile < tile_count; tile += kThreads)
-            best = fmaxf(best, column_tiles[tile].maximum);
-        const float block_best = ReduceFloat(scratch).Reduce(best, Maximum{});
-        if (threadIdx.x == 0) maximum = block_best;
-        __syncthreads();
-        float mass = 0.0f;
-        for (int tile = threadIdx.x; tile < tile_count; tile += kThreads)
-            mass += scale_mass(column_tiles[tile], maximum, temp);
-        const float sum = ReduceFloat(scratch).Sum(mass);
-        if (threadIdx.x == 0) {
-            const int position = positions[row] + (drafts ? col + 1 : 0);
-            draw_here = col == extent;
-            if (!draw_here) {
-                const auto* values = logits + static_cast<std::size_t>(row * columns + col) * physical;
-                const auto* filter = filters ? filters + row * columns + col : nullptr;
-                const float d = logit(values, prefix[col], cfg, prefix, col, filter);
-                const float max_with_draft = fmaxf(d, maximum);
-                const float draft_mass = isfinite(d) ? expf((d - max_with_draft) / temp) : 0.0f;
-                const float other_mass = sum > 0
-                    ? sum * expf((maximum - max_with_draft) / temp) : 0.0f;
-                const float u = sampling_uniform(cfg.seed, position, kSamplePurposeSpeculativeAccept, 0);
-                draw_here = u * (draft_mass + other_mass) >= draft_mass;
+    const auto* column_tiles = tiles + index * tile_count;
+    __shared__ union {
+        ReduceFloat::TempStorage values;
+        Scan::TempStorage scan;
+        ReduceInt::TempStorage reduction;
+    } scratch;
+    __shared__ float maximum, target;
+    __shared__ int selected, tile;
+    float best = -CUDART_INF_F;
+    for (int i = threadIdx.x; i < tile_count; i += kThreads) best = fmaxf(best, column_tiles[i].maximum);
+    const float block_best = ReduceFloat(scratch.values).Reduce(best, Maximum{});
+    if (threadIdx.x == 0) maximum = block_best;
+    __syncthreads();
+    float mass = 0.0f;
+    for (int i = threadIdx.x; i < tile_count; i += kThreads) mass += scale_mass(column_tiles[i], maximum, temp);
+    const float sum = ReduceFloat(scratch.values).Sum(mass);
+    if (threadIdx.x == 0) {
+        float threshold = sampling_uniform(cfg.seed, positions[row] + col, purpose, 0) * sum;
+        tile = -1;
+        selected = domain;
+        for (int i = 0; i < tile_count; ++i) {
+            const float scaled = scale_mass(column_tiles[i], maximum, temp);
+            if (scaled <= 0) continue;
+            const float local_mass = column_tiles[i].mass;
+            tile = i;
+            // Handle the upper endpoint if sum and the ordered tile scan
+            // differ by rounding. The draw remains inside a live tile.
+            target = nextafterf(local_mass, 0);
+            if (threshold < scaled) {
+                target = fminf((threshold / scaled) * local_mass, target);
+                break;
             }
-            if (draw_here) {
-                const int draw_purpose = !drafts ? purpose : col == extent
-                    ? kSamplePurposeSpeculativeBonus : kSamplePurposeSpeculativeCorrection;
-                float threshold = sampling_uniform(cfg.seed, position, draw_purpose, 0) * sum;
-                Draw draw{col, -1, 0.0f};
-                for (int tile = 0; tile < tile_count; ++tile) {
-                    const float scaled = scale_mass(column_tiles[tile], maximum, temp);
-                    if (scaled <= 0) continue;
-                    const float local_mass = column_tiles[tile].mass;
-                    draw.tile = tile;
-                    // Handle the upper endpoint if sum and the ordered tile scan
-                    // differ by rounding. The draw remains inside a live tile.
-                    draw.target = nextafterf(local_mass, 0);
-                    if (threshold < scaled) {
-                        draw.target = fminf((threshold / scaled) * local_mass, draw.target);
-                        break;
-                    }
-                    threshold -= scaled;
-                }
-                draws[row] = draw;
-                for (int i = 0; i < col; ++i) tokens[row * columns + i] = prefix[i];
-                for (int i = col + 1; i < columns; ++i) tokens[row * columns + i] = 0;
-                if (counts) counts[row] = col + 1;
-            }
+            threshold -= scaled;
         }
-        __syncthreads();
-        if (draw_here) return;
     }
-}
-
-__global__ void draw_token(const __nv_bfloat16* logits, int domain, int physical, int columns,
-                           int tile_count, const SamplingConfig* configs, const int* drafts,
-                           const int* extents, const TileMass* tiles,
-                           const Filter* filters, const Draw* draws, int* tokens) {
-    const int row = blockIdx.x;
-    const auto draw = draws[row];
-    if (draw.tile < 0) {
-        if (threadIdx.x == 0) tokens[row * columns + draw.column] = -1;
+    __syncthreads();
+    if (tile < 0) {
+        if (threadIdx.x == 0) picks[index] = -1;
         return;
     }
-    const int column = row * columns + draw.column;
-    const auto* values = logits + static_cast<std::size_t>(column) * physical;
-    const float maximum = tiles[column * tile_count + draw.tile].maximum;
-    const auto cfg = configs[row];
-    const auto* filter = filters ? filters + column : nullptr;
-    const TokenRow prefix{drafts ? drafts + row * (columns - 1) : nullptr, 1};
-    const int excluded = extents && draw.column < extents[row] ? prefix[draw.column] : -1;
-    const int begin = draw.tile * kTile + threadIdx.x * kItems;
+    const auto* values = logits + static_cast<std::size_t>(index) * physical;
+    const auto* filter = filters ? filters + index : nullptr;
+    const float tile_maximum = column_tiles[tile].maximum;
+    const int begin = tile * kTile + threadIdx.x * kItems;
     float masses[kItems];
     float local = 0.0f;
     int last = -1;
     #pragma unroll
     for (int i = 0; i < kItems; ++i) {
         const int id = begin + i;
-        const float value = id < domain && id != excluded
-            ? logit(values, id, cfg, prefix, draw.column, filter) : -CUDART_INF_F;
-        masses[i] = isfinite(value) ? expf((value - maximum) / temperature(cfg)) : 0.0f;
+        const float value = id < domain ? logit(values, id, cfg, prefix, col, filter) : -CUDART_INF_F;
+        masses[i] = isfinite(value) ? expf((value - tile_maximum) / temp) : 0.0f;
         local += masses[i];
         if (masses[i] > 0) last = id;
     }
-    __shared__ union {
-        Scan::TempStorage scan;
-        ReduceInt::TempStorage reduction;
-    } scratch;
-    __shared__ int selected;
-    if (threadIdx.x == 0) selected = domain;
     float prefix_mass;
     Scan(scratch.scan).ExclusiveSum(local, prefix_mass);
     __syncthreads();
-    if (prefix_mass <= draw.target && draw.target < prefix_mass + local) {
+    if (prefix_mass <= target && target < prefix_mass + local) {
         #pragma unroll
         for (int i = 0; i < kItems; ++i) {
             prefix_mass += masses[i];
-            if (masses[i] > 0 && draw.target < prefix_mass) {
+            if (masses[i] > 0 && target < prefix_mass) {
                 atomicMin(&selected, begin + i);
                 break;
             }
@@ -294,7 +247,19 @@ __global__ void draw_token(const __nv_bfloat16* logits, int domain, int physical
         const int last_live = ReduceInt(scratch.reduction).Reduce(last, Maximum{});
         if (threadIdx.x == 0) selected = last_live;
     }
-    if (threadIdx.x == 0) tokens[column] = selected;
+    if (threadIdx.x == 0) picks[index] = selected;
+}
+
+// Keep the drafts that equal their row's draw, then the first draw that differs (or the one after the last draft).
+__global__ void accept_draws(const int* picks, int columns, const int* drafts, const int* extents,
+                             int* tokens, int* counts) {
+    const int row = blockIdx.x;
+    const int* pick = picks + row * columns;
+    const int extent = extents ? extents[row] : 0;
+    int col = 0;
+    while (col < extent && pick[col] == drafts[row * (columns - 1) + col]) ++col;
+    for (int i = 0; i < columns; ++i) tokens[row * columns + i] = i <= col ? pick[i] : 0;
+    if (counts) counts[row] = col + 1;
 }
 
 } // namespace
@@ -312,7 +277,7 @@ std::size_t workspace_bytes(int domain, int columns, int batch, const FilterPlan
     if (domain <= 0 || columns < 1 || columns > 16 || batch < 1 || batch > 8)
         throw std::invalid_argument("invalid full-vocabulary sampling geometry");
     const auto draw_bytes = static_cast<std::size_t>(tile_count(domain)) * columns * batch * sizeof(TileMass)
-        + batch * sizeof(Draw) + 255;
+        + std::size_t(columns) * batch * sizeof(int) + 255;
     if (!filters) return draw_bytes;
     return draw_bytes + std::size_t(domain) * (2 * sizeof(Rank) + 2 * sizeof(float)) +
            std::size_t(columns) * batch * sizeof(Filter) +
@@ -329,7 +294,7 @@ void launch(const Tensor& logits, int domain, const SamplingConfig* configs,
     auto scope = workspace.scope();
     auto* masses = static_cast<TileMass*>(
         workspace.alloc_bytes(static_cast<std::size_t>(tiles) * columns * batch * sizeof(TileMass)).data);
-    auto* draws = static_cast<Draw*>(workspace.alloc_bytes(batch * sizeof(Draw)).data);
+    auto* picks = static_cast<int*>(workspace.alloc_bytes(columns * batch * sizeof(int)).data);
     const auto stream = execution.stream();
     const auto* values = static_cast<const __nv_bfloat16*>(logits.data);
     const auto* ids = drafts ? static_cast<const int*>(drafts->data) : nullptr;
@@ -368,13 +333,12 @@ void launch(const Tensor& logits, int domain, const SamplingConfig* configs,
     reduce_tiles<<<dim3(tiles, columns * batch), kThreads, 0, stream>>>(
         values, domain, logits.ne[0], columns, configs, ids, lengths, support, masses);
     CUDA_CHECK(cudaGetLastError());
-    choose_draw<<<batch, kThreads, 0, stream>>>(
-        values, logits.ne[0], columns, tiles, configs, static_cast<const int*>(positions.data),
-        purpose, ids, lengths, support, masses, draws, result,
-        counts ? static_cast<int*>(counts->data) : nullptr);
+    draw_rows<<<columns * batch, kThreads, 0, stream>>>(
+        values, domain, logits.ne[0], columns, tiles, configs, static_cast<const int*>(positions.data),
+        purpose, ids, lengths, support, masses, picks);
     CUDA_CHECK(cudaGetLastError());
-    draw_token<<<batch, kThreads, 0, stream>>>(
-        values, domain, logits.ne[0], columns, tiles, configs, ids, lengths, masses, support, draws, result);
+    accept_draws<<<batch, 1, 0, stream>>>(
+        picks, columns, ids, lengths, result, counts ? static_cast<int*>(counts->data) : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -12,8 +12,6 @@ target_sources(shifter_native_model_execution PRIVATE
   "${qwen4_native}/execution/layers.cpp"
   "${qwen4_native}/execution/linear.cpp"
   "${qwen4_native}/execution/mtp.cpp"
-  "${qwen4_native}/memory/expert_file_residency.cpp"
-  "${qwen4_native}/memory/expert_residency.cpp"
   "${qwen4_native}/memory/expert_tier.cpp"
   "${qwen4_native}/memory/kv_stream.cpp"
   "${qwen4_native}/state/index.cpp"

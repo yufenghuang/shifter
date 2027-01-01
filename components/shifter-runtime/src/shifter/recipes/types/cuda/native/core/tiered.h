@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace shifter_native {
@@ -23,7 +25,9 @@ public:
 
     TieredBuffer() noexcept = default;
     // Starts with every chunk on the host.
-    TieredBuffer(Device device, std::size_t bytes);
+    // `host_backed` false: no pinned host copy at all (the bounded RAM pool of the expert store holds the experts);
+    // the range is only ever mapped to device staging memory by stage().
+    TieredBuffer(Device device, std::size_t bytes, bool host_backed = true);
     ~TieredBuffer();
     TieredBuffer(const TieredBuffer&) = delete;
     TieredBuffer& operator=(const TieredBuffer&) = delete;
@@ -34,6 +38,7 @@ public:
     [[nodiscard]] void* data() const noexcept { return reinterpret_cast<void*>(base_); }
     [[nodiscard]] std::size_t size() const noexcept { return bytes_; }
     [[nodiscard]] std::size_t chunks() const noexcept { return host_.size(); }
+    [[nodiscard]] bool host_backed() const noexcept { return !unbacked_; }
     [[nodiscard]] bool on_device(std::size_t chunk) const { return device_[chunk] != 0; }
     // The pinned host allocation of a chunk (its authoritative copy), for mapping into a ChunkWindow.
     [[nodiscard]] std::uint64_t host_handle(std::size_t chunk) const { return host_[chunk]; }
@@ -41,6 +46,9 @@ public:
     // The host copy, readable by the CPU.
     [[nodiscard]] void* host_view() noexcept { return reinterpret_cast<void*>(host_view_); }
     [[nodiscard]] const void* host_view() const noexcept { return reinterpret_cast<const void*>(host_view_); }
+
+    // Transfer ownership of the immutable host backing to the prepared recipe.
+    std::shared_ptr<void> take_host_backing();
 
     // Synchronous; the caller orders device work on the range first.
     void copy_from_host(const void* source, std::size_t count, std::size_t offset = 0);
@@ -72,6 +80,8 @@ private:
     std::size_t bytes_ = 0, reserved_ = 0, resident_ = 0;
     Device device_index_;
     std::vector<std::uint64_t> host_, device_;
+    std::vector<unsigned char> mapped_;   // unbacked only: which chunks of the range are mapped
+    bool unbacked_ = false, borrowed_host_ = false;
     HostReservation host_reservation_;
     DeviceReservation device_reservation_;
 };
@@ -120,11 +130,17 @@ public:
     void ensure(std::size_t bytes, cudaStream_t stream);
     void trim(std::size_t bytes);
     void clear() { trim(0); }
+    // Maps chunks of memory that another object owns behind the committed pages, so that the range is longer while the owner
+    // does not use them. They count for nothing here. The caller drops them before the size changes, and orders all work.
+    [[nodiscard]] std::size_t page_bytes() const noexcept { return granularity_; }
+    [[nodiscard]] bool can_borrow() const noexcept { return granularity_ == TieredBuffer::kChunk; }
+    void borrow(std::span<const std::uint64_t> chunks);
+    void drop_borrowed();
 
 private:
     void release() noexcept;
     std::uintptr_t base_ = 0;
-    std::size_t bytes_ = 0, granularity_ = 0, mapped_ = 0;
+    std::size_t bytes_ = 0, granularity_ = 0, mapped_ = 0, borrowed_ = 0;
     Device device_;
     DeviceReservation reservation_;
 };
@@ -138,7 +154,7 @@ public:
     DeviceChunks(const DeviceChunks&) = delete;
     DeviceChunks& operator=(const DeviceChunks&) = delete;
     DeviceChunks(DeviceChunks&& other) noexcept
-        : handles_(std::move(other.handles_)), reservation_(std::move(other.reservation_)) {}
+        : handles_(std::move(other.handles_)), reservation_(std::move(other.reservation_)), device_(other.device_) {}
     DeviceChunks& operator=(DeviceChunks&& other) noexcept;
     [[nodiscard]] std::size_t size() const noexcept { return handles_.size(); }
     [[nodiscard]] std::uint64_t operator[](std::size_t i) const { return handles_[i]; }
@@ -146,6 +162,7 @@ public:
 private:
     std::vector<std::uint64_t> handles_;
     DeviceReservation reservation_;
+    int device_ = 0;
 };
 
 } // namespace shifter_native

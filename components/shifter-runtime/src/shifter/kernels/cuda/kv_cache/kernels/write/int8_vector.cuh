@@ -4,6 +4,7 @@
 #include "shifter/kernels/cuda/kv_cache/kernels/hadamard.cuh"
 #include "shifter/kernels/cuda/common/quant/integer.cuh"
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 namespace shifter_native::ops::detail::kv {
 // One warp per complete token/head vector. Q receives the same basis transform
 // in attention; rotated V is restored after PV normalization, before its consumer.
@@ -11,6 +12,8 @@ template<class Geometry,class Metadata,bool MultiBatch=false,bool Page=false>
 __global__ __launch_bounds__(256) void write_i8_vector_kernel(
  const __nv_bfloat16* k,const __nv_bfloat16* v,const std::int32_t* positions,Metadata metadata,
  std::int8_t* cache_k,std::int8_t* cache_v,__half* scale_k,__half* scale_v,std::int32_t width){
+ pdl::wait_for_dependencies();
+ if(!threadIdx.x)pdl::trigger_dependents();
  if constexpr(MultiBatch){const int batch=blockIdx.z;metadata.table_rows+=batch;
   if(metadata.valid_columns)metadata.valid_columns+=batch;
   k+=std::int64_t(batch)*width*256*Geometry::KVHeads;v+=std::int64_t(batch)*width*256*Geometry::KVHeads;

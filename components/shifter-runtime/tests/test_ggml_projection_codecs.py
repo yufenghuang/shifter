@@ -102,6 +102,16 @@ def test_int_hadamard_file_reads_and_projects(tmp_path, bits, h):
                                    rtol=1e-6)
 
 
+def test_nine_bit_integers_decode_every_value():
+    codec = Codec(9, grouped=False)
+    assert codec.file_type == 0x7F040009 and codec_for(0x7F040009) == codec and codec.layout == (32, 36)
+    values = np.random.default_rng(9).permutation(np.arange(-256, 256))
+    # Independently: one long integer, each field nine bits above the one before it.
+    packed = sum((int(v) & 511) << (9 * i) for i, v in enumerate(values)).to_bytes(576, "little")
+    decoded = decode_packed(codec, Arithmetic(False, 0, None), packed, columns=256)
+    np.testing.assert_array_equal(decoded, values.reshape(2, 256))
+
+
 def test_rejects_group_state_padding_and_arithmetic_overflow():
     codec = Codec(3, 32, 1, 0)
     arithmetic = Arithmetic.from_words([1, 0, 0, 0, 0], codec)

@@ -12,6 +12,12 @@
 namespace shifter_native {
 namespace {
 
+int current_device() {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    return device;
+}
+
 void check_graph(cudaError_t error, const char* operation) {
     if (error == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
@@ -134,7 +140,8 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
     return child;
 }
 
-DecodeGraphCapture::DecodeGraphCapture(cudaStream_t stream) : stream_(stream) {
+DecodeGraphCapture::DecodeGraphCapture(cudaStream_t stream)
+    : device_(std::make_unique<DeviceCaptureScope>(current_device())), stream_(stream) {
     check_graph(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal),
                 "cudaStreamBeginCapture");
 }
@@ -148,6 +155,7 @@ DecodeGraphDefinition DecodeGraphCapture::finish() {
     DecodeGraphDefinition definition;
     const auto error = cudaStreamEndCapture(stream_, &definition.graph_);
     stream_          = nullptr;
+    device_.reset();
     check_graph(error, "cudaStreamEndCapture");
     return definition;
 }
@@ -183,15 +191,17 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     // Instantiation allocates device memory no arena sees: measure it and charge it to the
     // budget in scope for the executable's lifetime.
     cudaGraphExec_t exec  = nullptr;
-    const auto before     = measured_device_usage();
+    const auto account = process_device_account(current_device());
+    const std::scoped_lock measuring(account->measuring);
+    const auto before     = uncharged_device_memory();
     const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
         check_graph(err, "cudaGraphInstantiate");
     }
     try {
-        const auto after = measured_device_usage();
-        memory_ = DeviceReservation::measured(after > before ? after - before : 0);
+        const auto after = uncharged_device_memory();
+        memory_ = DeviceReservation::measured(after > before ? static_cast<std::size_t>(after - before) : 0);
     } catch (const DeviceAllocationError&) {
         destroy_graph_exec(exec);
         throw;
@@ -236,10 +246,12 @@ void DecodeGraphExecutable::update_child(DecodeGraphChild child,
 void DecodeGraphExecutable::upload(cudaStream_t stream) {
     nvtx::ScopedRange upload_range(nvtx::Name::CudaGraphUpload, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot upload an empty CUDA Graph executable"); }
-    const auto before = measured_device_usage();
+    const auto account = process_device_account(current_device());
+    const std::scoped_lock measuring(account->measuring);
+    const auto before = uncharged_device_memory();
     check_graph(cudaGraphUpload(exec_, stream), "cudaGraphUpload");
-    const auto after = measured_device_usage();
-    if (after > before) memory_.adopt(after - before);
+    const auto after = uncharged_device_memory();
+    if (after > before) memory_.adopt(static_cast<std::size_t>(after - before));
 }
 
 void DecodeGraphExecutable::update_copies(const DecodeGraphDefinition& definition,
@@ -277,6 +289,10 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }
 
 void DecodeGraphExecutable::reset() noexcept {
+    if (!exec_) return;
+    int device = 0;
+    log_cuda_error("cudaGetDevice", cudaGetDevice(&device));
+    const DeviceMemoryChange change(device);
     destroy_graph_exec(exec_);
     memory_ = {};
 }

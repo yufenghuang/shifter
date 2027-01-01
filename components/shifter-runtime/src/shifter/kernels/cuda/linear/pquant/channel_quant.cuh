@@ -13,10 +13,13 @@ inline PquantA8Workspace channel_quant_storage(void* base,int assignments,int k)
 // lets the direct grouped GEMM decode contiguous weight words while ldmatrix delivers matching operands.
 __host__ __device__ constexpr int fragment_column(int c){const int g=(c&127)>>2,t=g>>3,j=g&7;
  return (c&~127)|(((((j>>1)<<3)|((j&1)<<2)|t))<<2)|(c&3);}
+// Its shared memory. A kernel that calls it through a function template of a header passes its own: a variable of the callee can get
+// external linkage there, and the device linker charges a kernel that uses one with all external shared memory of the library.
+struct ChannelQuantShared { float sums[8],peaks[8],threshold,scale;int counts[8],total,slots; };
 template<int K,bool Fragment=false,class Value>
-__device__ inline void channel_quantize_values(Value value,PquantA8Workspace a,int assignment) {
+__device__ __forceinline__ void channel_quantize_values(Value value,PquantA8Workspace a,int assignment,ChannelQuantShared& shared) {
  const int tid=threadIdx.x,lane=tid&31,warp=tid>>5;
- __shared__ float sums[8],peaks[8],threshold,scale;__shared__ int counts[8],total,slots;
+ auto& [sums,peaks,threshold,scale,counts,total,slots]=shared;
  float values[K/256];float energy=0;
  #pragma unroll
  for(int i=0;i<K/256;++i){const float v=value(tid+i*256);values[i]=v;energy=fmaf(v,v,energy);}
@@ -51,6 +54,11 @@ __device__ inline void channel_quantize_values(Value value,PquantA8Workspace a,i
   a.outliers.counts[assignment]=slots;a.scales[assignment]=scale;
  }
 
+}
+template<int K,bool Fragment=false,class Value>
+__device__ inline void channel_quantize_values(Value value,PquantA8Workspace a,int assignment) {
+ __shared__ ChannelQuantShared shared;
+ channel_quantize_values<K,Fragment>(value,a,assignment,shared);
 }
 // Preserve the eight original warp energy reductions and their final order.
 template<int K,bool Fragment=false>

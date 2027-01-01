@@ -1,4 +1,5 @@
 #pragma once
+#include "shifter/recipes/types/cuda/native/core/window_tree_rows.h"
 #include "shifter/recipes/types/cuda/native/core/arena.h"
 #include "shifter/recipes/types/cuda/native/core/paged_kv_cache.h"
 #include "shifter/kernels/cuda/softmax_attention/kernels/causal/geometry.h"
@@ -28,6 +29,13 @@ struct CausalAppendInput {
 
 struct CausalCachedInput {
     static constexpr bool writes_cache = false;
+};
+
+// Queries of a draft tree, one a batch row: from the pending token on, a query sees the keys and values of its ancestors and its own, which lie
+// in the cache rows of the window (WindowTreeRows::slot).
+struct CausalTreeInput {
+    static constexpr bool writes_cache = false;
+    const WindowTreeRows* tree;
 };
 
 // Unnormalized FP32 numerator and sum. Maximum units belong to the owning

@@ -27,6 +27,12 @@ shifter_native_internal_includes(shifter_native_model_execution)
 target_link_libraries(shifter_native_model_execution
   PUBLIC shifter_native_model_loading shifter_native_ops shifter_native_runtime_support CUDA::cublas)
 
+# Expert residency and the KV block cache, for any CUDA recipe.
+target_sources(shifter_native_model_loading PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/experts/bank.cpp")
+target_sources(shifter_native_model_execution PRIVATE
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/core/kv_block_cache.cpp"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/experts/file_residency.cpp"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/cuda/native/experts/residency.cpp")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen4_moe/native/qwen4_sources.cmake")
 include("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shifter/qwen3_5/native/loading_sources.cmake")
 target_sources(shifter_native_model_loading PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/qwen/frontend/resources.cpp" "${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/native/common/qwen/vision/parameters.cpp")

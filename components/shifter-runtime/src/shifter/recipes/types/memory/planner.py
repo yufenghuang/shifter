@@ -8,7 +8,11 @@ resource name or a model family: resource IDs are opaque labels the declaring re
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import logging
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 
@@ -41,6 +45,7 @@ class PlacementOption:
     minimum: Bytes = Bytes()
     # Large RAM offload needs explicit permission; bounded ingress buffers do not.
     requires_host_permission: bool = False
+    requires_file_permission: bool = True       # for a FILE backing
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,9 @@ class ResourceDeclaration:
     # Earlier IDs choose first when options compete for a shared budget.
     priority: tuple[str, ...] = ()
     caches: tuple[CacheDemand, ...] = ()
+    # Device bytes that preparing a plan with these bindings needs beyond the plan's own, as a lower bound. Plans without
+    # that room are not offered, so none is refused only after its weights were read. Floors do not include it.
+    preparation: Callable[[dict[str, str]], int] | None = None
 
 
 @dataclass(frozen=True)
@@ -145,14 +153,15 @@ class Placed:
 class CapacityError(RuntimeError):
     """Preparation found less room than planned for a placement."""
 
-    def __init__(self, message: str, missing: int = 0):
+    def __init__(self, message: str, missing: int = 0, needed: int = 0, available: int = 0, undeclared: int = 0):
         super().__init__(message)
-        self.missing = missing
+        self.undeclared = undeclared        # device bytes that a load turned out to need beyond its declaration
+        self.missing, self.needed, self.available = missing, needed, available          # bytes, 0 where nobody knows them
 
 
 def option_reason(option: PlacementOption, free: Bytes, limits: Limits, user_selected: bool = False) -> Reason:
     # An explicit placement setting authorizes its own tier.
-    if option.backing is Backing.FILE and not (limits.file_offload or user_selected):
+    if option.backing is Backing.FILE and option.requires_file_permission and not (limits.file_offload or user_selected):
         return Reason.FILE_DISABLED
     if option.requires_host_permission and not (limits.host_offload or user_selected):
         return Reason.HOST_DISABLED
@@ -176,6 +185,11 @@ def validate_declaration(declaration: ResourceDeclaration) -> None:
             raise ValueError(f"{cache.id}: a cache minimum exceeds its maximum")
 
 
+def device_need(declaration: ResourceDeclaration, plan: Plan) -> int:
+    """Device bytes a plan must find free: its own, and what preparation needs beside them."""
+    return plan.minimum.device + (declaration.preparation(plan.bindings()) if declaration.preparation else 0)
+
+
 def candidate_plans(declaration: ResourceDeclaration, limits: Limits):
     """Yield every plan that fits ``limits``, most preferred first.
 
@@ -189,7 +203,9 @@ def candidate_plans(declaration: ResourceDeclaration, limits: Limits):
 
     def visit(position: int, minimum: Bytes):
         if position == len(order):
-            yield Plan(tuple(chosen), minimum)
+            plan = Plan(tuple(chosen), minimum)
+            if device_need(declaration, plan) <= limits.available.device:
+                yield plan
             return
         index = order[position]
         resource = resources[index]
@@ -222,6 +238,13 @@ def minimum_plan(declaration: ResourceDeclaration, limits: Limits) -> Plan | Non
     return best
 
 
+def least_need(declaration: ResourceDeclaration, limits: Limits) -> int | None:
+    """The device bytes that the smallest placement within the RAM and the permissions of ``limits`` needs, however small the
+    card is; None if there is no such placement."""
+    roomy = replace(limits, available=Bytes(1 << 62, limits.available.host))
+    return min((device_need(declaration, plan) for plan in candidate_plans(declaration, roomy)), default=None)
+
+
 def requirements(declaration: ResourceDeclaration, limits: Limits, reserve: Bytes = Bytes()) -> Requirements:
     """Floor and preferred bytes of a declaration under ``limits`` (capacity and permissions)."""
     floor = preferred = None
@@ -236,19 +259,63 @@ def requirements(declaration: ResourceDeclaration, limits: Limits, reserve: Byte
     return Requirements(floor, preferred, reserve, limits.host_offload, limits.file_offload)
 
 
-def prepare_first_fitting(declaration: ResourceDeclaration, limits: Limits, prepare, errors=()):
+def broken_promises(budget) -> str:
+    """Why a loaded program could not keep what its memory regions declared (region_ledger.h), or "". Its caches may give way for it."""
+    ask = getattr(budget, "region_shortfall", None)
+    missing, regions = ask() if callable(ask) else (0, "")
+    return f"{-(-missing >> 20)} MiB of GPU memory are missing for what is promised: {regions}" if missing else ""
+
+
+def report_undeclared(budget):
+    """Say what a loaded recipe's declarations left out. The bytes are counted all the same; the next model or card may lack them."""
+    log = logging.getLogger(__name__)
+    for name, region in (getattr(budget, "regions", None) or {}).items():
+        if region["undeclared"]:
+            log.warning("The memory region %s took %d MiB more than the %d MiB it declared: its declaration is incomplete",
+                        name, -(-region["undeclared"] >> 20), region["peak"] >> 20)
+    books = budget.reconcile() if callable(getattr(budget, "reconcile", None)) else {}
+    if books.get("unbalanced") or books.get("unassigned", 0) < 0:
+        log.error("GPU memory was returned that was never charged to its region: %s", books)
+    elif books.get("unassigned", 0) >> 20:
+        log.debug("%d MiB of GPU memory belong to no declared region", books["unassigned"] >> 20)
+
+
+SLACK = 32 << 20        # what one placement may leave out of its declaration and another not
+
+
+def missing_bytes(error) -> int:
+    """How much device memory a refused load lacked, 0 if it does not say. A native program says it in its message."""
+    said = re.search(r"needs (\d+) MiB more device memory", str(error))
+    return getattr(error, "missing", 0) or (int(said[1]) << 20 if said else 0)
+
+
+def prepare_first_fitting(declaration: ResourceDeclaration, limits: Limits, prepare, errors=(), budget=None):
     """Prepare the first candidate plan that fits; ``prepare(plan)`` raises a capacity error to
-    refuse one. Returns the prepared object and the ``Placed`` record."""
-    refused = []
+    refuse one, and with ``budget`` one whose regions do not all fit is closed again. Returns the prepared object and the ``Placed`` record."""
+    refused, short, undeclared = [], None, []
     for candidate in candidate_plans(declaration, limits):
+        need = device_need(declaration, candidate)
+        if short is not None and need >= short:
+            continue                                # it asks for no less than one that was loaded and lacked memory
+        began = time.perf_counter()
         try:
-            return prepare(candidate), Placed(candidate, refused)
+            prepared = prepare(candidate)
+            if missing := broken_promises(budget):
+                prepared.close()                    # raises if its memory is not back: then nothing else may be tried
+                raise CapacityError(missing)
+            report_undeclared(budget)
+            return prepared, Placed(candidate, refused)
         except (CapacityError,) + tuple(errors) as error:
             chosen = ", ".join(f"{k}={v or 'automatic'}" for k, v in candidate.bindings().items())
             refused.append(f"{chosen}: {error}")
+            if missing := missing_bytes(error):
+                short = need
+                undeclared.append(max(0, limits.available.device + missing - need))
+            logging.getLogger(__name__).debug("Placement refused after %.0f s, trying the next | %s | %s",
+                                                time.perf_counter() - began, chosen, error)
     detail = "; ".join(refused) or "no supported placement fits the profile's memory limits"
     raise CapacityError(f"no placement fits the memory budget: {detail}. "
-                        "Check memory.vram_limit_gib, memory.ram_limit_gib and memory.ssd_offload.")
+                        "Check memory.vram_limit_gib, memory.ram_limit_gib and memory.ssd_offload.", undeclared=min(undeclared, default=0))
 
 
 def split_caches(caches: tuple[CacheDemand, ...], room: int) -> tuple[dict[str, int], int]:
@@ -278,3 +345,34 @@ def describe(plan: Plan) -> list[str]:
             line += f" (preferred {placement.preferred or 'automatic'} skipped: {placement.reason.value})"
         lines.append(line)
     return lines
+
+
+# The copy of a bank each owner of its experts reads. Owners that read the same layout on the same backing share
+# one copy, so the planner charges each distinct (bank, layout, backing) once; an owner that needs another layout
+# (a GPU worker's tiled form, a CPU worker's repacked form) adds its own copy.
+@dataclass(frozen=True)
+class OwnerLayout:
+    bank: str
+    owner: str        # "staged" (GPU copies), "cpu" (CPU worker), "worker1".. (other workers)
+    layout: str       # e.g. "file-packed"
+    backing: Backing
+    bytes: int
+
+
+def charge_layouts(layouts) -> Bytes:
+    copies = {}
+    for entry in layouts:
+        if entry.bytes < 0:
+            raise ValueError("invalid owner layout")
+        key = (entry.bank, entry.layout, entry.backing)
+        if copies.setdefault(key, entry.bytes) != entry.bytes:
+            raise ValueError(f"owners of {entry.bank} disagree on the size of its {entry.layout} copy")
+    device = sum(n for (_, _, backing), n in copies.items() if backing == Backing.DEVICE)
+    host = sum(n for (_, _, backing), n in copies.items() if backing == Backing.HOST)
+    return Bytes(device, host)
+
+
+def host_expert_layouts(bank: str, nbytes: int) -> tuple[OwnerLayout, ...]:
+    """Host-backed experts on the SYCL engine: one host-visible slab in the file layout, read by GPU staging
+    copies and by the CPU worker alike."""
+    return tuple(OwnerLayout(bank, owner, "file-packed", Backing.HOST, nbytes) for owner in ("staged", "cpu"))

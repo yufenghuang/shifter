@@ -17,6 +17,7 @@ using namespace shifter_native::ops::detail;
 
 constexpr int kTotal = kHcWidth * kHcStreams, kRank = kHcRank, kStreams = kHcStreams;
 constexpr int kParts = 32, kSegmentK = kTotal / kParts;   // one INT8 scale per 256 rotated values
+constexpr int kDownParts = kParts / 2;                      // the down projection's partitions of K
 constexpr int kSmallRows = 16;
 static_assert(kHcWidth / kSegmentK * kStreams == kParts && kSegmentK == 256);
 
@@ -38,33 +39,34 @@ struct Scratch {
 };
 
 template <int Columns>
-struct SmallDownSchedule : A8TmaMmaSchedule<Columns, kSmallRows, 128, Columns / 16, kSmallRows / 16, 2, 1> {};
+struct SmallDownSchedule : A8TmaMmaSchedule<Columns, kSmallRows, 128, Columns / 16, kSmallRows / 16, 4, 1> {};
 
-// K1 fuses update, normalization, and H512 rotation for each (stream, column) block.
-// Each warp owns one 256-value segment of the rotated stream and publishes its INT8 codes and scale; the four
-// injection dots use the rotated FP32 values against the rotated SQ8 inject codes.
+// K1 fuses update, normalization, and H512 rotation for each (stream, column) block. Shared memory holds one stage, the signed vector
+// that the H16 products of the rotation read: the INT8 codes, their scales and the injection dots come from the registers that the
+// rotation ends in, where a warp has eight neighbouring columns of every sixteen. The norm folds as in Basalt's combine_stream_encode.
 __global__ void norm_rotate_encode(const PackedHcRead args, int columns) {
     using B = __nv_bfloat16;
-    const int column = blockIdx.y, stream = blockIdx.x;
-    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
-    constexpr int hidden = kTotal;
+    const int column = blockIdx.y, stream = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int segment = warp / 2, tile = warp % 2, r = lane / 4, k = 2 * (lane % 4), n = tile * 8 + r;
+    const int base = stream * kHcWidth, offset = tid * 8, index = base + offset;
     if (!tid) pdl::trigger_dependents();
     __shared__ __align__(16) B z[kHcWidth];
-    __shared__ __align__(16) float rotated[kHcWidth];
-    __shared__ float sums[8], inv, dots[8][4];
-    const int base = stream * kHcWidth;
-    const uint2 signs = reinterpret_cast<const uint2*>(args.down.signs + base)[tid];
+    __shared__ float sums[8], maxima[8][2], dots[8][4];
     struct alignas(16) Pack { B v[8]; };
-    const int offset = tid * 8, index = base + offset;
-    const float4 gain0 = *reinterpret_cast<const float4*>(args.norm + index);
-    const float4 gain1 = *reinterpret_cast<const float4*>(args.norm + index + 4);
-    uint2 inject[kStreams];
+    const uint2 signs = reinterpret_cast<const uint2*>(args.down.signs + base)[tid];
+    const float4 gain0 = *reinterpret_cast<const float4*>(args.norm + index), gain1 = *reinterpret_cast<const float4*>(args.norm + index + 4);
+    const auto place = [&](int half, int q) { return base + segment * 512 + half * 256 + (r + 8 * q) * 16 + tile * 8 + k; };
+    unsigned inject[2][2][kStreams];
     #pragma unroll
-    for (int r = 0; r < kStreams; ++r)
-        inject[r] = *reinterpret_cast<const uint2*>(args.inject.codes + std::size_t(r) * hidden + index);
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int q = 0; q < 2; ++q)
+            #pragma unroll
+            for (int row = 0; row < kStreams; ++row)
+                inject[h][q][row] = *reinterpret_cast<const std::uint16_t*>(args.inject.codes + std::size_t(row) * kTotal + place(h, q));
     pdl::wait_for_dependencies();
-    auto* residual = static_cast<B*>(args.residual) + std::size_t(column) * hidden;
-    Pack values = reinterpret_cast<const Pack*>(residual + base)[tid], normalized_block{};
+    auto* residual = static_cast<B*>(args.residual) + std::size_t(column) * kTotal;
+    Pack values = *reinterpret_cast<const Pack*>(residual + index), out{};
     const float norms[] = {gain0.x, gain0.y, gain0.z, gain0.w, gain1.x, gain1.y, gain1.z, gain1.w};
     float sum = 0.f;
     if (args.previous) {
@@ -72,57 +74,85 @@ __global__ void norm_rotate_encode(const PackedHcRead args, int columns) {
         const float gate = round_bf16(float(static_cast<const B*>(args.previous_gates)[column * kStreams + stream]) / kStreams);
         const float factor = 2.f * round_bf16(1.f / (1.f + expf(-gate)));
         #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            values.v[i] = __float2bfloat16_rn(float(values.v[i]) + round_bf16(factor * float(block.v[i])));
+        for (int i = 0; i < 8; ++i) values.v[i] = __float2bfloat16_rn(float(values.v[i]) + round_bf16(factor * float(block.v[i])));
         *reinterpret_cast<Pack*>(residual + index) = values;
     }
     #pragma unroll
-    for (int i = 0; i < 8; i += 2) {
-        const float a = float(values.v[i]), b = float(values.v[i + 1]);
-        sum += a * a + b * b;
+    for (int i = 0; i < 8; ++i) sum = fmaf(float(values.v[i]), float(values.v[i]), sum);
+    sum = common::warp_sum(sum);
+    if (!lane) sums[warp] = sum;
+    __syncthreads();
+    sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) sum += sums[i];
+    const float inverse = rsqrtf(sum / kHcWidth + args.epsilon);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) out.v[i] = __float2bfloat16_rn(float(values.v[i]) * inverse * (1.f + norms[i]));
+    *reinterpret_cast<Pack*>(static_cast<B*>(args.normalized) + std::size_t(column) * kTotal + index) = out;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        out.v[i] = __ushort_as_bfloat16(__bfloat16_as_ushort(out.v[i]) ^ ((((i < 4 ? signs.x : signs.y) >> (8 * (i % 4))) & 128u) << 8));
+    *reinterpret_cast<Pack*>(z + offset) = out;
+    __syncthreads();
+    const auto coefficient = [&](int j) { return 0x3f80u | ((__popc(j & n) & 1u) << 15); };
+    const unsigned b0 = coefficient(k) | (coefficient(k + 1) << 16), b1 = coefficient(k + 8) | (coefficient(k + 9) << 16);
+    float c[2][4]{};
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const auto* a = z + segment * 512 + h * 256 + r * 16 + k;
+        const auto load = [](const B* v) { return *reinterpret_cast<const unsigned*>(v); };
+        common::mma_bf16(c[h][0], c[h][1], c[h][2], c[h][3], load(a), load(a + 128), load(a + 8), load(a + 136), b0, b1);
     }
-    sum = common::block_reduce_sum<256>(sum, sums);
-    if (!tid) inv = rsqrtf(sum / kHcWidth + args.epsilon);
-    __syncthreads();
     #pragma unroll
-    for (int i = 0; i < 8; ++i) normalized_block.v[i] = __float2bfloat16_rn(float(values.v[i]) * inv * (1.f + norms[i]));
-    *reinterpret_cast<Pack*>(static_cast<B*>(args.normalized) + std::size_t(column) * hidden + index) = normalized_block;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const unsigned bits = i < 4 ? signs.x : signs.y;
-        normalized_block.v[i] = __ushort_as_bfloat16(__bfloat16_as_ushort(normalized_block.v[i]) ^ (((bits >> (8 * (i % 4))) & 128u) << 8));
-    }
-    *reinterpret_cast<Pack*>(z + offset) = normalized_block;
-    __syncthreads();
-    hc_rotate_signed_stream(z, rotated);
-    __syncthreads();
-    float v[8], amax = 0.f, dot[kStreams]{};
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int j = offset + i;
-        v[i] = rotated[j ^ (((j >> 5) & 3) << 2)];
-        amax = fmaxf(amax, fabsf(v[i]));
+    for (int stride = 1; stride < 8; stride *= 2)
         #pragma unroll
-        for (int r = 0; r < kStreams; ++r)
-            dot[r] = fmaf(v[i], float(static_cast<std::int8_t>((i < 4 ? inject[r].x : inject[r].y) >> (8 * (i % 4)))), dot[r]);
-    }
-    amax = common::warp_max(amax);   // one warp = one 256-value segment
-    const auto s = Scratch::of(args, columns);
-    const float scale = amax > 0.f ? amax / 127.f : 0.f, inverse = scale > 0.f ? 1.f / scale : 0.f;
-    unsigned packed[2]{};
+        for (int h = 0; h < 2; ++h)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float v = __shfl_xor_sync(0xffffffffu, c[h][i], stride * 4);
+                c[h][i] = (r & stride) ? v - c[h][i] : c[h][i] + v;
+            }
+    float peak[2]{}, dot[kStreams]{};
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int q = int(fminf(fmaxf(rintf(v[i] * inverse), -127.f), 127.f));
-        packed[i / 4] |= unsigned(q & 255) << (8 * (i % 4));
+    for (int i = 0; i < 2; ++i) {
+        const float a = c[0][i], b = c[0][i + 2], d = c[1][i], e = c[1][i + 2];
+        const float p = a + b, q = a - b, u = d + e, v = d - e;
+        c[0][i] = (p + u) * 0.04419417382415922f;
+        c[1][i] = (p - u) * 0.04419417382415922f;
+        c[0][i + 2] = (q + v) * 0.04419417382415922f;
+        c[1][i + 2] = (q - v) * 0.04419417382415922f;
     }
-    *reinterpret_cast<uint2*>(s.codes + std::size_t(column) * hidden + index) = make_uint2(packed[0], packed[1]);
-    if (!lane) s.control[column * kParts + stream * (kHcWidth / kSegmentK) + warp] = scale;
     #pragma unroll
-    for (int r = 0; r < kStreams; ++r) {
-        const float d = common::warp_sum(dot[r]);
-        if (!lane) dots[warp][r] = d;
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            peak[h] = fmaxf(peak[h], fabsf(c[h][i]));
+            #pragma unroll
+            for (int row = 0; row < kStreams; ++row)
+                dot[row] = fmaf(c[h][i], float(static_cast<std::int8_t>(inject[h][i / 2][row] >> (8 * (i % 2)))), dot[row]);
+        }
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const float v = common::warp_max(peak[h]);
+        if (!lane) maxima[warp][h] = v;
+    }
+    #pragma unroll
+    for (int row = 0; row < kStreams; ++row) {
+        const float v = common::warp_sum(dot[row]);
+        if (!lane) dots[warp][row] = v;
     }
     __syncthreads();
+    const auto s = Scratch::of(args, columns);
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const float scale = fmaxf(maxima[segment * 2][h], maxima[segment * 2 + 1][h]) / 127.f, inv = scale > 0.f ? 1.f / scale : 0.f;
+        #pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int low = int(fminf(fmaxf(rintf(c[h][2 * q] * inv), -127.f), 127.f)), high = int(fminf(fmaxf(rintf(c[h][2 * q + 1] * inv), -127.f), 127.f));
+            *reinterpret_cast<std::uint16_t*>(s.codes + std::size_t(column) * kTotal + place(h, q)) = std::uint16_t((low & 255) | ((high & 255) << 8));
+        }
+        if (!lane && !tile) s.control[column * kParts + stream * (kHcWidth / kSegmentK) + segment * 2 + h] = scale;
+    }
     if (tid < kStreams) {
         float d = 0.f;
         #pragma unroll
@@ -131,76 +161,83 @@ __global__ void norm_rotate_encode(const PackedHcRead args, int columns) {
     }
 }
 
-// K2: every CTA owns one 16-row block and one 256-wide
-// K partition and publishes raw partials token-major: partials[(token * kParts + part) * kRank + row].
+// K2: every CTA owns one 16-row block and 512 values of K. It asks for all of its weight tiles before it waits for the codes, folds its
+// two segments with their scales and publishes partials token-major: partials[(token * kDownParts + part) * kRank + row]. The geometry is
+// that of Basalt's down_small (hc_fp8_mix_encoded.cuh, ported from NInfer, Apache-2.0).
 template <int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Columns>::kThreads, 1)
-void down_small(const __grid_constant__ PquantS8TmaDescriptors maps, float* partials, int columns) {
+void down_small(const __grid_constant__ PquantS8TmaDescriptors maps, const float* control, float* partials, int columns) {
     if (threadIdx.x == 0) pdl::trigger_dependents();
     using S = SmallDownSchedule<Columns>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
-    constexpr int Steps = kSegmentK / K;
+    static_assert(Stages * K == 512);
     extern __shared__ __align__(128) unsigned char storage[];
     auto* x = storage;
     auto* w = x + Stages * Columns * K;
     auto* full = reinterpret_cast<std::uint64_t*>(storage + S::kStorageBytes);
-    auto* empty = full + Stages;
-    const int row = blockIdx.x / kParts * Rows;
-    const int part = blockIdx.x % kParts, first_k = part * Steps;
-    const int token0 = blockIdx.y * Columns;
+    const int row = blockIdx.x / kDownParts * Rows, part = blockIdx.x % kDownParts, token0 = blockIdx.y * Columns;
     if (threadIdx.x == 0) {
         #pragma unroll
-        for (int stage = 0; stage < Stages; ++stage) {
-            common::cta_mbarrier_init(full + stage, 1);
-            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps);
-        }
+        for (int stage = 0; stage < Stages; ++stage) common::cta_mbarrier_init(full + stage, 1);
         common::cta_mbarrier_fence_init();
     }
     __syncthreads();
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
             #pragma unroll
-            for (int kt = 0; kt < Steps; ++kt) {
-                const int stage = kt % Stages;
-                common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
+            for (int stage = 0; stage < Stages; ++stage) {
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
-                // The weights never depend on the producer kernel; the codes do.
-                common::tma_load_2d(w + stage * Rows * K, &maps.weight, (first_k + kt) * K, row, full + stage);
-                if (kt == 0) pdl::wait_for_dependencies();
-                common::tma_load_2d(x + stage * Columns * K, &maps.activation[0], (first_k + kt) * K, token0, full + stage);
+                common::tma_load_2d(w + stage * Rows * K, &maps.weight, (part * Stages + stage) * K, row, full + stage);
             }
+            pdl::wait_for_dependencies();
+            #pragma unroll
+            for (int stage = 0; stage < Stages; ++stage)
+                common::tma_load_2d(x + stage * Columns * K, &maps.activation[0], (part * Stages + stage) * K, token0, full + stage);
         }
         return;
     }
     const int warp = (threadIdx.x - S::kProducerThreads) / 32, lane = threadIdx.x % 32;
-    int sum[S::kMmaTokens][S::kMmaRows][4]{};
+    pdl::wait_for_dependencies();
+    float total[S::kMmaTokens][S::kMmaRows][4]{};
     #pragma unroll
-    for (int kt = 0; kt < Steps; ++kt) {
-        const int stage = kt % Stages;
-        common::cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
-        pquant_s8_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        __syncwarp();
-        if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
+    for (int half = 0; half < 2; ++half) {
+        float scale[S::kMmaTokens][2];
+        #pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt)
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int token = token0 + warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4 + e * 8;
+                scale[mt][e] = token < columns ? control[token * kParts + part * 2 + half] : 0.f;
+            }
+        int sum[S::kMmaTokens][S::kMmaRows][4]{};
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            const int stage = half * 2 + step;
+            common::cta_mbarrier_wait(full + stage, 0);
+            pquant_s8_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+        }
+        #pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt)
+            #pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr)
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) total[mt][mr][e] = fmaf(float(sum[mt][mr][e]), scale[mt][e / 2], total[mt][mr][e]);
     }
     #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+        const int token = token0 + warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
         #pragma unroll
         for (int mr = 0; mr < S::kMmaRows; ++mr) {
             const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
-            constexpr int TokenStride = kParts * kRank;
-            auto* out = partials + (std::size_t(token0 + token) * kParts + part) * kRank + row + r;
-            if (token0 + token < columns)
-                *reinterpret_cast<float2*>(out) = make_float2(float(sum[mt][mr][0]), float(sum[mt][mr][1]));
-            if (token0 + token + 8 < columns)
-                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(float(sum[mt][mr][2]), float(sum[mt][mr][3]));
+            auto* out = partials + (std::size_t(token) * kDownParts + part) * kRank + row + r;
+            if (token < columns) *reinterpret_cast<float2*>(out) = make_float2(total[mt][mr][0], total[mt][mr][1]);
+            if (token + 8 < columns)
+                *reinterpret_cast<float2*>(out + 8 * kDownParts * kRank) = make_float2(total[mt][mr][2], total[mt][mr][3]);
         }
     }
 }
 
-// K3: one 256-wide group per token reduces the partition partials with
-// their scales, apply the Qwen4 low-rank activation, encode it as INT8 for the up projection, publish the gates.
+// K3: one 256-wide group per token reduces the partition partials, apply the Qwen4 low-rank activation, encode it as INT8 for the up projection, publish the gates.
 __global__ __launch_bounds__(kRank) void finish_small_down(const PackedHcRead args, int columns) {
     if (threadIdx.x == 0) pdl::trigger_dependents();
     const int tid = threadIdx.x, token = blockIdx.x;
@@ -210,8 +247,7 @@ __global__ __launch_bounds__(kRank) void finish_small_down(const PackedHcRead ar
     const auto s = Scratch::of(args, columns);
     float sum = 0.f;
     #pragma unroll
-    for (int part = 0; part < kParts; ++part)
-        sum = fmaf(s.partials[(std::size_t(token) * kParts + part) * kRank + tid], s.control[token * kParts + part], sum);
+    for (int part = 0; part < kDownParts; ++part) sum += s.partials[(std::size_t(token) * kDownParts + part) * kRank + tid];
     const float a = round_bf16(round_bf16(sum * weight_scale) / kStreams);
     const __nv_bfloat16 low = __float2bfloat16_rn(a * (1.f / (1.f + expf(-a))));
     const float value = __bfloat162float(low);
@@ -249,8 +285,9 @@ template <int Tokens>
 __device__ __forceinline__ int up_at(int r, int t) { return ((r / 8) * (Tokens / 8) + t / 8) * 64 + (t % 8) * 8 + r % 8; }
 
 // K4: 32 SQ8 up rows (8 features x 4 streams) per CTA against
-// a Tokens-wide tile of INT8 low-rank codes; blockIdx.y walks token tiles.
-template <int Tokens>
+// a Tokens-wide tile of INT8 low-rank codes; blockIdx.y walks token tiles. With Encode the block encodes the
+// BF16 low-rank activation itself, by the rule of finish_small_down.
+template <int Tokens, bool Encode = false>
 __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const PackedHcRead args, int columns) {
     using S = GroupedUpSchedule<Tokens>;
     constexpr int Rows = S::kBlockRows, Group = kRank, Threads = S::kThreads, F = Rows / kStreams;
@@ -273,19 +310,43 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const PackedHcRead a
     }
     if (tid < kStreams)
         common::cp_async<16, Cache::ca>(row_scales + tid * F, static_cast<const __nv_bfloat16*>(args.up.scales) + tid * kHcWidth + row_begin / kStreams);
+    if (!tid && !blockIdx.y) hc_read_ahead(args.read_ahead, blockIdx.x);
     if (!tid) pdl::trigger_dependents();
     pdl::wait_for_dependencies();
-    #pragma unroll
-    for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {
-        const int row = tid / (Group / 16) + i * Threads / (Group / 16);
-        const int k = tid % (Group / 16) * 16;
-        const bool valid = token0 + row < columns;
-        common::cp_async_zfill<16, Cache::ca>(x + row * Group + mma_shared_byte<S>(row, k),
-                                              s.up_codes + std::size_t(valid ? token0 + row : 0) * kRank + k, valid ? 16 : 0);
-    }
-    if (tid < Tokens / 4) {
-        const int bytes = min(16, max(0, (columns - token0 - tid * 4) * 4));
-        common::cp_async_zfill<16, Cache::ca>(scales + tid * 4, s.up_scales + (bytes ? token0 + tid * 4 : 0), bytes);
+    if constexpr (Encode) {
+        #pragma unroll
+        for (int t = warp; t < Tokens; t += Threads / 32) {
+            struct alignas(16) Pack { __nv_bfloat16 v[8]; };
+            const bool valid = token0 + t < columns;
+            const auto low = valid ? reinterpret_cast<const Pack*>(static_cast<const __nv_bfloat16*>(args.low_rank) +
+                                                                   std::size_t(token0 + t) * kRank)[lane] : Pack{};
+            float peak = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) peak = fmaxf(peak, fabsf(float(low.v[i])));
+            peak = common::warp_max(peak);
+            const float scale = peak > 0.f ? peak / 127.f : 0.f, inverse = scale > 0.f ? 1.f / scale : 0.f;
+            unsigned packed[2]{};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int q = int(fminf(fmaxf(rintf(float(low.v[i]) * inverse), -127.f), 127.f));
+                packed[i / 4] |= unsigned(q & 255) << (8 * (i % 4));
+            }
+            *reinterpret_cast<uint2*>(x + t * Group + mma_shared_byte<S>(t, lane / 2 * 16) + lane % 2 * 8) = make_uint2(packed[0], packed[1]);
+            if (!lane) scales[t] = scale;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {
+            const int row = tid / (Group / 16) + i * Threads / (Group / 16);
+            const int k = tid % (Group / 16) * 16;
+            const bool valid = token0 + row < columns;
+            common::cp_async_zfill<16, Cache::ca>(x + row * Group + mma_shared_byte<S>(row, k),
+                                                  s.up_codes + std::size_t(valid ? token0 + row : 0) * kRank + k, valid ? 16 : 0);
+        }
+        if (tid < Tokens / 4) {
+            const int bytes = min(16, max(0, (columns - token0 - tid * 4) * 4));
+            common::cp_async_zfill<16, Cache::ca>(scales + tid * 4, s.up_scales + (bytes ? token0 + tid * 4 : 0), bytes);
+        }
     }
     if (tid < Tokens * kStreams) {
         const int t = tid / kStreams, stream = tid % kStreams;
@@ -348,14 +409,14 @@ cudaError_t launch_down(const PackedHcRead& args, int columns, cudaStream_t stre
     maps.weight = tma_map_u8(reinterpret_cast<const std::uint8_t*>(args.down.codes), kRank, kTotal, D::kBlockRows, D::kBlockK);
     constexpr auto kernel = down_small<Columns>;
     const int bytes = common::prepare_shared<D::kSharedBytes, kernel, true>();
-    return pdl::launch_dependent({dim3(kRank / D::kBlockRows * kParts, (columns + Columns - 1) / Columns), D::kThreads,
-                                  std::size_t(bytes), stream}, kernel, maps, s.partials, columns);
+    return pdl::launch_dependent({dim3(kRank / D::kBlockRows * kDownParts, (columns + Columns - 1) / Columns), D::kThreads,
+                                  std::size_t(bytes), stream}, kernel, maps, s.control, s.partials, columns);
 }
 
-template <int Tokens>
+template <int Tokens, bool Encode = false>
 cudaError_t launch_up(const PackedHcRead& args, int columns, cudaStream_t stream) {
     using S = GroupedUpSchedule<Tokens>;
-    constexpr auto kernel = grouped_up_kernel<Tokens>;
+    constexpr auto kernel = grouped_up_kernel<Tokens, Encode>;
     const int bytes = common::prepare_shared<S::kSharedBytes, kernel, true>();
     return pdl::launch_dependent({dim3(kTotal / S::kBlockRows, (columns + Tokens - 1) / Tokens), S::kThreads,
                                   std::size_t(bytes), stream}, kernel, args, columns);

@@ -160,11 +160,13 @@ inline void begin_s8(cublasHandle_t handle, PquantOperands p, PquantA8Workspace 
         reinterpret_cast<const signed char*>(p.codes),a.transposed,p.rows,p.k);
 }
 
-inline void bf16_product(cublasHandle_t handle, const __nv_bfloat16* weight,const __nv_bfloat16* input,float* output,
+// `output` is FP32, or BF16 rounded once from the FP32 sums.
+template<class Output>
+void bf16_product(cublasHandle_t handle, const __nv_bfloat16* weight,const __nv_bfloat16* input,Output* output,
                      int n,int k,int t,int ld,void* workspace,cudaStream_t stream) {
     check(cublasSetStream(handle,stream));
     check(cublasSetWorkspace(handle,workspace,4*1024*1024));
-    check(bf16_gemm(handle, weight, input, output, CUDA_R_32F, n, k, t, ld));
+    check(bf16_gemm(handle, weight, input, output, std::is_same_v<Output, float> ? CUDA_R_32F : CUDA_R_16BF, n, k, t, ld));
 }
 template<class AcquireLt>
 void s8_product(cublasHandle_t handle, bool use_presets, AcquireLt acquire_lt,

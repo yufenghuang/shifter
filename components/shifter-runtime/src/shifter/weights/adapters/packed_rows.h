@@ -15,6 +15,7 @@ inline ops::PackedRowEncoding packed_row_encoding(std::string_view name) {
     if (name == "SQ5-G4A1S1") return ops::PackedRowEncoding::SQ5;
     if (name == "SQ6-G4A1S1") return ops::PackedRowEncoding::SQ6;
     if (name == "SQ8") return ops::PackedRowEncoding::SQ8;
+    if (name == "SQ9") return ops::PackedRowEncoding::SQ9;
     if (name == "SIQ4.25") return ops::PackedRowEncoding::SIQ425;
     if (name == "SIQ3.00") return ops::PackedRowEncoding::SIQ300;
     if (name == "SIQ3.50") return ops::PackedRowEncoding::SIQ350;
@@ -54,7 +55,8 @@ void validate_rows(ops::PackedRowEncoding encoding, int rows, int width, bool ro
     } else {
         const int bits = static_cast<int>(encoding);
         check("q", DType::U8, {rows, int(std::int64_t(width) * bits / 8)});
-        if (bits != 8) {
+        if (encoding == ops::PackedRowEncoding::SQ9 && width % 32) throw std::invalid_argument("unaligned SQ9 input");
+        if (ops::grouped_encoding(encoding)) {
             if (width % 16) throw std::invalid_argument("unaligned SQ G4 input");
             // Device octet decode reads SQ5 rows as whole 32-bit words (5 * width / 8 bytes).
             if (bits == 5 && width % 32) throw std::invalid_argument("unaligned SQ5 input");

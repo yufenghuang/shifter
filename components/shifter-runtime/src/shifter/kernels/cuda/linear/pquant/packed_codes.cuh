@@ -48,6 +48,9 @@ __device__ __forceinline__ int packed_code(PackedRows bank, std::int64_t row, in
     map_tile(bank, row, col, width);
     if constexpr (Encoding == PackedRowEncoding::SQ8) {
         return reinterpret_cast<const std::int8_t*>(bank.codes)[row * width + col];
+    } else if constexpr (Encoding == PackedRowEncoding::SQ9) {
+        const auto* field = bank.codes + row * code_bytes(Encoding, width) + col / 8 * 9 + col % 8;
+        return int((field[0] | unsigned(field[1]) << 8) << (23 - col % 8)) >> 23;
     } else if constexpr (Encoding == PackedRowEncoding::SIQ300 || Encoding == PackedRowEncoding::SIQ350) {
         constexpr int index_bits = magnitude_index_bits(Encoding);
         const unsigned field = magnitude_field<Encoding>(bank, row, col, width);
@@ -219,6 +222,23 @@ __device__ __forceinline__ uint2 packed_octet_words(PackedRows bank, std::int64_
     return make_uint2(low, high);
 }
 
+// Eight SQ9 codes: 72 bits from a byte boundary, inside three aligned words of the row.
+__device__ __forceinline__ void sq9_octet(const std::uint8_t* row, int col, int (&codes)[8]) {
+    const auto* from = row + col / 8 * 9;
+    const int shift = 8 * int(reinterpret_cast<std::uintptr_t>(from) & 3);
+    const auto* words = reinterpret_cast<const unsigned*>(from - shift / 8);
+    const unsigned a = __funnelshift_r(words[0], words[1], shift), b = __funnelshift_r(words[1], words[2], shift);
+    const unsigned c = words[2] >> shift, middle = __funnelshift_r(a, b, 27), last = __funnelshift_r(b, c, 31);
+    codes[0] = int(a << 23) >> 23;
+    codes[1] = int(a << 14) >> 23;
+    codes[2] = int(a << 5) >> 23;
+    codes[3] = int(middle << 23) >> 23;
+    codes[4] = int(b << 19) >> 23;
+    codes[5] = int(b << 10) >> 23;
+    codes[6] = int(b << 1) >> 23;
+    codes[7] = int(last << 23) >> 23;
+}
+
 // The octets of one row at columns col + i * step for a step that is a multiple of the 128-column
 // tile, decoded as packed_octet_words decodes them (SQ4, SQ5 and SQ6). In either layout the
 // element of such a column is affine in i, so the word address, the octet's bit offset in its first
@@ -260,11 +280,16 @@ struct PackedOctetCursor {
 
 template<PackedRowEncoding Encoding>
 __device__ __forceinline__ void packed_octet(PackedRows bank, std::int64_t row, int col, int width, int (&codes)[8]) {
+    if constexpr (Encoding == PackedRowEncoding::SQ9) {
+        map_tile(bank, row, col, width);
+        return sq9_octet(bank.codes + row * code_bytes(Encoding, width), col, codes);
+    } else {
     const uint2 words = packed_octet_words<Encoding>(bank, row, col, width);
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         codes[i] = static_cast<std::int8_t>(words.x >> (8 * i));
         codes[i + 4] = static_cast<std::int8_t>(words.y >> (8 * i));
+    }
     }
 }
 

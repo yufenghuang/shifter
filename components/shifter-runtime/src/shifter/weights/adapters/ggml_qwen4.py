@@ -11,15 +11,15 @@ from shifter.weights.shifter_gguf import read_json_object, read_metadata
 PROFILE = "qwen4exp-mapped-sq"
 FEATURES = ("channel-scales-v1", "packed-projection-v1", "row-domains-v1",
             "signed-h512-v1", "siq-codebooks-v1")
-SQ9_TYPE_ID = 0x7F040009
-TYPES = {SQ9_TYPE_ID: (32, 36), 0: (1, 4), 1: (1, 2), 24: (1, 1), 26: (1, 4), 30: (1, 2),
+TYPES = {0: (1, 4), 1: (1, 2), 24: (1, 1), 26: (1, 4), 30: (1, 2),
          0x7F050005: (32, 12), 0x7F050006: (32, 14), 0x7F050007: (32, 17)}
 RAW_TYPES = {"F32": (0, "F32"), "F16": (1, "F16"), "BF16": (30, "BF16"), "I32": (26, "I32")}
 PACKED = {"SQ4-G4A1S1": (0x7F030494, "sq4-g4a1s1"), "SQ5-G4A1S1": (0x7F030495, "sq5-g4a1s1"),
-          "SQ6-G4A1S1": (0x7F030496, "sq6-g4a1s1"), "SQ8": (0x7F040008, "int8"),
-          "SQ9": (SQ9_TYPE_ID, "int9"),
+          "SQ6-G4A1S1": (0x7F030496, "sq6-g4a1s1"), "SQ8": (0x7F040008, "int8"), "SQ9": (0x7F040009, "int9"),
           "SIQ3.00": (0x7F050005, "siq3.00"), "SIQ3.50": (0x7F050006, "siq3.50"),
           "SIQ4.25": (0x7F050007, "siq4.25")}
+
+PLAIN = ("SQ8", "SQ9")     # signed integers without group states
 
 
 def codec_layout(type_id):
@@ -50,6 +50,7 @@ def _geometry(kv, source):
     shards = [source[name]["shape"] for name in source if ".ngram_embedding.shard_" in name]
     if len(ple) != 1 or not shards or any(shape != shards[0] for shape in shards):
         raise ValueError("unsupported Qwen4 GGUF Engram layout")
+    head = source.get("lm_head.weight", {}).get("codec", "")
     return {
         "max_position_embeddings": value("context_length"), "hidden_size": value("embedding_length"),
         "hc_count": value("hyper_connection.count"), "hc_lowrank": value("hyper_connection.low_rank"),
@@ -73,6 +74,7 @@ def _geometry(kv, source):
                             "partial_rotary_factor": value("rope.dimension_count") / value("attention.key_length")},
         "ple_layer_ids": [ple[0]+1], "num_hidden_layers": len(target_layers),
         "mtp_draft_layers": draft_layers,
+        "output_head_bits": int(head.split("-")[0][2:]) if head.startswith("SQ") else 0,      # packed rows of the output head, else 0
         "layer_types": ["linear_attention" if r else "full_attention" for r in target_layers],
     }
 
@@ -204,7 +206,7 @@ class Reader:
                         or any(self.projections[n] != dict(codec=disk_codec, rotation=r, a4_products=0)
                                for n,r in zip(weights,rotations))):
                     raise ValueError(f"unsupported Qwen4 projection metadata: {name}")
-                if codec in ("SQ4-G4A1S1", "SQ5-G4A1S1", "SQ6-G4A1S1") and any(
+                if codec.startswith("SQ") and codec not in PLAIN and any(
                     self.kv.get(f"shifter.projection.{weight}.arithmetic") != [0, 0, 0, 0, 0]
                     for weight in weights
                 ):
@@ -270,9 +272,7 @@ class Reader:
                         fields["book1"], _ = same_companion(".codebook_alt",24,"I8",(512,2))
                     fields["layout"] = {**field([4],"I32",1,[]),
                                         "values": [entries,512,2,8] if lane==2 else [entries,lane,0,8]}
-                elif codec in ("SQ8", "SQ9"):
-                    if codec == "SQ9" and (residency != "device" or len(shape) != 2):
-                        raise ValueError(f"SQ9 requires a device-resident Qwen4 matrix: {name}")
+                elif codec in PLAIN:
                     fields["q"] = field([rows,row_bytes],"U8",rows,segments(weights_t,row_bytes))
                 else:
                     base_size = block_bytes - 2
@@ -297,8 +297,20 @@ def reader_for(path):
     return _reader(path,(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns))
 
 
-def native_inventory(path):
+def native_inventory(path, owned_layers=None):
+    """The native programs' bank manifest. `owned_layers`: the layers one GPU executes as a stage of a layer split; the
+    banks of the other layers (dense weights and routed experts) are left out; the PLE layer's host rows stay."""
     import json
+    import re
 
     reader = reader_for(path)
-    return json.dumps({"text_config": reader.config, "banks": reader.banks}, separators=(",", ":"))
+    banks = reader.banks
+    if owned_layers:
+        owned = set(owned_layers)
+        layer = re.compile(r"model\.language_model\.layers\.(\d+)\.")
+
+        def kept(name):
+            found = layer.match(name)
+            return not found or int(found.group(1)) in owned or ".ple." in name
+        banks = {name: bank for name, bank in banks.items() if kept(name)}
+    return json.dumps({"text_config": reader.config, "banks": banks}, separators=(",", ":"))

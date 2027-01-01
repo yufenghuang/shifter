@@ -1,5 +1,6 @@
 """Qwen4 tokenization from the release GGUF tokenizer metadata."""
 import re
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 from shifter.processing.templates import ChatTemplate, validate_template_options
@@ -14,6 +15,24 @@ _PATTERN = (
     r"|\s+(?!\S)"
     r"|\s+"
 )
+
+
+# Every pattern that takes a line break takes the whole run of them and nothing after it, and no control token holds one:
+# a token always ends between a line break and a character that is not a space.
+_LINE = re.compile(r"\n(?=\S)")
+_PART, _PARTS = 8192, 8             # characters that are worth a thread, and threads at most
+
+
+def _split(text):
+    """The text in parts whose tokens, one after the other, are the tokens of the text."""
+    count = min(_PARTS, len(text) // _PART)
+    cuts = [0]
+    for part in range(1, count):
+        found = _LINE.search(text, max(cuts[-1], len(text) * part // count))
+        if found is None:
+            break
+        cuts.append(found.end())
+    return [text[start:stop] for start, stop in zip(cuts, [*cuts[1:], len(text)]) if start < stop] or [text]
 
 
 def _byte_decoder():
@@ -55,8 +74,14 @@ class Qwen4Tokenizer:
                                  message_defaults={"reasoning_content": None, "tool_calls": None})
 
     def tokenize_segment(self, text, *, allow_special=False):
-        return self.encoding.encode(text, allowed_special="all" if allow_special else set(),
-                                    disallowed_special=())
+        def encode(part):
+            return self.encoding.encode(part, allowed_special="all" if allow_special else set(), disallowed_special=())
+
+        parts = _split(text)
+        if len(parts) == 1:
+            return encode(text)
+        with ThreadPoolExecutor(len(parts)) as pool:        # the encoder runs without the interpreter lock
+            return [token for tokens in pool.map(encode, parts) for token in tokens]
 
     def encode(self, text, **kwargs):
         return self.tokenize_segment(text)

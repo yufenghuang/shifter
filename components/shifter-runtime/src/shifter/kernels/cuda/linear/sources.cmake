@@ -8,9 +8,16 @@ include("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/topk/sources.cma
 
 target_sources(shifter_native_ops_non_rdc PRIVATE
   "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/dispatch.cu"
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/a16_matrix.cu")
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/a16_matrix.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/float_rows.cu")
+# materialize.cu in parts of their own for the expert kernels, which compile for minutes each.
 target_sources(shifter_native_ops PRIVATE
-  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/materialize.cu")
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/materialize.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/weight_stage.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/screened_head.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/materialize_moe_a16.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/materialize_moe_a8.cu"
+  "${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/cuda/linear/pquant/materialize_moe_a8_gate.cu")
 
 if(SHIFTER_NATIVE_HAS_E0M3)
 # Folded A4 preparation and contraction are compiled together by nvcc.
@@ -27,6 +34,7 @@ target_sources(shifter_native_ops PRIVATE "${SHIFTER_SOURCE_ROOT}/src/shifter/ke
 if(SHIFTER_NATIVE_HAS_E0M3)
 # Binary instruction patching requires uncompressed device code.
 find_program(SHIFTER_CUDA_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)
+find_program(SHIFTER_CUDA_NVDISASM NAMES nvdisasm HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)     # started by cuobjdump
 target_compile_options(shifter_native_pquant_e0 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--no-compress>)
 set_target_properties(shifter_native_pquant_e0 PROPERTIES CUDA_ARCHITECTURES "120a-real"
   CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF)

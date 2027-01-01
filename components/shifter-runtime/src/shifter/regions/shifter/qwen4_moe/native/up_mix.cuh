@@ -55,13 +55,9 @@ __device__ __forceinline__ float rounded_gate(float accumulator) {
     return f(b(x < -86.f ? sigmoid(x) : __fdividef(1.f,1.f+__expf(-x))));
 }
 
-// With Rebuild the stream rows R are the unnormalized residual: each normalized value is recomputed from its
-// per-(token, stream) inverse RMS and the stream gain with the same operations as the normalization kernel.
-template<bool Rebuild>
 __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
                                 const B* __restrict__ R, B* mixed, int64_t T, int bd,
-                                int64_t bm, uint16_t* smem, const float* __restrict__ inverse = nullptr,
-                                const float* __restrict__ gain = nullptr) {
+                                int64_t bm, uint16_t* smem) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp & 3, wn = warp >> 2;          // a warp: 32 tokens x 16 columns d, all HC streams
     const int64_t t0 = bm * UM_BM;
@@ -141,13 +137,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
                 float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
                 for (int c = 0; c < HC; ++c) {
-                    auto r = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(R + t * D + c * N + d));
-                    if constexpr (Rebuild) {
-                        const float inv = inverse[t * HC + c];
-                        const float2 g = *reinterpret_cast<const float2*>(gain + c * N + d);
-                        r.x = f(b(r.x * inv * (1.f + g.x)));
-                        r.y = f(b(r.y * inv * (1.f + g.y)));
-                    }
+                    const auto r = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(R + t * D + c * N + d));
                     s0 += f(b(r.x * rounded_gate(acc[mt][c][db][rh * 2])));
                     s1 += f(b(r.y * rounded_gate(acc[mt][c][db][rh * 2 + 1])));
                 }
@@ -164,16 +154,7 @@ __global__ __launch_bounds__(256, 2) void hc_batch_mix(const uint16_t* low, cons
                                                        const B* normalized, B* out, int tokens) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) uint16_t buffer[];
-    gr_up_mix_block<false>(low, weights, normalized, out, tokens, blockIdx.x, blockIdx.y, buffer);
-#endif
-}
-
-__global__ __launch_bounds__(256, 2) void hc_batch_mix_rebuilt(const uint16_t* low, const uint16_t* weights,
-                                                               const B* residual, const float* inverse,
-                                                               const float* gain, B* out, int tokens) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    extern __shared__ __align__(16) uint16_t buffer[];
-    gr_up_mix_block<true>(low, weights, residual, out, tokens, blockIdx.x, blockIdx.y, buffer, inverse, gain);
+    gr_up_mix_block(low, weights, normalized, out, tokens, blockIdx.x, blockIdx.y, buffer);
 #endif
 }
 
@@ -182,7 +163,7 @@ __global__ __launch_bounds__(256, 2) void hc_batch_mix_rebuilt(const uint16_t* l
 // x ~= unit * (254 * hi + lo) with int8 hi/lo slices (unit = max|x| / (127 * 254)), and the SQ8 up weights are
 // used as their int8 codes with the per-row scale applied in the epilogue. The hi slice accumulates first; the
 // INT32 accumulator is then multiplied by 254 and the lo slice accumulates into it, so pre-activations are
-// unit * scale * acc. Everything after the gate pre-activation matches hc_batch_mix_rebuilt.
+// unit * scale * acc. Everything after the gate pre-activation matches up_tma_port::finish.
 constexpr int UMI_BM = 64, UMI_BD = 64, UMI_BN = HC * UMI_BD, UMI_BK = 64, UMI_KT = 2 * LR / UMI_BK, UMI_ST = 2;
 static_assert(UMI_BK == UM_BK * 2, "int8 tile rows are 64 bytes, the bf16 tile geometry of um_at");
 

@@ -1,4 +1,6 @@
 #include "shifter/recipes/shifter/qwen4_moe/native/program_impl.h"
+#include "shifter/recipes/types/cuda/native/core/file_expert_slots.h"
+#include "cpu_expert_miss.h"
 
 #include <latch>
 
@@ -8,17 +10,22 @@ auto Program::Impl::project_engram_window(const Tensor& ngrams, CudaExecutionVie
     const auto base = prefix(geometry.ple_layer) + "ple.";
     const auto& key = weights.at(base + "key_proj.weight");
     const auto& value = weights.at(base + "value_proj.weight");
+    // Consistent execution keeps one definition of the projection for every window width, including one column.
     const auto supported = [&](const Bank& bank) {
         return !bank.packed && !bank.host_resident && bank.at("weight").dtype == DType::BF16 &&
-               bank.width == ngrams.ne[0] && supports_engram_projection_window(
-                   execution.capabilities(), bank.width, bank.rows);
+               bank.width == ngrams.ne[0] && ngrams.ne[1] <= 8 &&
+               (consistent_decode ? bank.width == 2048 && (bank.rows == 8192 || bank.rows == 2048)
+                                  : supports_engram_projection_window(execution.capabilities(), bank.width, bank.rows));
     };
     if (!supported(key) || !supported(value)) return {};
     ComponentRange range("qwen4.engram");
+    const KernelRegion scope_of(region, "Engram");
     binding_observations.record(FusedPath::EngramFour);
-    EngramWindow window{alloc(key.rows, 4), alloc(value.rows, 4)};
+    for (const auto* bank : {&key, &value}) ran("window", nullptr, bank);
+    EngramWindow window{alloc(key.rows, ngrams.ne[1]), alloc(value.rows, ngrams.ne[1])};
     auto run = [&](const Bank& bank, Tensor& out) {
-        engram_project_four(ngrams, raw(bank, {bank.width, bank.rows}), out, execution);
+        if (consistent_decode) engram_project_window_mma(ngrams, raw(bank, {bank.width, bank.rows}), out, execution);
+        else engram_project_window(ngrams, raw(bank, {bank.width, bank.rows}), out, execution);
     };
     run(key, window.key);
     run(value, window.value);
@@ -36,11 +43,16 @@ void Program::Impl::ple(Tensor& residual, const Tensor& ngrams, const std::strin
         return;
     }
     ComponentRange range("qwen4.engram");
+    const KernelRegion scope_of(region, "Engram");
     const auto& g = geometry;
     auto scope = work.scope();
     if (!window.key.data) binding_observations.record(FusedPath::EngramSeparate);
-    auto key = window.key.data ? window.key.slice(1, column, 1) : project(ngrams, base + "key_proj.weight");
-    auto value = window.value.data ? window.value.slice(1, column, 1) : project(ngrams, base + "value_proj.weight");
+    auto key = window.key.data ? window.key.slice(1, column, residual.ne[1]) : project(ngrams, base + "key_proj.weight");
+    auto value = window.value.data ? window.value.slice(1, column, residual.ne[1]) : project(ngrams, base + "value_proj.weight");
+    if (verification_start < 0) {
+        const Tensor history(ple_state.span(), DType::BF16, {g.full_width(), (g.ple_taps - 1) * g.ngrams});
+        if (engram_step(residual, key, value, base, {&history, 1}, {})) return;
+    }
     auto nk = normalize_streams(key, base + "norm_key.weight");
     auto nq = normalize_streams(residual, base + "norm_query.weight");
     auto gate = alloc(g.full_width(), residual.ne[1]);
@@ -73,27 +85,12 @@ void Program::Impl::gather_host_rows(std::span<const int> ids, std::size_t i, st
     const int per = g.engram_dim / int(vocab_offsets.size());
     const auto id = ids[i];
     weights.at(kText + "embed_tokens.weight").host_row(id, packed + i * g.width);
-    std::array<int, 3> recent{id, g.eos, g.eos};
-    for (int n = 1; n < g.ngrams; ++n) {
-        const auto index = std::ptrdiff_t(i) - n;
-        if (index < -std::ptrdiff_t(previous.size())) break;
-        const int token = index >= 0 ? ids[index] : previous[previous.size() + index];
-        if (token == g.eos) break;
-        recent[n] = token;
-    }
-    std::uint64_t hash = std::uint64_t(recent[0]) * std::uint64_t(mult[0]);
-    for (int n = 1; n < g.ngrams; ++n) {
-        hash ^= std::uint64_t(recent[n]) * std::uint64_t(mult[n]);
-        for (int head = 0; head < g.ngram_heads; ++head) {
-            const int h = (n - 1) * g.ngram_heads + head;
-            auto offset = std::bit_cast<std::int64_t>(hash) % vocab_sizes[h];
-            if (offset < 0) offset += vocab_sizes[h];
-            const auto row = vocab_offsets[h] + offset;
-            const auto shard = std::upper_bound(shard_offsets.begin(), shard_offsets.end(), row) -
-                               shard_offsets.begin() - 1;
-            shards[shard]->host_row(int(row - shard_offsets[shard]), lex + i * g.engram_dim + h * per);
-        }
-    }
+    expect_engram_rows(ids, previous, i, i + 1);
+    slow_rows.gather(vocab_offsets.size(), [&] {
+        each_engram_row(ids, previous, i, [&](int h, std::size_t shard, int row) {
+            shards[shard]->host_row(row, lex + i * g.engram_dim + h * per);
+        });
+    });
 }
 
 void Program::Impl::pregather_verifier(int verify_count) {
@@ -102,6 +99,62 @@ void Program::Impl::pregather_verifier(int verify_count) {
     if (pregathered == 0) pregather_history = history.size();
     for (; pregathered < int(proposal.size()); ++pregathered)
         gather_host_rows(proposal, pregathered, packed, lex);
+}
+
+const Program::Impl::Media* Program::Impl::chunk_media(int first, int count) const {
+    const auto found = media.find(active);
+    if (found == media.end()) return nullptr;
+    const auto& images = found->second;
+    // The first cell of an index block may lie before the chunk.
+    for (int cell = std::max(0, first - geometry.compression + 1); cell < first + count; ++cell)
+        for (int a = 0; a < 3; ++a)
+            if (images.axis(cell, a) != cell) return &images;
+    return std::any_of(images.spans.begin(), images.spans.end(), [&](const Media::Span& span) {
+        return span.start < first + count && first < span.start + int(span.rows.size() / geometry.width);
+    }) ? &images : nullptr;
+}
+
+Program::Impl::ChunkAxes Program::Impl::make_axes(const Media& images, int first, int count) {
+    std::vector<int> rows(std::size_t(count) * 3), blocks(rows.size());
+    for (int a = 0; a < 3; ++a)
+        for (int i = 0; i < count; ++i) {
+            rows[std::size_t(a) * count + i] = images.axis(first + i, a);
+            blocks[std::size_t(a) * count + i] = images.axis(first + i + 1 - geometry.compression, a);
+        }
+    ChunkAxes axes{work.alloc(DType::I32, {count, 3}), work.alloc(DType::I32, {count, 3})};
+    upload(axes.rows, rows.data());
+    upload(axes.blocks, blocks.data());
+    return axes;
+}
+
+void Program::Impl::overlay_media(const Media& images, int first, const Tensor& embedding) {
+    const int width = geometry.width, last = first + int(embedding.ne[1]);
+    for (const auto& span : images.spans) {
+        const int low = std::max(first, span.start), high = std::min(last, span.start + int(span.rows.size() / width));
+        if (low < high)
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint16_t*>(embedding.data) + std::size_t(low - first) * width,
+                                       span.rows.data() + std::size_t(low - span.start) * width,
+                                       std::size_t(high - low) * width * 2, cudaMemcpyHostToDevice, context.stream()));
+    }
+}
+
+void Program::Impl::set_media(int slot, std::vector<int> positions, std::vector<Media::Span> spans) {
+    if (slot < 0 || slot >= sequences) throw std::invalid_argument("invalid Qwen4 sequence slot");
+    if (positions.empty()) {
+        media.erase(slot);
+        return;
+    }
+    const int cells = int(positions.size() / 3);
+    int end = 0;
+    for (const auto& span : spans) {
+        const int count = int(span.rows.size() / geometry.width);
+        if (!count || span.rows.size() % geometry.width || span.start < end || span.start + count > cells)
+            throw std::invalid_argument("image rows do not fit the prompt");
+        end = span.start + count;
+    }
+    if (positions.size() % 3 || geometry.rotary != 64 || geometry.attn_dim != 256)
+        throw std::invalid_argument("three-axis positions need the Qwen4 rotary geometry");
+    media.insert_or_assign(slot, Media{std::move(positions), std::move(spans)});
 }
 
 void Program::Impl::prepare_embeddings(std::span<const int> ids, Tensor& input, Tensor& ngrams,
@@ -148,29 +201,17 @@ void Program::Impl::prepare_embeddings(std::span<const int> ids, Tensor& input, 
     std::vector<int> previous(history.end() - std::ptrdiff_t(tail_size), history.end());
     const auto engram_rows = [this, ids, previous, planes, lex_batch, lex, per, stage](std::size_t begin, std::size_t end) {
         const auto& g = geometry;
-        for (std::size_t i = begin; i < end; ++i) {
-            std::array<int, 3> recent{ids[i], g.eos, g.eos};
-            for (int n = 1; n < g.ngrams; ++n) {
-                const auto index = std::ptrdiff_t(i) - n;
-                if (index < -std::ptrdiff_t(previous.size())) break;
-                const int token = index >= 0 ? ids[index] : previous[previous.size() + index];
-                if (token == g.eos) break;
-                recent[n] = token;
-            }
-            std::uint64_t hash = std::uint64_t(recent[0]) * std::uint64_t(mult[0]);
-            for (int n = 1; n < g.ngrams; ++n) {
-                hash ^= std::uint64_t(recent[n]) * std::uint64_t(mult[n]);
-                for (int head = 0; head < g.ngram_heads; ++head) {
-                    const int h = (n - 1) * g.ngram_heads + head;
-                    auto offset = std::bit_cast<std::int64_t>(hash) % vocab_sizes[h];
-                    if (offset < 0) offset += vocab_sizes[h];
-                    const auto row = vocab_offsets[h] + offset;
-                    const auto shard = std::upper_bound(shard_offsets.begin(), shard_offsets.end(), row) -
-                                       shard_offsets.begin() - 1;
-                    if (stage) lex_batch.copy(planes[shard],row-shard_offsets[shard],i*vocab_offsets.size()+h);
-                    else shards[shard]->host_row(int(row - shard_offsets[shard]), lex + i * g.engram_dim + h * per);
-                }
-            }
+        constexpr std::size_t kTogether = 32;
+        for (std::size_t first = begin; first < end; first += kTogether) {
+            const auto last = std::min(first + kTogether, end);
+            if (!stage) expect_engram_rows(ids, previous, first, last);
+            slow_rows.gather((last - first) * vocab_offsets.size(), [&] {
+                for (std::size_t i = first; i < last; ++i)
+                    each_engram_row(ids, previous, i, [&](int h, std::size_t shard, int row) {
+                        if (stage) lex_batch.copy(planes[shard], row, i * vocab_offsets.size() + h);
+                        else shards[shard]->host_row(row, lex + i * g.engram_dim + h * per);
+                    });
+            });
         }
     };
     auto upload_engram = [this, stage, lex_batch, lex, target = ngrams, engram_staging]() mutable {
@@ -199,41 +240,13 @@ void Program::Impl::prepare_embeddings(std::span<const int> ids, Tensor& input, 
         // The pool's tasks own the job: this frame returns once the token rows are in, and a deferred
         // gather goes on to the Engram rows.
         abandon_engram();
-        auto job = std::make_shared<GatherJob>(std::ptrdiff_t(workers));
-        const std::function<void(std::size_t, std::size_t)> token_rows = prepare;
-        job->token_rows = &token_rows;
-        if (defer) job->engram_rows = engram_rows;
-        for (std::size_t i = 0; i < workers; ++i) {
-            gather_threads().enqueue([job, n = ids.size(), workers, i] {
-                const auto begin = i * n / workers, end = (i + 1) * n / workers;
-                bool tokens_ok = false;
-                try {
-                    (*job->token_rows)(begin, end);
-                    tokens_ok = true;
-                } catch (...) {
-                    job->fail(job->token_failure);
-                }
-                job->tokens.count_down();
-                if (tokens_ok && job->engram_rows) {
-                    try {
-                        job->engram_rows(begin, end);
-                    } catch (...) {
-                        job->fail(job->engram_failure);
-                    }
-                }
-                job->done.count_down();
-            });
-        }
-        job->tokens.wait();
-        if (job->token_failure) {
-            job->done.wait();
-            std::rethrow_exception(job->token_failure);
-        }
+        const GatherJob::Rows token_rows = prepare;
+        const auto job = std::make_shared<GatherJob>(ids.size(), 2 * workers, token_rows, defer ? GatherJob::Rows(engram_rows) : GatherJob::Rows());
+        for (std::size_t i = 0; i < workers; ++i) gather_threads().enqueue([job] { job->work(); });
+        job->finish_tokens();
         if (defer) {
-            engram_job = std::move(job);
+            engram_job = job;
             engram_upload = upload_engram;
-        } else {
-            job->done.wait();
         }
     }
     history.insert(history.end(), ids.begin(), ids.end());
@@ -251,35 +264,127 @@ void Program::Impl::prepare_embeddings(std::span<const int> ids, Tensor& input, 
 void Program::Impl::finish_engram() {
     if (!engram_upload) return;
     const auto job = std::exchange(engram_job, nullptr);
-    job->done.wait();
     const auto upload_rows = std::exchange(engram_upload, nullptr);
-    if (job->engram_failure) std::rethrow_exception(job->engram_failure);
+    job->finish_engram();
     upload_rows();
     // The next chunk may gather into the pinned rows once this upload has read them.
     embedding_uploaded.record(context.stream());
 }
 
+// One group of at most eight verification columns through a GDN or attention layer. `prefix` is the number
+// of window columns before the group; the GDN snapshots are indexed by it.
+void Program::Impl::verify_group(const Tensor& x, const Tensor& pos, int start, int prefix, int count,
+                                 Tensor out, const std::string& base, LayerState& state, bool graph_shape) {
+    if (state.indexed < 0) {
+        gdn(x, base + "linear_attn.", state, out, prefix);
+        return;
+    }
+    if (count == 1) {
+        attention(x, base + "self_attn.", state, pos, start, graph_shape, out, false);
+        return;
+    }
+    // Share projection weights while retaining causal KV writes and the single-position sparse
+    // indexer for every candidate.
+    Tensor verifier_qkv, verifier_attended, verifier_index;
+    const auto& g = geometry;
+    const auto& index = weights.at(base + "self_attn.indexer.index_qk_proj.weight");
+    if (external_verification_width && consistent_decode) {
+        verifier_index = project_index(x, base + "self_attn.indexer.index_qk_proj.weight");
+    } else if (external_verification_width) {
+        // The indexer keys feed sparse selection for every later position, so each column takes the
+        // projection of a single token.
+        verifier_index = alloc(index.rows, count);
+        for (int i = 0; i < count; ++i) {
+            const auto row = project(x.slice(1, i, 1), base + "self_attn.indexer.index_qk_proj.weight");
+            copy_device(verifier_index.slice(1, i, 1).data, row.data, row.bytes());
+        }
+    } else if (const int split = qsa_verifier_index_split(index.rows, index.width, count, index.packed)) {
+        const auto w = bf_weight(index, {index.width, index.rows});
+        verifier_index = alloc(index.rows, count);
+        blas_on().batched_vectors(x, w.data, verifier_index, 0, split);
+        blas_on().batched_vectors(x, w.data, verifier_index, split, index.rows - split);
+    }
+    if (!a8_decode && state.attention_output) {
+        verifier_attended = alloc(g.attn_heads * g.attn_dim, count);
+        verifier_qkv = alloc(state.attention_input.view.n, count);
+        ops::detail::pquant_linear(x, state.attention_input.view, verifier_qkv, &work, context.stream());
+    }
+    const int dense_end = g.selection_budget + g.compression - 1;
+    if (protected_kv && verifier_qkv.data && verifier_index.data &&
+        (start + count <= dense_end || (start >= dense_end))) {
+        // Each query reads only through its own absolute position. Sparse rows are selected with the
+        // decode shortlist, which takes at most four columns; a wider group would read through the staged
+        // prefill path and no longer match a single-token step.
+        const int call = start >= dense_end ? 4 : count;
+        for (int first = 0; first < count; first += call) {
+            const int n = std::min(call, count - first);
+            attention(x.slice(1, first, n), base + "self_attn.", state, pos.slice(0, first, n), start + first,
+                      graph_shape, out.slice(1, first, n), false, verifier_qkv.slice(1, first, n),
+                      verifier_attended.slice(1, first, n), verifier_index.slice(1, first, n));
+        }
+    } else {
+        for (int i = 0; i < count; ++i)
+            attention(x.slice(1, i, 1), base + "self_attn.", state, pos.slice(0, i, 1), start + i, graph_shape,
+                      out.slice(1, i, 1), false,
+                      verifier_qkv.data ? verifier_qkv.slice(1, i, 1) : Tensor{},
+                      verifier_attended.data ? verifier_attended.slice(1, i, 1) : Tensor{},
+                      verifier_index.data ? verifier_index.slice(1, i, 1) : Tensor{});
+    }
+    if (verifier_attended.data)
+        ops::detail::pquant_linear(verifier_attended, *state.attention_output, out, &work, context.stream());
+}
+
 Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, const Tensor& pos, int start,
                std::span<const int> outputs, bool graph_shape,
-               const std::function<void(int)>& segment_boundary) {
+               const std::function<void(int)>& segment_boundary, const EngramWindow& engram) {
     const auto& g = geometry;
     const int count = embedding.ne[1];
     auto residual = alloc(g.full_width(), count);
-    EngramWindow window{};
-    stream_expand(embedding, residual, g.streams, exec());
+    EngramWindow window = engram;
+    if (staged_entry(count)) {
+        // Layer stages: the previous block's residual streams for these tokens, already in the exchange format.
+        CUDA_CHECK(cudaMemcpyAsync(residual.data, static_cast<const char*>(stage_rows->data) + stage.in_offset,
+                                   residual.bytes(), cudaMemcpyHostToDevice, context.stream()));
+    } else if (split_first_layer > 0 && count == 1) {
+        copy_device(residual.data, split_input.data(), residual.bytes());
+    } else {
+        stream_expand(embedding, residual, g.streams, exec());
+    }
+    const std::size_t first_layer = stage.active ? std::size_t(stage.first) : count == 1 ? std::size_t(split_first_layer) : 0;
     StreamUpdate update{alloc(g.width, count), alloc(g.streams, count), false};
     // Over a streamed KV, a chunk's attention layers read their history through staging: the first
     // layer's copy overlaps the layers before it. A chunk without outputs only appends at a final
     // attention layer.
-    kv_history_layers = !mtp_depth && outputs.empty() && layers.back().indexed >= 0 ? layers.back().indexed : kv_layers;
+    kv_history_layers = !features.final_rows && outputs.empty() && layers.back().indexed >= 0 ? layers.back().indexed : kv_layers;
     const int dense_limit = g.selection_budget + g.compression - 1;
     if (kv_stream && verification_start < 0 && !graph_shape && count - std::clamp(dense_limit - start, 0, count) > 4) {
         setup_prefill_staging();
         prefetch_prefill(0, start + count, start);
     }
+    const auto& experts = weights.residency();
+    const bool wide_experts = verification_start < 0 && !graph_shape && !shifter_native::slots::use_ram_expert_slots(count * g.paths);
+    const std::remove_cvref_t<decltype(experts)>::SlotDirectory directory(experts, wide_experts, context.stream());
+    route_first = wide_experts && !stage.active && !warming && experts.slot_directory_known() && routes_first(count);
+    // A state-only tail returns after attention, before its expert reader.
+    const auto expert_readers = layers.size() - (!features.final_rows && outputs.empty());
+    const bool predict_prefill = stage.active && experts.host_policy_filled() &&
+        !prefill_predictions.empty();
+    const bool prefetch_experts = wide_experts &&
+        (predict_prefill || !routed_stage_prefill()) &&
+        !experts.experts_file_backed() && experts.direct_expert_slots() && (experts.slot_directory_known() || stage.active);
+    const auto prefetch_covered = [&](std::size_t layer) {
+        if (prefetch_experts && layer < expert_readers && owns(layer) && experts.prefill_layer_ram_covered(int(layer)))
+            prefetch_wide(int(layer));
+    };
+    prefetch_covered(first_layer);
     // Follow the native Qwen3.5 TextRun traversal with Qwen4's two
     // stream mixers and the PLE step at the configured layer.
-    for (std::size_t layer = 0; layer < layers.size(); ++layer) {
+    // The mixers of a step or a verification window fetch the weights of the projections that follow.
+    const bool narrow = count == 1 || (consistent_decode && count <= kExactWide);
+    const std::size_t last_layer = stage.active ? std::size_t(stage.last) : layers.size();
+    for (std::size_t layer = first_layer; layer < last_layer; ++layer) {
+        if (!owns(layer)) continue;
+        prefetch_covered(layer + 1);
         auto& state = layers[layer];
         const auto base = prefix(layer);
         if (segment_boundary && (int(layer) == g.ple_layer || int(layer) == g.ple_layer + 1))
@@ -290,7 +395,7 @@ Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, con
                 stream_inject(residual, update.value, update.gates, exec());
                 update.pending = false;
             }
-            if (verification_start >= 0 && count == 4) window = project_engram_window(ngrams, exec());
+            if (!window.key.data && count <= 8 && (consistent_decode || (verification_start >= 0 && count == 4))) window = project_engram_window(ngrams, exec());
             ple(residual, ngrams, base + "ple.", window);
         }
         {
@@ -298,10 +403,13 @@ Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, con
             const auto hc = base + "attn_hyper_connection.";
             auto injection = update.gates;
             ops::ProjectionReadAhead read_ahead;
-            if (count == 1 && state.indexed < 0 && state.gdn_output && state.gdn_control_weights.size()) {
+            if (narrow && state.indexed < 0 && state.gdn_output && state.gdn_control_weights.size()) {
                 const auto* input = &weights.at(base + "linear_attn.in_proj_qkv.weight");
                 const auto* gate = &weights.at(base + "linear_attn.in_proj_z.weight");
-                if (input->packed && gate->packed && !input->host_resident && !gate->host_resident) {
+                if (const auto& joined = state.gdn_input.view; joined.qdata) {
+                    read_ahead.codes[0] = static_cast<const std::uint8_t*>(joined.qdata);
+                    read_ahead.bytes[0] = std::size_t(joined.n) * joined.k;
+                } else if (input->packed && gate->packed && !input->host_resident && !gate->host_resident) {
                     read_ahead.codes[0] = input->packed_rows().codes;
                     read_ahead.codes[1] = gate->packed_rows().codes;
                     read_ahead.bytes[0] = ops::code_bytes(input->encoding, input->width) * input->rows;
@@ -309,50 +417,50 @@ Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, con
                 }
             }
             auto x = mix(residual, hc, &injection, &update, {}, read_ahead);
-            const bool state_only = !mtp_depth && outputs.empty() && layer + 1 == layers.size();
-            // A GDN layer takes the whole window: on its joined SQ8 paths, or, for other codecs,
-            // on the generic projections, which read each packed row once per window.
-            const bool gdn_window = state.indexed < 0 && count <= 4;
-            if (verification_start >= 0 && count > 1 && !gdn_window) {
-                // Share projection weights while retaining causal KV writes and
-                // the single-position sparse indexer for every candidate.
-                Tensor verifier_qkv, verifier_attended, verifier_index;
-                if (state.indexed >= 0) {
-                    const auto& index = weights.at(base + "self_attn.indexer.index_qk_proj.weight");
-                    if (const int split = qsa_verifier_index_split(index.rows, index.width, count, index.packed)) {
-                        const auto w = bf_weight(index, {index.width, index.rows});
-                        verifier_index = alloc(index.rows, count);
-                        blas_on().batched_vectors(x, w.data, verifier_index, 0, split);
-                        blas_on().batched_vectors(x, w.data, verifier_index, split, index.rows - split);
+            if (!batch_mode)
+                if (const int tap = features.index(int(layer)); tap >= 0) {
+                    // The ring holds 4,096 rows: a longer chunk is written in parts, so that the later rows stay.
+                    for (int first = 0; first < count; first += 4096) {
+                        const int n = std::min(4096, count - first);
+                        record_taps(x.slice(1, first, n), pos.slice(0, first, n),
+                                    features.rows_of(active), tap, features.kPositions, exec());
                     }
                 }
-                if (state.indexed >= 0 && count <= 4 && !a8_decode && state.attention_output) {
-                    verifier_attended = alloc(g.attn_heads * g.attn_dim, count);
-                    verifier_qkv = alloc(state.attention_input.view.n, count);
-                    ops::detail::pquant_linear(x, state.attention_input.view, verifier_qkv,
-                                              &work, context.stream());
+            const bool state_only = !features.final_rows && outputs.empty() && layer + 1 == layers.size();
+            // A verification window is processed in groups of at most eight columns: the shared-projection
+            // kernels and the windowed GDN kernels take eight, and the dense multi-query attention does too
+            // (sparse attention takes four per call, see verify_group). A GDN layer takes a group on its
+            // joined SQ8 paths, or, for other codecs, on the generic projections, which read each packed row
+            // once per group. Groups chain through the prefix snapshots, so a group sees the state that
+            // follows the columns before it.
+            if (verification_start >= 0 && count > 1) {
+                constexpr int kGroup = 8;
+                for (int first = 0; first < count; first += kGroup) {
+                    const int n = std::min(kGroup, count - first);
+                    verify_group(x.slice(1, first, n), pos.slice(0, first, n), start + first, first, n,
+                                 update.value.slice(1, first, n), base, state, graph_shape);
                 }
-                const int dense_end = g.selection_budget + g.compression - 1;
-                if (protected_kv && verifier_qkv.data && verifier_index.data &&
-                    (start + count <= dense_end || (start >= dense_end))) {
-                    // Each query reads only through its own absolute position.
-                    attention(x, base+"self_attn.", state, pos, start, graph_shape, update.value,
-                              false, verifier_qkv, verifier_attended, verifier_index);
-                } else {
-                    for (int i = 0; i < count; ++i) {
-                        auto column = x.slice(1,i,1);
-                        auto destination = update.value.slice(1,i,1);
-                        if (state.indexed < 0) gdn(column,base+"linear_attn.",state,destination,i);
-                        else attention(column,base+"self_attn.",state,pos.slice(0,i,1),start+i,graph_shape,
-                                       destination,false,verifier_qkv.data ? verifier_qkv.slice(1,i,1) : Tensor{},
-                                       verifier_attended.data ? verifier_attended.slice(1,i,1) : Tensor{},
-                                       verifier_index.data ? verifier_index.slice(1,i,1) : Tensor{});
+            } else if (state.indexed < 0) {
+                // Consistent execution runs one token as a batch of one row: the fused one-token kernels round differently.
+                const bool row = count == 1 && consistent_decode && slot_offsets.size();
+                const GdnBatch batch{row ? Tensor(slot_offsets.span(), DType::I64, {sequences}).slice(0, active, 1) : Tensor{},
+                                     Tensor{}, 1, 1, nullptr};
+                if (row && verification_start >= 0) {
+                    // A window of one row leaves the state as it was, and the state after it as the prefix a commit restores.
+                    auto step = work.scope();
+                    for (const auto& [live, prefixes] : {std::pair{&state.conv, &state.conv_prefixes},
+                                                         std::pair{&state.recurrence, &state.recurrence_prefixes}})
+                        copy_device(prefixes->data(), live->data(), live->size());
+                    gdn(x, base + "linear_attn.", state, update.value, 0, &batch);
+                    for (const auto& [live, prefixes] : {std::pair{&state.conv, &state.conv_prefixes},
+                                                         std::pair{&state.recurrence, &state.recurrence_prefixes}}) {
+                        const auto after = work.alloc_bytes(live->size());
+                        copy_device(after.data, live->data(), live->size());
+                        copy_device(live->data(), prefixes->data(), live->size());
+                        copy_device(prefixes->data(), after.data, live->size());
                     }
-                }
-                if (verifier_attended.data)
-                    ops::detail::pquant_linear(verifier_attended, *state.attention_output, update.value,
-                                              &work, context.stream());
-            } else if (state.indexed < 0) gdn(x, base + "linear_attn.", state, update.value);
+                } else gdn(x, base + "linear_attn.", state, update.value, 0, row ? &batch : nullptr);
+            }
             else attention(x, base + "self_attn.", state, pos, start, graph_shape, update.value, state_only);
             if (state_only) {
                 finish_kv_staging();
@@ -365,7 +473,7 @@ Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, con
             const auto hc = base + "mlp_hyper_connection.";
             auto injection = update.gates;
             ops::ProjectionReadAhead read_ahead;
-            if (count == 1) {
+            if (narrow) {
                 read_ahead.codes[0] = static_cast<const std::uint8_t*>(state.router.data());
                 read_ahead.bytes[0] = state.router.size();
                 const std::array<std::string, 2> shared_names{
@@ -380,19 +488,54 @@ Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, con
                 }
             }
             auto x = mix(residual, hc, &injection, &update, {}, read_ahead);
-            moe(x, base + "mlp.", state, update.value);
+            using Clock = std::chrono::steady_clock;
+            const bool measure_misses = count == 1 && replay_policy == 5 &&
+                std::getenv("SHIFTER_MEASURE_LAYER_MISSES");
+            if (measure_misses) context.synchronize();
+            const auto started = measure_misses ? Clock::now() : Clock::time_point{};
+            moe(x, base + "mlp.", state, update.value, layer + 1 < expert_readers);
+            if (measure_misses) {
+                context.synchronize();
+                const auto elapsed = std::chrono::duration<double, std::micro>(Clock::now() - started).count();
+                const auto report = weights.residency().read_width_one_miss_report(int(layer));
+                unsigned misses = 0, helper = 0;
+                const auto* ids = report.data() + cuda_slots::kWidthOneRouteReport;
+                for (unsigned rank = 0; rank < 8; ++rank)
+                    for (int job = 0; job < report[0]; ++job) {
+                        if (report[1 + 2 * job] != ids[rank]) continue;
+                        misses |= 1u << rank;
+                        if (report[2 + 2 * job] == -2) helper |= 1u << rank;
+                    }
+                std::fprintf(stderr, "layer_miss cuda %zu %u %u %.3f %d %d %d %d %d %d %d %d\n",
+                             layer, misses, helper, elapsed, ids[0], ids[1], ids[2], ids[3],
+                             ids[4], ids[5], ids[6], ids[7]);
+            }
             update.pending = true;
         }
     }
     finish_kv_staging();
-    if (mtp_depth && outputs.empty()) {
+    if (staged_exit(count)) {
+        // Layer stages: leave the block's residual streams (the pending update folded in) for the next block.
+        if (update.pending) {
+            stream_inject(residual, update.value, update.gates, exec());
+            update.pending = false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(stage_rows->data) + stage.out_offset, residual.data, residual.bytes(),
+                                   cudaMemcpyDeviceToHost, context.stream()));
+        return {};
+    }
+    if (features.final_rows && outputs.empty()) {
         stream_inject(residual,update.value,update.gates,exec());
         copy_device(tap_rows(1,count).data,residual.data,residual.bytes());
         return {};
     }
     if (outputs.empty()) return {};
     auto hidden = mix(residual, kText + "hyper_connection_mixer.", nullptr, &update);
-    if (mtp_depth) copy_device(tap_rows(1,count).data,residual.data,residual.bytes());
+    if (head_export_step(count)) {
+        CUDA_CHECK(cudaMemcpyAsync(head_export, hidden.data, std::size_t(g.width) * 2, cudaMemcpyDeviceToHost, context.stream()));
+        return {};
+    }
+    if (features.final_rows) copy_device(tap_rows(1,count).data,residual.data,residual.bytes());
     ComponentRange score_range("qwen4.score");
     if (count == 1 || (verification_start >= 0 && outputs.size() == std::size_t(count)))
         return project(hidden, "lm_head.weight");
@@ -409,8 +552,10 @@ Tensor Program::Impl::forward(const Tensor& embedding, const Tensor& ngrams, con
 
 std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, std::span<const int> outputs,
                            int* argmax, void* device_scores, bool queue_prefix) {
-    if (failed || ids.empty() || ids.size() > std::size_t(chunk) || start != int(history.size()) ||
-        ids.size() + history.size() > std::size_t(context_size))
+    // A later block of a chunk that is already in the history (layer stages) re-enters below the frontier.
+    const bool known_chunk = stage.active && ids.size() > 1 && start >= 0 && std::size_t(start) + ids.size() <= history.size();
+    if (failed || ids.empty() || ids.size() > std::size_t(chunk) || (start != int(history.size()) && !known_chunk) ||
+        (!known_chunk && ids.size() + history.size() > std::size_t(context_size)))
         throw std::invalid_argument("native Qwen4 sequence must extend the committed frontier");
     const auto& g = geometry;
     const int count = int(ids.size());
@@ -418,15 +563,30 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
         std::any_of(outputs.begin(), outputs.end(), [&](int row) { return row < 0 || row >= count; }))
         throw std::invalid_argument("invalid Qwen4 input or output indices");
     context.bind_to_current_thread();
+    runs.begin(verification_start >= 0 ? KernelRuns::Verify : count == 1 ? KernelRuns::Decode : KernelRuns::Prefill);
+    // Multi-token prediction adapts once per round, before its draft. Ordinary decode adapts here.
+    if (count == 1 && !mtp_depth && !stage.active) adapt_experts();
+    auto& residency = weights.residency();
+    const bool compact_enabled = compact_layer_decode || std::getenv("SHIFTER_CUDA_COMPACT_DECODE");
+    const bool compact = replay_policy == 5 && count == 1 && g.paths == 8 && g.experts >= 20 &&
+        !mtp_depth && verification_start < 0 &&
+        split_first_layer > 0 && compact_enabled;
+    if (compact != residency.compact_decode() &&
+        residency.set_compact_decode(compact, context.stream(), retain_wide_expert_staging)) {
+        clear_graphs();
+        if (compact_enabled)
+            report(tuning.diagnostics, LogLevel::Info, "Qwen4 decode expert staging: %s\n", compact ? "compact" : "wide");
+    }
     reserve_workspace(count);
     ensure_pages(start + count);
+    ++begun;
     if (count > 64 && !warming) adapt_seed = true;
     work.reset();
     state_dirty = true;
     index_extent = std::max(index_extent, start + count);
     // A prefill chunk wider than the slot's verifier taps borrows the shared tap scratch.
     const std::size_t tap_row = std::size_t(geometry.full_width()) * 2;
-    const bool borrow_taps = mtp_depth && tap_scratch.size() && std::size_t(count + 1) * tap_row > taps.size();
+    const bool borrow_taps = features.final_rows && tap_scratch.size() && std::size_t(count + 1) * tap_row > taps.size();
     if (borrow_taps) {
         std::swap(taps, tap_scratch);
         copy_device(taps.data(), tap_scratch.data(), tap_row);
@@ -443,21 +603,29 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
         const int dense_limit = g.selection_budget + g.compression - 1;
         const bool verifier = verification_start >= 0;
         const bool crosses_boundary = start < dense_limit && start + count > dense_limit;
-        const bool static_decode = graph_enabled && count <= 8 && !crosses_boundary &&
+        const bool host_experts = tuning.cpu_expert_misses && !(graph_enabled && replay_policy>=4 && mapped_expert_request && replay_split) && weights.residency().direct_expert_slots()
+            && !weights.residency().experts_file_backed() && count == 1;
+        const bool static_decode = graph_enabled && !host_experts && count <= 8 && !crosses_boundary &&
             (start < dense_limit || index_block_capacity(start+1) == index_block_capacity(start+count)) &&
-            (verifier || (count == 1 && outputs.size() == 1));
+            (verifier || (count == 1 && (outputs.size() == 1 || staged_exit(count))));
         const bool sparse = (start + count) / g.compression > g.selection_budget / g.compression;
         DecodeReplay* replay = static_decode
-            ? &graph_entry(decode, {active, count, sparse ? index_block_capacity(start+count) : 0, verifier})
+            ? &graph_entry(decode, {active, count, sparse ? index_block_capacity(start+count) : 0, verifier,
+                                    stage.first, stage.last, stage.in_offset, stage.out_offset})
             : nullptr;
         // Reuse the common fresh-prompt shape without retaining a graph for
         // every possible request length. Inputs are uploaded before replay.
-        const bool static_prefill = graph_enabled && !mtp_depth && !verifier && start == 0 &&
+        // Tiered prefill can issue expert copies on a separate stream.
+        const auto* images = chunk_media(start, count);
+        if (images && (count < 2 || verifier || !device_shards.empty()))
+            throw std::invalid_argument("a prompt chunk with images needs the prefill path");
+        const bool static_prefill = graph_enabled && !images && !weights.residency().experts_tiered() &&
+            !replay_policy && !verifier && start == 0 && !(stage.active && count > 1) &&
             count > 1 && count <= dense_limit && outputs.size() == 1 &&
             outputs[0] == count - 1;
         // A replay in segments split around PLE: the first layers run while the Engram rows are gathered
         // (by more than one worker: otherwise the extra launches cost more than they hide).
-        const bool ple_segments = g.ple_layer > 0 && g.ple_layer + 1 < int(layers.size()) &&
+        const bool ple_segments = device_shards.empty() && g.ple_layer > 0 && !(count == 1 && (split_first_layer > 0 || staged_entry(count))) && g.ple_layer + 1 < int(layers.size()) &&
             ((static_decode && !verifier && !mtp_depth) || (static_prefill && gather_workers(count) > 1));
         if (static_prefill) {
             auto& entry = graph_entry(prefill_replays, active);
@@ -471,10 +639,49 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
         const int engram_bytes = g.engram_dim * sizeof(std::uint16_t);
         const bool packed_decode_input = count == 1 && verification_start < 0
             && embedding_bytes % 256 == 0 && engram_bytes % 256 == 0;
-        // The main stream orders device work. Only the pinned source must
-        // finish uploading before the host can gather the next chunk into it.
-        if (prefill_queued) embedding_uploaded.synchronize();
-        if (packed_decode_input) {
+        // The main stream orders device work. A queued prefill or a device
+        // score result can return before the pinned input upload completes.
+        // Wait for that copy before the host overwrites the shared input rows.
+        if (embedding_upload_pending) {
+            embedding_uploaded.synchronize();
+            embedding_upload_pending = false;
+        }
+        const bool follows_input_stage = count == 1 && (staged_entry(count) || (split_first_layer > 0 && split_first_layer > g.ple_layer))
+            && !mtp_depth && !verifier;
+        if (!device_shards.empty()) {
+            // A single real input window shares the batched draft gatherer.
+            // Column zero is pending, later columns are already vocabulary IDs.
+            embedding = alloc(g.width, count);
+            ngrams = alloc(g.engram_dim, count);
+            pos = work.alloc(DType::I32, {count});
+            std::vector<int> positions(count);
+            std::iota(positions.begin(), positions.end(), start);
+            upload(pos, positions.data());
+            const auto scratch = work.scope();
+            std::vector<int> controls{start >= 2 ? history[start - 2] : g.eos,
+                                      start ? history[start - 1] : g.eos, start};
+            controls.insert(controls.end(), ids.begin(), ids.end());
+            auto packed = work.alloc(DType::I32, {count + 3});
+            upload(packed, controls.data());
+            const auto* values = static_cast<const int*>(packed.data);
+            const auto layout = raw_layout(count, nullptr);
+            auto* rows = static_cast<unsigned char*>(work.alloc_bytes(layout.bytes).data);
+            const RowBatch batch{values + 3, values + 4, values, values + 2, 1, 1, count, 0,
+                                 rows, rows + layout.lex_offset};
+            auto tables = row_tables;
+            tables.proposal_ids = nullptr;
+            CUDA_CHECK(gather_packed_columns(tables, batch, context.stream()));
+            materialize_staged(rows, count, embedding, ngrams);
+            history.insert(history.end(), ids.begin(), ids.end());
+        } else if (follows_input_stage) {
+            // The earlier stage already applied the embedding and Engram
+            // inputs to the incoming residual. This stage needs only position.
+            embedding = alloc(g.width, count);
+            ngrams = alloc(g.engram_dim, count);
+            pos = work.alloc(DType::I32, {count});
+            upload(pos, &start);
+            history.push_back(ids.front());
+        } else if (packed_decode_input) {
             const int position_offset = embedding_bytes;
             const int engram_offset = embedding_bytes + 256;
             const int input_bytes = engram_offset + engram_bytes;
@@ -493,13 +700,33 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
                 ? work.alloc_bytes(engram_staging_bytes(count)).data : nullptr;
             const bool segmented = static_prefill && ple_segments && replay->graph.executable.ready() &&
                 replay->prefix_graph.executable.ready();
-            prepare_embeddings(ids, embedding, ngrams, nullptr, 0, nullptr, !replay || segmented, engram_staging);
+            if (staged_entry(count)) {
+                // Whoever reads the final rows pairs them with the embeddings, also of a stage that starts at a split.
+                if (features.final_rows) {
+                    auto* rows = static_cast<std::uint16_t*>(embeddings.data());
+                    for (int i = 0; i < count; ++i)
+                        token_bank->host_row(ids[i], rows + std::size_t(i) * g.width);
+                    upload(embedding, rows);
+                }
+                // A chunk joins the history at its first block on this side.
+                if (start == int(history.size())) history.insert(history.end(), ids.begin(), ids.end());
+            } else prepare_embeddings(ids, embedding, ngrams, nullptr, 0, nullptr, !replay || segmented, engram_staging);
             pos = work.alloc(DType::I32, {count});
             std::vector<int> positions(count);
             std::iota(positions.begin(), positions.end(), start);
             upload(pos, positions.data());
         }
-        if (queue_prefix) embedding_uploaded.record(context.stream());
+        struct AxesReset { ChunkAxes& axes; ~AxesReset() { axes = {}; } } axes_reset{chunk_axes};
+        if (images) {
+            overlay_media(*images, start, embedding);
+            chunk_axes = make_axes(*images, start, count);
+        }
+        if (queue_prefix || device_scores) {
+            embedding_uploaded.record(context.stream());
+            embedding_upload_pending = true;
+        }
+        EngramWindow engram;
+        if (count == 1 && verification_start < 0 && !ple_segments && !engram_job && !engram_upload) engram = engram_ahead(ngrams, false);
         auto evaluate = [&]() -> std::vector<float> {
             const auto scratch = work.scope();
             Tensor head;
@@ -507,6 +734,7 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
                 if (!replay->graph.executable.ready()) {
                     if (ple_segments) {
                         // Submit the first layers while the driver prepares the rest of the replay.
+                        join_kv_persist();
                         std::optional<DecodeGraphCapture> capture;
                         capture.emplace(context.stream());
                         const auto split = [&](int layer) {
@@ -514,15 +742,17 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
                             segment.definition = capture->finish();
                             capture.emplace(context.stream());
                         };
-                        replay->scores = forward(embedding, ngrams, pos, start, outputs, true, split);
+                        replay->scores = forward(embedding, ngrams, pos, start, outputs, true, split, engram);
                         replay->graph.definition = capture->finish();
                         for (auto* segment : {&replay->prefix_graph, &replay->engram_graph, &replay->graph}) {
+                            // A stage that ends at the PLE layer has no boundary behind it: that layer is the last graph.
+                            if (segment == &replay->engram_graph && !segment->definition.ready()) continue;
                             segment->executable.instantiate(segment->definition);
                             segment->executable.upload(context.stream());
                         }
                     } else {
                         prepare_graph(replay->graph, [&] {
-                            replay->scores = forward(embedding, ngrams, pos, start, outputs, static_decode);
+                            replay->scores = forward(embedding, ngrams, pos, start, outputs, static_decode, {}, engram);
                         });
                     }
                 }
@@ -533,7 +763,7 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
                 launch_graph(replay->graph);
                 head = replay->scores;
             } else {
-                head = forward(embedding, ngrams, pos, start, outputs, static_decode);
+                head = forward(embedding, ngrams, pos, start, outputs, static_decode, {}, engram);
                 finish_engram();   // forward uploads them at PLE
                 if (replay) replay->warmed = true;
             }
@@ -542,10 +772,22 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
                 if (prefill_queued) context.synchronize();
                 return {};
             }
+            if (head_export_step(count)) {
+                export_scored = false;
+                if (export_stop > export_first) {
+                    CUDA_CHECK(cudaEventRecord(export_ready, context.stream()));
+                    queue_head_best({head_export, std::size_t(g.width)}, export_first, export_stop, export_best);
+                    CUDA_CHECK(cudaEventSynchronize(export_ready));
+                    export_scored = true;
+                    return {};
+                }
+                context.synchronize();
+                return {};
+            }
             if (argmax) {
-                auto token = work.alloc(DType::I32, {1});
-                ops::argmax(head, token, g.vocab, exec());
-                CUDA_CHECK(cudaMemcpyAsync(argmax, token.data, sizeof(int), cudaMemcpyDeviceToHost, context.stream()));
+                auto tokens = work.alloc(DType::I32, {static_cast<int>(outputs.size())});
+                ops::argmax(head, tokens, g.vocab, exec());
+                CUDA_CHECK(cudaMemcpyAsync(argmax, tokens.data, tokens.bytes(), cudaMemcpyDeviceToHost, context.stream()));
                 context.synchronize();
                 return {};
             }
@@ -561,14 +803,23 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
             return scores;
         };
         auto scores=evaluate();
+        if (replay_policy == 5) host_policy_boundary(count);
+        if (!graph_enabled && replay_policy >= 2 && replay_policy < 5 && count == 1)
+            CUDA_CHECK(cudaStreamSynchronize(stage_stream.stream()));
+        if (mapped_expert_request && cpu_miss_workspace && cpu_miss_workspace->service)
+            cpu_miss_workspace->service->check();
+        if (async_expert_replay && cpu_miss_workspace) {
+            context.synchronize();
+            if (cpu_miss_workspace->failure) std::rethrow_exception(cpu_miss_workspace->failure);
+        }
         prefill_queued = queue_prefix;
         if (verifier) {
             // The arena stays live until commit or abort, including asynchronous sampling.
             verifier_embeddings = embedding;
             verifier_positions = pos;
-        } else if (mtp_depth) {
-            extend_mtp_cache(embedding,start);
-            context.synchronize();
+        } else if (features.queued) {
+            chunk_axes = {};
+            features.queued(embedding, start);
         }
         if (!verifier) write_committed_pages(start, start + count);
         return scores;

@@ -4,6 +4,7 @@
 #include "shifter/kernels/cuda/linear/pquant/a16_matrix.h"
 #include "shifter/kernels/cuda/linear/pquant/dispatch.h"
 #include "shifter/kernels/cuda/linear/pquant/packed_codes.cuh"
+#include "shifter/kernels/cuda/linear/pquant/float_rows.cuh"
 #include "shifter/recipes/types/cuda/native/core/weight.h"
 #include "shifter/regions/shared/cuda/gdn_input/pquant.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
@@ -169,6 +170,30 @@ __global__ void gdn_decode_input_kernel(PquantOperands p, DecodeGdnIO io) {
     finish_decode_input(row, values, io);
 }
 
+// The same step for one token on SQ9 rows, whose codes take the floating-point MMA.
+__global__ void gdn_decode_sq9_input_kernel(PquantOperands p, DecodeGdnIO io) {
+    if (blockIdx.x < 4) {
+        decode_control_tile(p.x, io);
+        return;
+    }
+    const int top = ((blockIdx.x - 4) * kDecodeInputWarps + threadIdx.x / 32) * 2, lane = threadIdx.x % 32;
+    float_rows::RowPair<PackedRowEncoding::SQ9, 2048> rows;
+    rows.load(p.codes, top);
+    const float2 sums = rows.dot(p.x);
+#if __CUDA_ARCH__ >= 900
+    constexpr int last_tiles = 128;
+    if (!threadIdx.x && blockIdx.x >= gridDim.x - last_tiles) {
+        const int tile = blockIdx.x - (gridDim.x - last_tiles);
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(io.state_read + tile * 16384), "r"(16384));
+    }
+#endif
+    if (lane >= 2) return;
+    const int row = top + lane;
+    const float scale = __bfloat162float(p.scales[(row/128)*(128+2048)+row%128]);
+    const B values[1]{__float2bfloat16_rn((lane ? sums.y : sums.x) * scale)};
+    finish_decode_input(row, values, io);
+}
+
 template<PackedRowEncoding Encoding>
 __global__ void gdn_decode_packed_input_kernel(PackedRows qkv, PackedRows z, const float* transformed,
                                                DecodeGdnIO io) {
@@ -321,12 +346,34 @@ __global__ void gdn_decode_output_kernel(PquantOperands p, B* output) {
     }
 }
 }
+namespace {
+// One token on SQ9 or BF16 rows: two rows a warp, two warps a block.
+template<bool Dependent, PackedRowEncoding E>
+__global__ void gdn_decode_float_output_kernel(PquantOperands p, B* output) {
+    const int lane = threadIdx.x % 32, top = (blockIdx.x * 2 + threadIdx.x / 32) * 2;
+    float_rows::RowPair<E, 4096> rows;
+    rows.load(p.codes, top);
+    if constexpr (Dependent) pdl::wait_for_dependencies();
+    const float2 sums = rows.dot(p.x);
+    if (lane >= 2) return;
+    const int row = top + lane;
+    output[row] = __float2bfloat16_rn((lane ? sums.y : sums.x) * float_rows::scale(p.scales, (row/128)*(4096+128)+row%128));
+}
+}
 void gdn_decode_output_4096(const Tensor& rotated, const Weight& w, Tensor& out, CudaExecutionView execution) {
     auto stream = execution.stream();
     const bool dependent = pdl::supported(execution.capabilities().capability);
     const auto p = pquant_operands(rotated, w);
     auto* dst = static_cast<B*>(out.data);
-    if (rotated.ne[1] == 2) {
+    if (w.qtype != QType::PQ_INT8_CHANNEL_BF16) {
+        if (rotated.ne[1] != 1) throw std::invalid_argument("the SQ9 and BF16 GDN output projects one token");
+        const auto launch = [&]<PackedRowEncoding E>() {
+            if (dependent) CUDA_CHECK(pdl::launch_dependent({512,64,0,stream},gdn_decode_float_output_kernel<true,E>,p,dst));
+            else gdn_decode_float_output_kernel<false,E><<<512,64,0,stream>>>(p,dst);
+        };
+        if (w.qtype == QType::BF16_ROWS) launch.template operator()<PackedRowEncoding::BF16>();
+        else launch.template operator()<PackedRowEncoding::SQ9>();
+    } else if (rotated.ne[1] == 2) {
         if (dependent) CUDA_CHECK(pdl::launch_dependent({512,128,0,stream},gdn_decode_output_kernel<true,2>,p,dst));
         else gdn_decode_output_kernel<false,2><<<512,128,0,stream>>>(p,dst);
     } else if (dependent) CUDA_CHECK(pdl::launch_dependent({512,128,0,stream},gdn_decode_output_kernel<true>,p,dst));
@@ -518,7 +565,11 @@ void gdn_decode_input_2048(const Tensor& rotated, const Weight& weights, const v
         static_cast<B*>(k.data), static_cast<B*>(v.data), static_cast<B*>(z.data),
         static_cast<const char*>(recurrent_state)};
     constexpr int threads = 32 * kDecodeInputWarps;
-    if (rotated.ne[1] == 2) gdn_decode_input_kernel<2><<<kDecodeInputBlocks,threads,0,stream>>>(pquant_operands(rotated,weights), io);
+    if (weights.qtype == QType::PQ_INT9_CHANNEL_BF16) {
+        if (rotated.ne[1] != 1) throw std::invalid_argument("the SQ9 GDN input projects one token");
+        gdn_decode_sq9_input_kernel<<<kDecodeInputBlocks,threads,0,stream>>>(pquant_operands(rotated,weights), io);
+    }
+    else if (rotated.ne[1] == 2) gdn_decode_input_kernel<2><<<kDecodeInputBlocks,threads,0,stream>>>(pquant_operands(rotated,weights), io);
     else gdn_decode_input_kernel<1><<<kDecodeInputBlocks,threads,0,stream>>>(pquant_operands(rotated,weights), io);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -551,7 +602,7 @@ void pquant_gdn_projection(const Tensor& x,const Weight& w,Tensor& qkv,Tensor& z
     if(w.k==2048 && w.n==12288) {
         LinearBf16SegmentedOutput<8192,4096> out{{static_cast<__nv_bfloat16*>(qkv.data),static_cast<__nv_bfloat16*>(z.data)}};
         if(channel_bf16_gemv_supported(w,x.ne[1])) {
-            launch_channel_bf16_gemv(pquant_operands(x,w),out,LinearIdentityEpilogue{},stream);
+            launch_channel_bf16_gemv(pquant_operands(x,w),out,LinearIdentityEpilogue{},stream,{},false,channel_window_mma_supported(w,x.ne[1]));
             CUDA_CHECK(cudaGetLastError());return;
         }
         if(scratch.codes && scratch.scales) {

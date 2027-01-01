@@ -1,24 +1,33 @@
 # Shifter
 
-Shifter serves quantized language models on local NVIDIA GPUs through an OpenAI-compatible API. Its SQ, SHI, and SIQ formats keep model weights compact and use hardware-native integer kernels for inference.
+**A native cross-vendor inference engine powered by hardware-optimized Shifter Quantization (SQ).**
 
-Shifter currently supports single-GPU text inference on Linux with NVIDIA CUDA.
+Run language models locally on NVIDIA, AMD, and Intel GPUs. Use one card or split a model across different vendors in the same machine. Connect through an OpenAI-compatible API.
 
-[Read the Shifter Quantization paper](https://arxiv.org/abs/2611.33080)
+[Quick start](#quick-start) · [Supported models](#supported-models) · [Multiple GPUs](#multiple-gpus) · [Documentation](#documentation) · [Paper](https://arxiv.org/abs/2611.33080)
+
+## Performance
+
+**Qwen4-35B-A3B** · Single GPU · Tokens per second
+
+![Single-stream speculative decoding and prefill rates for six GPUs. Decoding reaches 1,104 tok/s on RTX 5090, 431 on R9700, and 382 on Arc Pro B70.](docs/images/qwen4-throughput.svg)
+
+We measured single-stream speculative decoding over six prompts using the DBlaze-V4 SQ4 drafter. Prefill includes time to first token on uncached prompts of 7,691 and 260,107 tokens.
+
+¹ On the 24 GiB RTX 4090 and 3090, only the 260K run used `-c 262144 --ram-limit-gib 40`. [See all results by GPU and quant](docs/models/qwen4-35b-a3b.md#performance).
 
 ## Quick start
 
-Install the launcher and serve Qwen4-35B-A3B:
+On Linux x86-64 with Python 3.10+ and a [supported GPU](#hardware-support), install the launcher and start the server.
 
 ```bash
 pip install shifter-launcher
-
-shifter serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL \
-  --ram-limit-gib 24 \
-  --engram-backing file
+shifter serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL
 ```
 
-The first launch downloads the selected GGUF and prepares it for the GPU. Once the server is ready, send a request from another terminal:
+The first launch downloads the runtime and the 29.29 GiB model. Shifter also downloads the drafter if it selects DFlash2. Check the startup log for the GPU, context size, and decoding method.
+
+Once the server is ready, try a request from another terminal.
 
 ```bash
 curl -sS http://127.0.0.1:8000/v1/chat/completions \
@@ -31,123 +40,70 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-See the [serving guide](docs/serving.md) for context size, concurrency, MTP, and memory settings.
+### Common flags
 
-## Qwen4 quantization quality
+Append these options to the `shifter serve` command above. You can combine them, for example `-c 8192 --parallel 4`.
 
-At comparable stored weight sizes, Shifter’s Qwen4 quants achieved **9–18% lower mean KL divergence** than the corresponding Unsloth UD quants on this WikiText-2 evaluation.
+| To | Add |
+|---|---|
+| Choose a GPU | `--device cuda:0`, `--device hip:0`, or `--device level_zero:0` |
+| Let Shifter choose a [multi-GPU split](#multiple-gpus) | `--device all` |
+| Set the context per request | `-c 32768` |
+| Serve four requests at once | `--parallel 4` |
+| Allow up to 40 GiB of system RAM for offloading | `--ram-limit-gib 40` |
+| Use embedded MTP or disable speculative decoding | `--speculative mtp` or `--speculative none` |
+| Enable image input | `--vision-quant SQ4` |
+| Change the server port | `--port 8080` |
 
-![Qwen4 quantization quality versus stored weight size](docs/images/qwen4-quant-quality.png)
+Run `shifter serve --help` for all flags or see the [serving guide](docs/serving.md) for examples.
 
-| Shifter quant | Shifter KL ↓ | Unsloth comparison | Unsloth KL ↓ | Shifter KL reduction |
-|---|---:|---|---:|---:|
-| SQ2_K_XL | 0.09928 | UD-Q2_K_XL | 0.11789 | 15.8% |
-| SQ3_K_XL | 0.06351 | UD-Q3_K_XL | 0.06989 | 9.1% |
-| SQ4_K_S | 0.04630 | UD-Q4_K_S | 0.05627 | 17.7% |
+## Supported models
 
-*Mean KL divergence against BF16 over 100 WikiText-2 windows. Shifter’s plotted quality measurements use A16. Weight sizes in the figure exclude token embeddings and Engram; they are not total download sizes or peak memory usage.*
+| Model | Shifter quants | GPUs | Speculative decoding | Images |
+|---|---|---|---|---|
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | [SQ2 through SQ8](https://huggingface.co/hif1000/qwen4-35b-a3b-gguf) | NVIDIA, AMD, Intel | DFlash2, MTP | Yes |
+| [Qwen3.6-35B-A3B](docs/models/qwen3.6-35b-a3b.md) | [SQ4](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | NVIDIA | MTP | No |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | [SQ2](https://huggingface.co/hif1000/Qwen3.8-27B-SQ2-GGUF), [SHI2](https://huggingface.co/hif1000/Qwen3.8-27B-SHI2-GGUF), [SQ4](https://huggingface.co/hif1000/Qwen3.8-27B-SQ4-GGUF), [SQ8](https://huggingface.co/hif1000/Qwen3.8-27B-SQ8-GGUF) | NVIDIA | MTP where available | No |
 
-## Qwen4-35B-A3B performance
+For Qwen4, Shifter prefers DFlash2, then embedded MTP, then ordinary decoding as memory allows. See the [model guide](docs/models/qwen4-35b-a3b.md) for download sizes, memory use, and other options.
 
-SQ3_K_XL inference speeds, in tokens per second:
+## Multiple GPUs
 
-| GPU | 7,691-token prefill | 260,107-token prefill | Structured MTP3 | MTP3 C=1 | MTP3 C=8 |
-|---|---:|---:|---:|---:|---:|
-| RTX 5090 | 37,810 tok/s | 29,704 tok/s | 607.6 tok/s | 470.0 tok/s | 1,623.1 tok/s |
-| RTX 4090 | 27,943 tok/s | 23,425 tok/s | 423.5 tok/s | 341.5 tok/s | 1,194.8 tok/s |
-| RTX 3090 | 14,453 tok/s | 11,827 tok/s | 322.7 tok/s | 245.0 tok/s | 878.0 tok/s |
-| RTX A6000 | 13,252 tok/s | 10,540 tok/s | 265.8 tok/s | 202.6 tok/s | 730.7 tok/s |
-| RTX 4080 | 4,043 tok/s | 3,899 tok/s | 160.3 tok/s | 177.2 tok/s | 514.4 tok/s |
-
-Structured MTP3 is the average of JSONL, CSV, and SQL generation rates. C=1 and C=8 are steady-state output rates; C=8 is aggregated across eight requests. Prefill and decoding are measured separately. The 4080 results used shorter runs; see the full results for measurement settings.
-
-### RTX 5090 by quant
-
-| Quant | 7,691-token prefill | 260,107-token prefill | Structured MTP3 | MTP3 C=1 | MTP3 C=8 |
-|---|---:|---:|---:|---:|---:|
-| SQ2_K_XL | 40,138 tok/s | 30,654 tok/s | 624.0 tok/s | 470.8 tok/s | 1,674.8 tok/s |
-| SQ3_K_XL | 37,810 tok/s | 29,704 tok/s | 607.6 tok/s | 470.0 tok/s | 1,623.1 tok/s |
-| SQ4_K_S | 37,779 tok/s | 29,573 tok/s | 466.1 tok/s | 418.1 tok/s | 1,570.8 tok/s |
-
-All rates are tokens per second.
-
-### Performance across GPUs
-
-The following plots compare SQ3_K_XL throughput with GPU specifications. The dashed lines are linear fits across the four displayed GPUs.
-
-<img src="docs/images/qwen4-sq3-prefill-vs-int8-tops.png" alt="Qwen4 SQ3 prefill throughput versus peak dense INT8 throughput" width="49%"> <img src="docs/images/qwen4-sq3-decode-vs-bandwidth.png" alt="Qwen4 SQ3 C=1 MTP3 decode throughput versus peak memory bandwidth" width="49%">
-
-The plots compare end-to-end inference rates with reference specifications; they do not measure GPU utilization. Detailed per-quant results and measurement settings are kept in the release records.
-
-## Models
-
-### Qwen4-35B-A3B
-
-The Qwen4 GGUF repository contains:
-
-- `SQ2_K_XL`
-- `SQ3_K_XL`
-- `SQ4_K_S`
-
-Choose a quant by appending its name to the repository ID, for example:
+Use `shifter devices` to list the GPUs on your machine. Pass their IDs in the order you want the layers to run. For example, this command splits Qwen4's 40 layers across three GPUs in a 4:3:3 ratio.
 
 ```bash
 shifter serve hif1000/qwen4-35b-a3b-gguf:SQ4_K_S \
-  --ram-limit-gib 24 \
-  --engram-backing file
+  --device cuda:0,hip:0,level_zero:0 -ts 4,3,3
 ```
 
-### Previous models
+![NVIDIA runs layers 0–15, AMD runs layers 16–27, and Intel runs layers 28–39. Activations pass through system RAM between GPUs.](docs/images/layer-split.svg)
 
-RTX 5090 results for earlier Shifter releases:
+Each GPU keeps its own layers and passes activations through system RAM to the next GPU. If the model or context exceeds available VRAM, Shifter can also [offload experts and KV cache](docs/serving.md#qwen4-memory-limits) to RAM.
 
-| Model | Quant | Prefill | Structured MTP3 | WikiText-2 KL ↓ |
-|---|---|---:|---:|---:|
-| Qwen3.8-27B | [SQ2](https://huggingface.co/hif1000/Qwen3.8-27B-SQ2-GGUF) | 8,378.4 tok/s | — | 0.15322 |
-| Qwen3.8-27B | [SHI2](https://huggingface.co/hif1000/Qwen3.8-27B-SHI2-GGUF) | 11,662.4 tok/s | — | 0.15537 |
-| Qwen3.8-27B | [SQ4](https://huggingface.co/hif1000/Qwen3.8-27B-SQ4-GGUF) | 8,221.9 tok/s | 242.6 tok/s | 0.01970 |
-| Qwen3.8-27B | [SHI4](https://huggingface.co/hif1000/Qwen3.8-27B-SHI4-GGUF) | 10,252.3 tok/s | 212.1 tok/s | 0.01373 |
-| Qwen3.8-27B | [SQ8](https://huggingface.co/hif1000/Qwen3.8-27B-SQ8-GGUF) | 9,206.3 tok/s | — | 0.00211 |
-| Qwen3.6-35B-A3B | [SQ4](https://huggingface.co/hif1000/Qwen3.6-35B-A3B-SQ4-GGUF) | 32,039.0 tok/s | 784.0 tok/s | 0.01828 |
+## Shifter Quantization
 
-*Qwen3.8 SQ2, SHI2, and SQ8 prefill measurements use 4,096-token prompts. Qwen3.8 SQ4 and SHI4, and Qwen3.6 SQ4, use 7,680-token prompts.*
+SQ and SIQ pack low-bit weights in layouts designed for native GPU kernels. Smaller groups let the quantizer adjust to local differences in the weights. The chart shows how closely each Qwen4 quant reproduces the BF16 model at a given backbone size.
 
-Shifter GGUFs contain SQ, SHI, and SIQ tensor formats that require a compatible loader. Stock llama.cpp cannot load these formats yet.
+![Qwen4 quantization quality versus backbone size](docs/images/qwen4-kl-vs-size.png)
 
-## Requirements
+Lower KL divergence means closer agreement with BF16. We measured the first 100 WikiText-2 test windows. [Quality and size table](docs/models/qwen4-35b-a3b.md#available-quantizations) · [Quantization paper](https://arxiv.org/abs/2611.33080)
 
-| Requirement | Supported configuration |
-|---|---|
-| Host | Linux x86-64 or AArch64 |
-| GPU | One NVIDIA GPU with compute capability 8.0 or later and a compatible driver |
-| Python | Launcher: Python 3.11 or later; see the [installation guide](docs/install.md) for runtime requirements |
-| Source build | C and C++20 compilers, CMake 3.28 or later, and CUDA Toolkit 13.2 or later in the 13.x series |
-| Memory | Sufficient GPU and, if enabled, host memory for the selected model, context, and concurrency |
+## Hardware support
 
-Qwen4 has been tested on RTX 5090, 4090, 4080, 3090, and A6000 GPUs. Available memory and offloading settings determine which quant and context length fit.
+One prebuilt Linux x86-64 runtime includes all three backends. It requires glibc 2.35 or newer and the drivers for the GPUs you use.
 
-## Build from source
+| Backend | Tested GPUs | Driver |
+|---|---|---|
+| NVIDIA CUDA | RTX 3090, RTX A6000, RTX 4090, RTX 5090 | NVIDIA driver compatible with CUDA 13 |
+| AMD HIP | Radeon AI PRO R9700 | ROCm-compatible AMD driver |
+| Intel SYCL | Arc Pro B70 | Intel compute runtime with Level Zero |
 
-Clone the repository with your Python environment active:
+## Documentation
 
-```bash
-git clone https://github.com/yufenghuang/shifter.git
-cd shifter
-```
-
-For RTX 50-series GPUs, use the optimized Blackwell build:
-
-```bash
-pip install . -Ccmake.define.CMAKE_CUDA_ARCHITECTURES=120a
-```
-
-For other supported NVIDIA GPUs:
-
-```bash
-pip install .
-```
-
-See the [installation guide](docs/install.md) for GPU-specific builds and troubleshooting.
+- [Installation and troubleshooting](docs/install.md) · [Build from source](docs/install.md#build-from-source)
+- [Serving, concurrency, and memory](docs/serving.md)
+- Model guides · [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) · [Qwen3.6-35B-A3B](docs/models/qwen3.6-35b-a3b.md) · [Qwen3.8-27B](docs/models/qwen3.8-27b.md)
+- [Release notes](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Acknowledgments
 
@@ -160,13 +116,6 @@ We thank the following projects for their contributions and inspiration:
 
 See [third-party notices](THIRD_PARTY_NOTICES) for source attributions and licenses.
 
-## Learn more
-
-- [Install and troubleshoot](docs/install.md)
-- [Configure serving and memory](docs/serving.md)
-- [Contribute](CONTRIBUTING.md)
-- [Release notes](CHANGELOG.md)
-- [Security reporting](SECURITY.md)
-- [Shifter Quantization paper](https://arxiv.org/abs/2611.33080)
+## License
 
 Shifter is released under the [Apache License 2.0](LICENSE).

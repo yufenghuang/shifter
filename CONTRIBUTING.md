@@ -5,13 +5,18 @@ hardware. Search existing issues and pull requests first. If you're proposing
 a new backend, a model family, or a change to default behavior, open an issue
 to discuss the use case and tradeoffs with us before starting implementation.
 
-## Multi-GPU direction
+## Multi-GPU inference
 
-Shifter is designed for inference on a single machine. Within that machine,
-we plan to prioritize tensor, sequence/context, and expert parallelism.
-We’ll revisit pipeline parallelism, including splitting whole layers across
-GPUs, after those approaches are in place. This keeps GPU placement and
-topology simpler while we build out multi-GPU support.
+Shifter runs on a single machine. Qwen4 can split contiguous groups of layers
+across NVIDIA, AMD, and Intel GPUs in the same process. Each GPU runs its
+layers with its native backend. Activations pass through system RAM between
+stages. See [GPU selection and layer splitting](docs/serving.md#choose-your-gpus)
+for examples and the limits of output-head splitting.
+
+Keep scheduling and placement policy shared across backends. Put device-specific
+kernels, transfers, and synchronization in the native backend. If a change
+affects stage boundaries, compare a single-GPU run with a split run when
+hardware permits. Report the device order, split ratios, and memory settings.
 
 Please open an issue before starting work on a new parallel execution path.
 
@@ -24,12 +29,12 @@ pip install '.[test]' -Ccmake.define.SHIFTER_BUILD_CUDA=OFF
 ./test.sh -q
 ```
 
-This builds the host-only package for development and installs no NVIDIA
-runtime libraries.
+This builds the host-only package without GPU runtime dependencies.
 
-For CUDA development, use the [CUDA prerequisites and install instructions](docs/install.md)
-and install `.[test]` with CUDA enabled. Include the GPU, toolkit, selected
-recipe, and the commands and results when reporting device tests.
+For GPU development, follow the [source build instructions](docs/install.md#build-from-source)
+for CUDA, HIP, or SYCL. Replace `pip install .` with `pip install '.[test]'`
+and keep the backend's compiler settings and build flags. Use separate build
+directories for each backend.
 
 ## Component boundaries
 
@@ -74,11 +79,25 @@ change user-facing behavior.
 
 ## Checking a wheel
 
-For a local package check, build a single wheel with `pip wheel --no-deps -w dist .`
-and run `python tools/check_wheel.py --cuda dist/*.whl`. For a host-only wheel,
-use the host build flag and omit `--cuda` in the check.
+Build a wheel with `python -m pip wheel --no-deps -w dist .` using the
+[same backend flags as your source build](docs/install.md#build-from-source).
+Pass one wheel at a time to `tools/check_wheel.py`. The flags describe the
+backends you expect the wheel to contain.
 
-## Building a dual-backend development wheel
+| Wheel contents | Check flags |
+|---|---|
+| Host only | No flags |
+| General CUDA | `--cuda` |
+| General and optimized Blackwell CUDA | `--blackwell` |
+| HIP | `--hip` |
+| SYCL | `--sycl` |
+| Prebuilt runtime with all three vendors | `--blackwell --hip --sycl --runtime-only` |
+
+For example, to inspect a single HIP wheel in `dist/`, run
+`python tools/check_wheel.py --hip dist/*.whl`. This checks the package
+contents. Verify serving separately on the target hardware.
+
+## Building a CUDA development wheel for multiple architectures
 
 Use the same checkout, Python interpreter, and Linux toolchain for both builds.
 The staged SM120a wheel supplies the optimized CUDA backend to the assembler.
@@ -97,21 +116,40 @@ python tools/check_wheel.py --blackwell dist/combined/*.whl
 ```
 
 Install the combined wheel and verify that startup reports the SM120a build on
-the RTX 5090 and the general build on an SM8x GPU. A process serving both GPU
-families uses the general build for all of its devices.
+the RTX 5090 and the general build on an SM8x GPU.
 
 ## Preparing release wheels
 
-Run **Build release wheels** from the release commit in GitHub Actions. The
-workflow builds the general and optimized Blackwell libraries on Ubuntu 22.04
-with CUDA 13.2 and GCC 12. It packages the combined Python 3.12 runtime as a
-`manylinux_2_35_x86_64` wheel.
+Run [Build release wheels](.github/workflows/release.yml) from the release
+commit in GitHub Actions. The workflow builds HIP and SYCL in separate
+containers, then combines them with the general and optimized Blackwell CUDA
+builds in one Python 3.12 runtime wheel for Linux x86-64.
 
-The qualification jobs require Linux CUDA runners labeled `sm8x` and
-`sm120a` with Docker GPU access. Set `SHIFTER_TEST_SERVING_MODEL` to a
-readable Qwen3.8-27B SQ4 MTP GGUF on both runners. Each job installs the
-built wheels in a clean Ubuntu 22.04 environment, checks which CUDA path
-loads, and exercises generation and streaming.
+### Qualification runners
+
+Each job needs a self-hosted Linux x64 runner with Docker access to the
+listed GPUs. Use the corresponding runner label in addition to `self-hosted`,
+`linux`, and `x64`.
+
+| Runner label | Required GPU access | Runtime container |
+|---|---|---|
+| `sm8x` | NVIDIA SM 8.x with the general CUDA build | Ubuntu 22.04 |
+| `sm120a` | NVIDIA SM 12.0 with the optimized Blackwell build | Ubuntu 22.04 |
+| `hip` | AMD HIP with `/dev/kfd` and `/dev/dri` | Ubuntu 22.04 |
+| `sycl` | Intel Level Zero with `/dev/dri` | Ubuntu 24.04 |
+| `mixed` | NVIDIA, AMD, and Intel together on one machine | Ubuntu 24.04 |
+
+Set the GitHub Actions variable `SHIFTER_QWEN4_MODEL` to the same
+readable local GGUF path on every runner. Use a Qwen4 SQ4 checkpoint with
+embedded MTP support. The workflow mounts only that file, and the verifier
+requests and checks MTP3. The older CUDA-only models cannot qualify the other backends.
+
+Each job installs the candidate wheel, checks device discovery, and exercises
+chat generation and streaming. The mixed job runs each vendor separately
+and then splits one model across all three GPUs. The workflow checks the
+reported wheel hashes against the release candidate before staging assets.
+
+### Release artifacts
 
 The launcher lives in `components/shifter-launcher`. The root source build
 includes both commands. The GitHub runtime wheel exposes only `shifter-runtime`,
@@ -123,7 +161,9 @@ wheel in `pypi/`. Publish the GitHub assets together under the versioned
 runtime tag, verify the stable manifest URL, then publish the launcher wheel
 to PyPI. Publishing is a separate manual step.
 
-Run the launcher tests locally with Python 3.11 or newer.
+### Launcher tests
+
+Run the launcher tests locally from the repository root.
 
 ```sh
 PYTHONPATH=components/shifter-launcher/src python -m unittest discover -s components/shifter-launcher/tests

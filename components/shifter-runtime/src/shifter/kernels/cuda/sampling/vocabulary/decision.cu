@@ -78,22 +78,11 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
             const int draft = col < extent ? drafts[row][col] : -1;
             if (!(cfg.temperature > 0)) {
                 if (col == extent || draft != s.ids[0]) terminal = s.ids[0];
-            } else if (col < extent) {
-                float probability = 0;
-                for (int j = 0; j < s.size; ++j)
-                    if (s.ids[j] == draft) probability = s.probabilities[j];
-                const float u = sampling_uniform(cfg.seed, old_length + col + 1,
-                                                 kSamplePurposeSpeculativeAccept, 0);
-                if (!(u < probability))
-                    terminal = sampling_pick_from_support(
-                        s.ids, s.probabilities, s.size, draft,
-                        sampling_uniform(cfg.seed, old_length + col + 1,
-                                         kSamplePurposeSpeculativeCorrection, 0));
             } else {
-                terminal =
-                    sampling_pick_from_support(s.ids, s.probabilities, s.size, -1,
-                                               sampling_uniform(cfg.seed, old_length + col + 1,
-                                                                kSamplePurposeSpeculativeBonus, 0));
+                const int token = sampling_pick_from_support(
+                    s.ids, s.probabilities, s.size, -1,
+                    sampling_uniform(cfg.seed, old_length + col, kSamplePurposeDecode, 0));
+                if (col == extent || token != draft) terminal = token;
             }
             if (terminal >= 0)
                 speculative_store_accept_result(drafts[row], drafts_count, row, col, terminal,

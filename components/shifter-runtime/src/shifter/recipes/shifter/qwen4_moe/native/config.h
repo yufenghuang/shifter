@@ -1,6 +1,10 @@
 // Qwen4 geometry read from the artifact, and the sizes that follow from it.
 #pragma once
 
+#include "shifter/recipes/types/cuda/native/core/linear_attention_state.h"
+#include "shifter/recipes/types/cuda/native/core/tiered.h"
+
+#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -25,12 +29,35 @@ struct Geometry {
 };
 
 int validate_capacity(int capacity, int chunk, int model_limit);
+// Layers that keep KV and an index: the full-attention ones a stage owns (all if `owned` is empty) and a drafter of its
+// own. At least one, because a stage of recurrent layers only still has page tables.
+int kv_layer_count(const Geometry& geometry, const std::vector<int>& owned, bool native_draft);
+// The recurrent state of one sequence: the linear-attention layers a stage owns (all if `owned` is empty). At least one,
+// because a stage of full-attention layers only still has a state image. Allocation and declared size both use it.
+LinearAttentionStateSpec linear_state_spec(const Geometry& geometry, const std::vector<int>& owned);
 inline constexpr int kProjectionDecodeTileRows = 4096;
+// The most columns one verification pass takes: every sequence's drafted window, or one window of supplied tokens.
+inline int verifier_columns(int sequences, int mtp_depth, int supplied_rows) {
+    return std::max(sequences * (mtp_depth + 1), supplied_rows);
+}
 std::size_t workspace_bytes(const Geometry& geometry, int context, int columns,
-                            int sequences = 1, int mtp_depth = 0, int output_rows = 128);
+                            int sequences = 1, int mtp_depth = 0, int output_rows = 128, int supplied_rows = 0);
 
 // Device memory left free at load for request-time growth: KV and index pages, score buffers,
 // graphs captured while serving. The engine keeps it in the instance's budget.
 inline constexpr std::size_t kRequestReserve = std::size_t(2) << 30;
+// Captured graphs may take this much before the first measurement.
+inline constexpr std::size_t kInitialGraphBudget = std::size_t(128) << 20;
+
+// Rows of the index key ring. Pooling consumes the current compressed block: keep a full forward window and the partial
+// block before it, so that save_index can publish the entire window before pooling.
+inline int index_ring_rows(int context, int batch, int compression) {
+    return std::min(context, (batch + 3 * compression - 1) / compression * compression);
+}
+
+// Score buffers and slack a runtime keeps free; captured graphs come on top.
+inline std::size_t score_headroom(int columns, int vocab) {
+    return std::size_t(columns) * vocab * 6 + 2 * TieredBuffer::kChunk;
+}
 
 } // namespace shifter_native::models::qwen4_moe

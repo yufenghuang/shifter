@@ -19,7 +19,8 @@ constexpr int fused_moe_expert_columns(int columns, int paths) { return (paths +
 template<class Arena>
 auto allocate_fused_moe_gate(Arena& arena, int width, int columns, bool a8) {
     const int inputs = fused_moe_input_columns(columns);
-    if (a8) return arena.alloc_bytes(packed_a8_bytes(width, inputs));
+    // Two more columns a token hold the BF16 activation of an SQ9 shared expert.
+    if (a8) return arena.alloc_bytes(packed_a8_bytes(width, inputs + 2 * columns));
     return arena.alloc_bytes(std::size_t(width) * inputs * sizeof(float));
 }
 
@@ -28,7 +29,7 @@ auto allocate_fused_moe_down(Arena& arena, int intermediate, int columns, int pa
     const int outputs = fused_moe_expert_columns(columns, paths);
     const auto activated = arena.alloc(DType::BF16, {intermediate, outputs});
     return std::pair{activated, a8
-        ? arena.alloc_bytes(packed_a8_bytes(intermediate, outputs))
+        ? arena.alloc_bytes(packed_a8_bytes(intermediate, outputs + 2 * columns))
         : arena.alloc_bytes(std::size_t(intermediate) * outputs * sizeof(float))};
 }
 

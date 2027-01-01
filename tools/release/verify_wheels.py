@@ -1,4 +1,4 @@
-"""Verify the exact release files and exercise installed wheels on a CUDA runner."""
+"""Verify the exact release files and exercise the installed wheel on runners with NVIDIA, AMD and Intel GPUs."""
 
 import argparse
 import base64
@@ -23,13 +23,18 @@ sys.path.insert(0, str(ROOT / "tools"))
 from check_wheel import CUDA_METADATA, check_wheel
 
 PLATFORM = "manylinux_2_35_x86_64"
+SYSTEM_SOURCES = "shifter-system-sources.tar.gz"
 RUNTIME_PYTHON = "3.12"
 GITHUB_ASSET_LIMIT = 2 * 2**30
+BACKENDS = {"sm8x": ("cuda",), "sm120a": ("cuda",), "hip": ("hip",), "sycl": ("level_zero",), "mixed": ("cuda", "hip", "level_zero")}
+VENDOR_TOOLS = ("nvcc", "hipcc", "icpx", "ocloc")
 SYMBOL_LIMITS = {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13)}
 
 
-def check_baseline():
-    if platform.machine() != "x86_64" or platform.libc_ver() != ("glibc", "2.35"):
+def check_baseline(newer=False):
+    """The release is built and tested on glibc 2.35. With an Intel GPU it is tested on a newer one, which Intel's driver needs."""
+    name, version = platform.libc_ver()
+    if platform.machine() != "x86_64" or name != "glibc" or version != "2.35" and not (newer and tuple(map(int, version.split("."))) > (2, 35)):
         raise RuntimeError("release packaging and qualification require Linux x86-64 with glibc 2.35")
 
 
@@ -58,7 +63,7 @@ def native_symbols(path):
 def wheel_contents(wheel, version):
     if wheel.stat().st_size >= GITHUB_ASSET_LIMIT:
         raise ValueError(f"{wheel.name} must be under 2 GiB")
-    if check_wheel(wheel, cuda=True, blackwell=True, runtime_only=True) != version:
+    if check_wheel(wheel, cuda=True, blackwell=True, hip=True, sycl=True, runtime_only=True) != version:
         raise ValueError(f"{wheel.name} has an unexpected version")
     with ZipFile(wheel) as archive, TemporaryDirectory() as directory:
         names = archive.namelist()
@@ -70,6 +75,14 @@ def wheel_contents(wheel, version):
         wheel_meta = archive.read(record.removesuffix("RECORD") + "WHEEL").decode()
         if re.findall(r"^Tag: (.+)$", wheel_meta, re.M) != [expected_tag]:
             raise ValueError(f"{wheel.name} has an unexpected internal Python or platform tag")
+        if "shifter/_rocm/lib/libamdhip64.so.7" not in names:
+            raise ValueError(f"{wheel.name} is missing the ROCm runtime")
+        system = "shifter/_rocm/licenses/system/"
+        required = {system + path for path in ("LGPL-2.1", "LGPL-3", "GPL-2", "GPL-3",
+                                              "libelf1/copyright", "libnuma1/copyright")}
+        required.add(record.removesuffix("RECORD") + "licenses/components/shifter-runtime/third_party/attribution/kfd-ioctl-LICENSE")
+        if missing := required.difference(names):
+            raise ValueError(f"missing redistribution notices: {sorted(missing)}")
         if "80" not in json.loads(archive.read(CUDA_METADATA))["cuda_architectures"]:
             raise ValueError(f"{wheel.name} is missing the general CUDA path")
         python_tag = expected_tag.split("-", 1)[0][2:]
@@ -84,7 +97,7 @@ def wheel_contents(wheel, version):
             encoded = base64.urlsafe_b64encode(actual).rstrip(b"=").decode()
             if digest != "sha256=" + encoded or int(size) != archive.getinfo(name).file_size:
                 raise ValueError(f"{wheel.name} RECORD mismatch for {name}")
-            if name.endswith(".so"):
+            if re.search(r"\.so(\.[0-9.]+)?$", name):
                 lib = Path(directory) / "native.so"
                 with archive.open(name) as source, lib.open("wb") as target:
                     shutil.copyfileobj(source, target)
@@ -107,11 +120,14 @@ def verify(output, version, revision):
         files[str(wheel.relative_to(output))] = {"sha256": sha256_file(wheel), "bytes": wheel.stat().st_size}
         print(f"Verified {wheel.name} ({wheel.stat().st_size:,} bytes)", flush=True)
     manifest = {"revision": revision, "version": version, "platform": PLATFORM, "wheels": files}
+    manifest["system_sources_sha256"] = sha256_file(output / SYSTEM_SOURCES)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
 
 def read_manifest(output):
     manifest = json.loads((output / "manifest.json").read_text())
+    if manifest.get("system_sources_sha256") != sha256_file(output / SYSTEM_SOURCES):
+        raise ValueError("system library sources changed after verification")
     wheels = wheel_set(output, manifest["version"])
     if manifest["platform"] != PLATFORM or set(manifest["wheels"]) != {str(wheel.relative_to(output)) for wheel in wheels}:
         raise ValueError("release manifest does not match the configured platform and wheels")
@@ -143,10 +159,26 @@ print(json.dumps(_cuda.device_capabilities(0)))
     return device
 
 
-def exercise_server(python, model, log_path):
+def check_devices(python, apis):
+    """The GPUs the installed runtime sees, by backend. Each backend must find one; what the machine lacks must not stop the others."""
+    code = """
+import json
+from shifter.runtime.devices import discover
+found = discover()
+print(json.dumps([{"name": d.name, "gpu": d.pci or d.key, "apis": d.apis} for d in found]))
+"""
+    devices = json.loads(subprocess.check_output([python, "-c", code], text=True).splitlines()[-1])
+    chosen = {api: next((device for device in devices if api in device["apis"]), None) for api in apis}
+    if missing := [api for api, device in chosen.items() if device is None]:
+        raise ValueError(f"the installed runtime finds no GPU for {', '.join(missing)}: {devices}")
+    return chosen
+
+
+def exercise_server(python, model, log_path, devices):
     with log_path.open("w") as log:
         server = subprocess.Popen(
-            [python.with_name("shifter-runtime"), "serve", str(model), "--context-size", "8192", "--port", "0"],
+            [python.with_name("shifter-runtime"), "serve", str(model), "--context-size", "8192", "--port", "0",
+             "--speculative", "mtp", "--speculative-tokens", "3", "--device", ",".join(devices)],
             stdout=log, stderr=subprocess.STDOUT,
         )
     try:
@@ -203,9 +235,9 @@ def exercise_server(python, model, log_path):
 
 
 def qualify(output, python_root, model, backend, reports):
-    check_baseline()
-    if shutil.which("nvcc"):
-        raise RuntimeError("qualification must run without nvcc on PATH")
+    check_baseline(newer="level_zero" in BACKENDS[backend])
+    if found := [tool for tool in VENDOR_TOOLS if shutil.which(tool)]:
+        raise RuntimeError(f"qualification must run without vendor compilers on PATH: {', '.join(found)}")
     manifest, wheels = read_manifest(output)
     reports.mkdir(parents=True, exist_ok=True)
     results = {}
@@ -215,11 +247,16 @@ def qualify(output, python_root, model, backend, reports):
             python = Path(temporary) / "bin/python"
             subprocess.run([python, "-m", "pip", "install", "--only-binary", ":all:", wheel], check=True)
             subprocess.run([python, "-m", "pip", "check"], check=True)
-            device = check_cuda(python, backend)
-            exercise_server(python, model, reports / (wheel.stem + ".log"))
+            devices = check_devices(python, BACKENDS[backend])
+            if backend in ("sm8x", "sm120a"):
+                devices["cuda"]["build"] = check_cuda(python, backend)
+            for api, device in devices.items():
+                exercise_server(python, model, reports / f"{wheel.stem}-{api}.log", [device["gpu"]])
+            if len(devices) > 1:            # one model over the GPUs of several vendors
+                exercise_server(python, model, reports / f"{wheel.stem}-split.log", [device["gpu"] for device in devices.values()])
         name = str(wheel.relative_to(output))
-        results[name] = {"sha256": manifest["wheels"][name]["sha256"], "device": device}
-        print(f"Installed and served with {wheel.name} on {device['name']}", flush=True)
+        results[name] = {"sha256": manifest["wheels"][name]["sha256"], "devices": devices}
+        print(f"Installed and served with {wheel.name} on {', '.join(device['name'] for device in devices.values())}", flush=True)
     (reports / "qualification.json").write_text(json.dumps(
         {"revision": manifest["revision"], "backend": backend, "wheels": results}, indent=2,
     ) + "\n")
@@ -230,7 +267,7 @@ def confirm(output, reports, revision):
     if manifest["revision"] != revision:
         raise ValueError("release manifest belongs to a different revision")
     digests = {name: wheel["sha256"] for name, wheel in manifest["wheels"].items()}
-    for backend in ("sm8x", "sm120a"):
+    for backend in BACKENDS:
         path = reports / f"qualification-{backend}/qualification.json"
         if not path.is_file():
             raise ValueError(f"{backend} qualification receipt is missing")
@@ -238,7 +275,7 @@ def confirm(output, reports, revision):
         if (receipt["revision"] != revision or receipt["backend"] != backend
                 or {name: wheel["sha256"] for name, wheel in receipt["wheels"].items()} != digests):
             raise ValueError(f"{backend} did not qualify the exact release wheels")
-    print(f"Both CUDA backends qualified the runtime wheel for {revision}")
+    print(f"Every backend qualified the runtime wheel for {revision}")
 
 
 def main():
@@ -254,7 +291,7 @@ def main():
         if action == "qualify":
             command.add_argument("--python-root", type=Path, default=Path("/opt/python"))
             command.add_argument("--model", type=Path, required=True)
-            command.add_argument("--backend", choices=("sm8x", "sm120a"), required=True)
+            command.add_argument("--backend", choices=tuple(BACKENDS), required=True)
     args = parser.parse_args()
     if args.action == "verify":
         with (ROOT / "pyproject.toml").open("rb") as stream:

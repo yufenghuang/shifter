@@ -6,6 +6,7 @@ from numbers import Integral
 import numpy as np
 from shifter.recipes.contracts import StepResult,BatchFailureScope
 from shifter.processing.model import PreparedModelProcessor
+from shifter.runtime.cleanup import attempt,or_return,raise_first
 from shifter.kernels.cuda import prepared_projection_bindings
 
 class SequenceResources:
@@ -19,13 +20,20 @@ class SequenceResources:
             if count > self.capacity-len(self._live):
                 return []
             result=[]
-            for _ in range(count):
-                s=self.program.reserve()
-                if s<0:
-                    for j in result:self.program.release(j);self._live.remove(j)
-                    return []
-                self._live.add(s);result.append(s)
+            with or_return(self._return,result):
+                for _ in range(count):
+                    s=self.program.reserve()
+                    if s<0:
+                        self._return(result)
+                        return []
+                    self._live.add(s);result.append(s)
             return result
+    def _return(self,slots):
+        """A slot whose release fails stays leased: what still runs in it is unknown."""
+        errors=[]
+        for s in list(slots):
+            if attempt(errors,self.program.release,s):self._live.remove(s);slots.remove(s)
+        raise_first(errors)
     def release(self,slots):
         slots=list(slots)
         with self._lock:
@@ -34,9 +42,7 @@ class SequenceResources:
             slots=list(map(int,slots))
             if len(set(slots)) != len(slots) or any(s not in self._live for s in slots):
                 raise ValueError('invalid state lease')
-            for s in slots:
-                self.program.release(s)
-                self._live.remove(s)
+            self._return(slots)
     def frontiers(self):
         with self._lock:return self.program.frontiers()
     def statistics(self):
@@ -64,6 +70,8 @@ class CudaExecution:
         self.device_scores=True
         from shifter.processing.cuda.scores import NativeScorePool
         self._score_pool = NativeScorePool(c['device'], program.cuda_stream, self.vocabulary, getattr(program, '_allocation_budget', None))
+        from shifter.processing.cuda.native_sampling import NativeSamplerPool
+        self._sampler_pool = NativeSamplerPool(c['capacity'])
         self.resources=SequenceResources(self.program,c['capacity'],self.context_size,c['batch_size'])
         self.resources._lock=self._lock
         if c.get('mtp_depth',0):
@@ -78,7 +86,8 @@ class CudaExecution:
 
     def create_sampler(self, policy):
         from shifter.processing.cuda.native_sampling import NativeGenerationSampler
-        return NativeGenerationSampler(policy, self.cuda_graphs, getattr(self.program, "_allocation_budget", None))
+        return NativeGenerationSampler(policy, self.cuda_graphs, getattr(self.program, "_allocation_budget", None),
+                                       pool=self._sampler_pool)
 
     def tokenize(self,text):return self.tokenizer.encode(text,add_special_tokens=False).ids
     def detokenize(self,tokens):return self.tokenizer.decode(list(tokens),skip_special_tokens=False)
@@ -164,6 +173,7 @@ class CudaExecution:
     def close(self):
         with self._lock:
             if not self.closed:
+                self._sampler_pool.close()
                 self.program.close()
                 self._score_pool.close()
                 self.closed=True

@@ -32,11 +32,10 @@ void launch_int8_kv_grouped_mma(const CausalAttentionOperands& p, Int8KvCacheVie
     (void)common::prepare_shared<bytes, kernel, true>();
     const dim3 grid(G::KVHeads * (ParallelQueries ? common::div_up(p.width, S::kTokenTile) : 1),
                     partition.capacity, p.batch);
-    kernel<<<grid, S::kThreads, bytes, stream>>>(
+    CUDA_CHECK(pdl::launch_overlapped({grid, S::kThreads, std::size_t(bytes), stream}, kernel,
         p.q, input, p.positions, cache.keys, cache.values, cache.key_scales, cache.value_scales,
         cache.tables, cache.valid_columns, cache.table_rows, cache.table_stride, p.width,
-        p.visible_capacity, partition, p.scale, partial.acc, partial.maximum, partial.sum, protect_query);
-    CUDA_CHECK(cudaGetLastError());
+        p.visible_capacity, partition, p.scale, partial.acc, partial.maximum, partial.sum, protect_query));
 }
 
 template <class G, class S>

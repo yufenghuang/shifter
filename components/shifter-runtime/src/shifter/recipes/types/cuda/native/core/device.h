@@ -8,14 +8,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace shifter_native {
+
+struct ProcessDeviceAccount;
 
 // Only Device allocations use this error; pinned Host allocation failures are distinct.
 class DeviceAllocationError : public std::runtime_error {
 public:
-    DeviceAllocationError(const char* operation, std::size_t requested_bytes = 0);
+    DeviceAllocationError(const std::string& operation, std::size_t requested_bytes = 0);
 
     [[nodiscard]] std::size_t requested_bytes() const noexcept { return requested_bytes_; }
 
@@ -46,6 +50,22 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
 #define CUDA_CHECK(expr) ::shifter_native::cuda_check((expr), #expr, __FILE__, __LINE__)
 
+// Wait for all work on the current device, whoever queued it. CUDA forbids this while any stream of the device records a
+// graph, on any thread, and spoils that graph. So the wait takes turns with the recordings of all models on the card.
+[[nodiscard]] cudaError_t synchronize_device() noexcept;
+
+// Held while a stream records a graph. Recordings do not exclude each other.
+class DeviceCaptureScope {
+public:
+    explicit DeviceCaptureScope(int device);
+    ~DeviceCaptureScope();
+    DeviceCaptureScope(const DeviceCaptureScope&)            = delete;
+    DeviceCaptureScope& operator=(const DeviceCaptureScope&) = delete;
+
+private:
+    std::shared_ptr<ProcessDeviceAccount> account_;
+};
+
 // Borrowed execution context. Its stream and device facts have one owning source.
 class CudaExecutionView {
 public:
@@ -69,7 +89,9 @@ private:
 };
 
 struct DeviceContext {
-    explicit DeviceContext(int device_id = 0, int capability_ceiling = 0);
+    // The ceilings make kernel selection treat this card as a smaller one; zero uses what the card has.
+    explicit DeviceContext(int device_id = 0, int capability_ceiling = 0, int multiprocessor_ceiling = 0,
+                           int l2_ceiling_bytes = 0);
     ~DeviceContext();
 
     DeviceContext(const DeviceContext&)            = delete;

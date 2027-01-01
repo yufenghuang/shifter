@@ -5,12 +5,16 @@ backend-path = ["tools"]
 
 [project]
 name = "shifter-runtime"
-version = "0.2.0"
-description = "Local inference engine and Shifter quantization library"
+version = "0.3.0"
+description = "A native cross-vendor inference engine powered by hardware-optimized Shifter Quantization (SQ)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 dynamic = ["dependencies"]
+
+[project.urls]
+Repository = "https://github.com/yufenghuang/shifter"
+Issues = "https://github.com/yufenghuang/shifter/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
@@ -29,10 +33,15 @@ base = [
   "tokenizers>=0.21,<1",
   "tiktoken>=0.9,<1",
   "jinja2>=3.1.6,<4",
+  "pillow>=10.3,<13",
 ]
 cuda = [
   "nvidia-cuda-runtime>=13,<14",
   "nvidia-cublas>=13,<14",
+]
+# SYCL uses Intel's runtime package. The release wheel bundles the HIP runtime.
+sycl = [
+  "intel-sycl-rt>=2026.3,<2027",
 ]
 
 [tool.scikit-build]
@@ -62,6 +71,7 @@ wheel.license-files = [
   "components/shifter-runtime/third_party/**/NOTICE*",
   "components/shifter-runtime/third_party/**/UNICODE-LICENSE",
   "components/shifter-runtime/third_party/attribution/*LICENSE",
+  "components/shifter-runtime/third_party/attribution/*NOTICE",
 ]
 sdist.include = ["tools/shifter_build.py"]
 sdist.exclude = [

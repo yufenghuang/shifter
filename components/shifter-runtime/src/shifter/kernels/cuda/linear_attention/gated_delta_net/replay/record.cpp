@@ -22,7 +22,7 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t rows        = q.ne[3];
     const bool registered_heads    = (qk_heads == 16 && (value_heads == 48 || value_heads == 32)) ||
                                   (qk_heads == 8 && value_heads == 24);
-    if (!registered_heads || width < 2 || width > 16 || rows <= 0 || rows > kMaximumReplayRows) {
+    if (!registered_heads || width < 1 || width > detail::gated_delta_net::kMaximumReplayColumns || rows <= 0 || rows > kMaximumReplayRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
 
@@ -82,13 +82,13 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& g, const Tensor& beta, float scale,
                                    ConstStateFieldView initial_state, const Tensor& valid_columns,
                                    GdnRecurrenceRecords records, Tensor& out,
-                                   CudaExecutionView execution) {
+                                   CudaExecutionView execution, const WindowTreeRows* trees) {
     const auto stream = execution.stream();
     validate_replay_record(q, k, v, g, beta, scale, initial_state, valid_columns, records.key,
                            records.value, records.gate, out, execution.device());
     detail::gated_delta_net::launch_recurrent_record(q, k, v, g, beta, scale, initial_state,
                                                      valid_columns, records.key, records.value,
-                                                     records.gate, out, stream);
+                                                     records.gate, out, stream, trees);
 }
 
 void gated_delta_net_replay_commit_and_record(

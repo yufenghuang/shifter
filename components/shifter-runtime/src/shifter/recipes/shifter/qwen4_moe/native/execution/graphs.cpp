@@ -3,6 +3,7 @@
 namespace shifter_native::models::qwen4_moe {
 
 void Program::Impl::launch_graph(GraphSegment& segment) {
+    join_kv_persist();
     if (segment.copies_version != placement_version) {
         segment.executable.update_copies(segment.definition, [&](const void* destination, const void* source) {
             return weights.residency().staged_copy_bytes(destination, source);

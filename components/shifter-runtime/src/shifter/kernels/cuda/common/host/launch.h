@@ -3,10 +3,30 @@
 #include "shifter/recipes/types/cuda/native/core/device.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 
 namespace shifter_native::ops::common {
+
+// A non-negative value computed once for each GPU, on the current device. Kernel attributes and
+// occupancy belong to a device, so a process-wide static would leave every GPU after the first
+// unconfigured. Each call site's lambda type owns its own cache.
+template <class Compute>
+int per_device(Compute compute) {
+    static std::array<std::atomic<int>, 64> cache{};       // value + 1; 0 is not computed yet
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if (device < 0 || device >= int(cache.size())) return compute();
+    auto& entry = cache[std::size_t(device)];
+    int value   = entry.load(std::memory_order_acquire);
+    if (!value) {
+        value = compute() + 1;                             // racing threads compute the same value
+        entry.store(value, std::memory_order_release);
+    }
+    return value - 1;
+}
 
 // AlwaysDynamic is for kernels that declare extern shared storage at every size.
 // Their static shared storage also counts against the default limit, so explicitly
@@ -15,10 +35,10 @@ template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
 int prepare_shared() {
     static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024 || (AlwaysDynamic && Bytes > 0)) {
-        static const cudaError_t status =
-            cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-        CUDA_CHECK(status);
-        return Bytes;
+        return per_device([] {
+            CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            return Bytes;
+        });
     } else {
         return AlwaysDynamic ? Bytes : 0;
     }

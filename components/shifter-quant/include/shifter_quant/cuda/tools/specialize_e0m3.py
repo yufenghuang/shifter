@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -17,7 +18,9 @@ SASS_ENCODING = re.compile(
 
 def patch(source, destination, cuobjdump="cuobjdump"):
     blob = source.read_bytes()
-    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(source)], text=True)
+    # cuobjdump starts nvdisasm and looks for it on PATH only, not beside itself.
+    path = os.pathsep.join(filter(None, (os.path.dirname(cuobjdump), os.environ.get("PATH"))))
+    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(source)], text=True, env={**os.environ, "PATH": path})
     replacements = {}
     for low, high in SASS_ENCODING.findall(sass):
         operand_mode = int(high, 16)

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="344" viewBox="0 0 1060 344" role="img">
+<title>Qwen4-35B-A3B throughput in tokens per second</title>
+<rect x="0" y="0" width="1060" height="344" rx="16" fill="#101c30"/>
+<g font-family="DejaVu Sans, sans-serif">
+<text x="26" y="38" fill="#f3f6fc" font-size="18" text-anchor="start" font-weight="500">GPU</text>
+<text x="266" y="38" fill="#f3f6fc" font-size="18" text-anchor="start" font-weight="500">Quant</text>
+<text x="410" y="38" fill="#f3f6fc" font-size="18" text-anchor="start" font-weight="500">Speculative decoding<tspan dx="5" font-size="14" fill="#abbdd4">(tok/s)</tspan></text>
+<text x="867" y="38" fill="#c0cfe2" font-size="18" text-anchor="end" font-weight="500">7K prefill<tspan dx="5" font-size="14" fill="#abbdd4">(tok/s)</tspan></text>
+<text x="1030" y="38" fill="#c0cfe2" font-size="18" text-anchor="end" font-weight="500">260K prefill<tspan dx="5" font-size="14" fill="#abbdd4">(tok/s)</tspan></text>
+<rect x="25" y="53" width="1005" height="1" rx="6" fill="#304057"/>
+<text x="26" y="83" fill="#f3f6fc" font-size="19" text-anchor="start" font-weight="500">RTX 5090</text>
+<text x="266" y="83" fill="#c0cfe2" font-size="17" text-anchor="start" font-weight="500">SQ3_K_XL</text>
+<rect x="410" y="68" width="240" height="16" rx="6" fill="#7ee4c3"/>
+<text x="731" y="83" fill="#7ee4c3" font-size="21" text-anchor="end" font-weight="700">1,104</text>
+<text x="867" y="83" fill="#fff" font-size="20" text-anchor="end" font-weight="500">40,235</text>
+<text x="1030" y="83" fill="#fff" font-size="20" text-anchor="end" font-weight="500">36,673</text>
+<rect x="25" y="100" width="1005" height="1" rx="6" fill="#304057"/>
+<text x="26" y="130" fill="#f3f6fc" font-size="19" text-anchor="start" font-weight="500">RTX 4090</text>
+<text x="266" y="130" fill="#c0cfe2" font-size="17" text-anchor="start" font-weight="500">SQ4_K_S</text>
+<rect x="410" y="115" width="125" height="16" rx="6" fill="#7ee4c3"/>
+<text x="731" y="130" fill="#7ee4c3" font-size="21" text-anchor="end" font-weight="700">575</text>
+<text x="867" y="130" fill="#fff" font-size="20" text-anchor="end" font-weight="500">24,074</text>
+<text x="1030" y="130" fill="#fff" font-size="20" text-anchor="end" font-weight="500">18,649¹</text>
+<rect x="25" y="147" width="1005" height="1" rx="6" fill="#304057"/>
+<text x="26" y="177" fill="#f3f6fc" font-size="19" text-anchor="start" font-weight="500">RTX 3090</text>
+<text x="266" y="177" fill="#c0cfe2" font-size="17" text-anchor="start" font-weight="500">SQ4_K_S</text>
+<rect x="410" y="162" width="99" height="16" rx="6" fill="#7ee4c3"/>
+<text x="731" y="177" fill="#7ee4c3" font-size="21" text-anchor="end" font-weight="700">454</text>
+<text x="867" y="177" fill="#fff" font-size="20" text-anchor="end" font-weight="500">11,736</text>
+<text x="1030" y="177" fill="#fff" font-size="20" text-anchor="end" font-weight="500">9,558¹</text>
+<rect x="25" y="194" width="1005" height="1" rx="6" fill="#304057"/>
+<text x="26" y="224" fill="#f3f6fc" font-size="19" text-anchor="start" font-weight="500">RTX A6000</text>
+<text x="266" y="224" fill="#c0cfe2" font-size="17" text-anchor="start" font-weight="500">SQ4_K_S</text>
+<rect x="410" y="209" width="96" height="16" rx="6" fill="#7ee4c3"/>
+<text x="731" y="224" fill="#7ee4c3" font-size="21" text-anchor="end" font-weight="700">443</text>
+<text x="867" y="224" fill="#fff" font-size="20" text-anchor="end" font-weight="500">12,831</text>
+<text x="1030" y="224" fill="#fff" font-size="20" text-anchor="end" font-weight="500">11,027</text>
+<rect x="25" y="241" width="1005" height="1" rx="6" fill="#304057"/>
+<text x="26" y="271" fill="#f3f6fc" font-size="19" text-anchor="start" font-weight="500">Radeon AI PRO R9700</text>
+<text x="266" y="271" fill="#c0cfe2" font-size="17" text-anchor="start" font-weight="500">SQ3_K_XL</text>
+<rect x="410" y="256" width="94" height="16" rx="6" fill="#ffa777"/>
+<text x="731" y="271" fill="#ffa777" font-size="21" text-anchor="end" font-weight="700">431</text>
+<text x="867" y="271" fill="#fff" font-size="20" text-anchor="end" font-weight="500">14,987</text>
+<text x="1030" y="271" fill="#fff" font-size="20" text-anchor="end" font-weight="500">14,151</text>
+<rect x="25" y="288" width="1005" height="1" rx="6" fill="#304057"/>
+<text x="26" y="318" fill="#f3f6fc" font-size="19" text-anchor="start" font-weight="500">Intel Arc Pro B70</text>
+<text x="266" y="318" fill="#c0cfe2" font-size="17" text-anchor="start" font-weight="500">SQ4_K_S</text>
+<rect x="410" y="303" width="83" height="16" rx="6" fill="#88c4ff"/>
+<text x="731" y="318" fill="#88c4ff" font-size="21" text-anchor="end" font-weight="700">382</text>
+<text x="867" y="318" fill="#fff" font-size="20" text-anchor="end" font-weight="500">13,409</text>
+<text x="1030" y="318" fill="#fff" font-size="20" text-anchor="end" font-weight="500">12,251</text>
+</g>
+</svg>

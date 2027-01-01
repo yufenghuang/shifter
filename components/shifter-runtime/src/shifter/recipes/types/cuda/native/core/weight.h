@@ -21,6 +21,8 @@ enum class QType : std::uint16_t {
     PQ_INT6_G8_INT2_BF16 = 16,
     PQ_INT4_G4_INT2_H512_BF16 = 12,
     PQ_INT8_CHANNEL_BF16 = 13,
+    PQ_INT9_CHANNEL_BF16 = 25, // SQ9 rows (32 codes in 36 bytes) with the scales of PQ_INT8_CHANNEL_BF16.
+    BF16_ROWS = 26,            // Plain BF16 rows for the same kernels: no scales and no rotation.
     // IDs 0-3 were the RowSplit groupwise FP16-scale formats; do not reuse.
     BF16                         = 4,
     FP32                         = 5,
@@ -113,6 +115,9 @@ struct Weight {
     bool a4_affine = true;
     bool shared_pquant_input_scales = false; // The prepared raw INT8 domains have identical CI.
     bool unit_pquant_input_scales = false; // All input channels have scale 1.
+    // One call's input after the signs and the first five H512 stages, k values a token; see takes_half_rotated_input.
+    const float* half_rotated_input = nullptr;
+    bool narrow_window_mma = false; // Windows of one to 32 columns take the tensor-core channel kernel (consistent execution).
 };
 
 } // namespace shifter_native

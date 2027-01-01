@@ -2,19 +2,22 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+import logging
 from threading import Event, RLock, Thread
 from time import monotonic
 
+logger = logging.getLogger(__name__)
 _observer = ContextVar("startup_progress_observer", default=None)
 _TERMINAL_REFRESH = .25
-_LOG_REFRESH = 2
+_LOG_REFRESH = 10
+_SETTLED = 2            # seconds before a rate is worth telling
 
 
 def _amount(current, total, unit):
     if unit == "bytes":
         scale, suffix = next(
             (scale, suffix) for scale, suffix in
-            ((10**9, "GB"), (10**6, "MB"), (10**3, "KB"), (1, "B"))
+            ((2**30, "GiB"), (2**20, "MiB"), (2**10, "KiB"), (1, "B"))
             if max(current, total or 0, 1) >= scale
         )
         count = f"{current / scale:,.1f}" if scale > 1 else f"{current:,}"
@@ -35,6 +38,9 @@ class Startup:
         self.console = console
         self.total = total
         self.index = 0
+        self._held = None       # (name, number, start) of a step whose failure may lead to another attempt
+        self._quiet = False
+        self._cached, self._row, self.note = [], None, ""
         self.launched_at = monotonic()
         self.step_seconds = {}
         self._lock = RLock()
@@ -43,20 +49,45 @@ class Startup:
     def elapsed(self):
         return monotonic() - self.launched_at
 
+    def failed(self):
+        """No other attempt follows the one that a step held back."""
+        if self._held is not None:
+            (name, index, started), self._held = self._held, None
+            self.console.finish_progress(self._outcome(index, name, "FAILED", monotonic() - started))
+            self.console.starting = False
+
     @contextmanager
-    def step(self, name):
-        self.index += 1
+    def step(self, name, holds=()):
+        """``holds``: errors after which another attempt may follow. The step then stays open: what the next attempt repeats before it has no
+        number of its own, and its time covers all attempts. The caller ends it with `failed` if no attempt follows."""
+        held = self._held
+        if held is not None and held[0] != name:
+            self.started = monotonic()
+            self._quiet = True          # a step before the one that failed, once more
+            try:
+                yield self
+            finally:
+                self._quiet = False
+            return
+        self._held = None
+        if held is None:
+            self.index += 1
         self.name = name
         self.activity = ""
-        self.result = None
-        self.started = self.activity_started = monotonic()
+        self._cached, self._row, self.note = [], None, ""
+        self.console.starting = True
+        if held is None and self.console.interactive:
+            self.console.heading = self._prefix()
+        self.activity_started = monotonic()
+        self.started = held[2] if held is not None else self.activity_started
         self.current = self.limit = None
         self.activity_origin = 0
         self.activity_finished = None
         self.unit = "tensors"
-        self.last = self.started
+        self.last = self.activity_started
         self.bucket = -1
-        self._render()
+        if self.console.interactive:
+            self._render()
         stop = Event()
 
         def heartbeat():
@@ -64,17 +95,20 @@ class Startup:
             while not stop.wait(interval):
                 with self._lock:
                     refresh = self.console.interactive or not self.limit
-                    if (self.result is None and self.activity_finished is None
+                    if (self.activity_finished is None
                             and refresh and monotonic() - self.last >= interval):
                         self._render()
 
         thread = Thread(target=heartbeat, name="shifter-startup-progress", daemon=True)
         thread.start()
         token = _observer.set(self)
-        outcome = "Failed"
+        outcome = "FAILED"
         try:
             yield self
-            outcome = self.result or "Done"
+            outcome = "done"
+        except holds:
+            outcome = None
+            raise
         finally:
             _observer.reset(token)
             stop.set()
@@ -82,12 +116,39 @@ class Startup:
             self._keep_progress()
             elapsed = monotonic() - self.started
             self.step_seconds[name] = elapsed
-            self.console.finish_progress(
-                f"{self._prefix()}  {outcome} ({elapsed:.1f} s)"
-            )
+            if outcome is None:
+                self._held = name, self.index, self.started
+                self.console.finish_progress()
+            else:
+                self.console.finish_progress(self._outcome(self.index, self.name, outcome, elapsed))
+
+    def _outcome(self, index, name, outcome, elapsed):
+        done, shapes = outcome == "done", self.console.shapes
+        mark = self.console.tick(outcome) if done else self.console.paint(outcome, "red")
+        note = self.note if done else ""
+        if done and self._cached:
+            names = self._cached if len(self._cached) < 2 else [", ".join(self._cached[:-1]), self._cached[-1]]
+            note = f"{' and '.join(names)} cached".capitalize()
+        self._cached, self.note = [], ""
+        took = f"{elapsed * 1000:.0f} ms" if elapsed < 1 else f"{elapsed:.1f} s"
+        return f"[{index}/{self.total}] {name:<26} {mark}  " + (f"{note:<34} " if note else "") + (f"{took:>8}" if shapes or not note else took)
+
+    def about(self, text):
+        """What the open step works on, below its line if anything else comes there."""
+        if self.console.heading is not None:
+            self.console.heading += f"\n      {text}\n"
+
+    def cached(self, what):
+        """A file of this step that needed no download."""
+        if not self._quiet and what not in self._cached:
+            self._cached.append(what)
+
+    def reused(self, note):
+        """What made this step short; "" if it did not hold."""
+        self.note = note
 
     def _prefix(self):
-        return f"{self.index}/{self.total}  {self.name}"
+        return f"[{self.index}/{self.total}] {self.name}"
 
     def _keep_progress(self):
         if self.console.interactive and self.current is not None:
@@ -98,43 +159,39 @@ class Startup:
         now = monotonic()
         self.last = now
         self.bucket = -1
-        detail = self.activity or "In progress"
-        head = f"{self._prefix()}  {detail}"
-        width = self.console.progress_width
         elapsed = (self.activity_finished if self.activity_finished is not None else now) - self.activity_started
-        timing = f"elapsed {_clock(elapsed)}"
-        rate_label = ""
+        width = self.console.progress_width
+        # A file has a row of its own below the step; anything else is told on the line of the step.
+        head = f"      {self._row:<8}" if self._row else f"{self._prefix()}  {self.activity}".rstrip()
+        fields = []
         if self.current is not None:
             advance = self.current - self.activity_origin
-            if advance > 0 and elapsed >= _TERMINAL_REFRESH:
+            fraction = min(1.0, self.current / self.limit) if self.limit else None
+            if fraction is not None:
+                self.bucket = int(4 * fraction)
+                percent = f"{int(100 * fraction):3d}%"
+                fields.append(self.console.bar(fraction) if self.console.interactive and (width is None or width >= 76) else percent)
+            fields.append(_amount(self.current, self.limit, self.unit))
+            if advance > 0 and elapsed >= _SETTLED:
                 rate = advance / elapsed
-                if self.limit:
-                    timing += f" | ETA {_clock(max(0, self.limit - self.current) / rate)}"
-                rate_label = (f" | {_amount(int(rate), None, 'bytes')}/s" if self.unit == "bytes"
-                              else f" | {rate:,.1f} {self.unit}/s")
-            amount = _amount(self.current, self.limit, self.unit)
-            if self.limit:
-                percent = min(100, 100 * self.current // self.limit)
-                self.bucket = percent // 25
-                amount = f"{percent:3d}%  {amount}"
-            if width is not None and len(amount) + len(timing) + len(rate_label) + 16 > width:
-                rate_label = ""
-            tail = f"{amount} | {timing}{rate_label}"
-            if self.limit:
-                available = 20 if width is None else width - len(head) - len(tail) - 5
-                size = min(20, max(5, available))
-                filled = size * percent // 100
-                tail = f"[{'#' * filled}{'-' * (size - filled)}] {tail}"
-        else:
-            tail = timing
+                fields.append(f"{_amount(int(rate), None, 'bytes')}/s" if self.unit == "bytes" else f"{rate:,.0f} {self.unit}/s")
+                if self.limit and self.current < self.limit:
+                    left = (self.limit - self.current) / rate
+                    fields.append(f"ETA {_clock(left) if left >= 60 else f'{left:.0f}s'}")
+        if len(fields) < 3 or not self.limit:
+            fields.append(f"elapsed {_clock(elapsed)}")
+        tail = "  ".join(fields)
         if width is not None:
-            head = head[:max(len(f"{self.index}/{self.total}"), width - len(tail) - 2)].rstrip()
+            head = head[:max(len(f"[{self.index}/{self.total}]"), width - len(tail) - 2)].rstrip() if not self._row else head
         self.console.progress(f"{head}  {tail}")
 
-    def update(self, activity, current=None, total=None, *, unit="tensors", name=None):
+    def update(self, activity, current=None, total=None, *, unit="tensors", row=None):
+        """Progress of the open step. ``row``: the file it is about."""
+        if self._quiet:
+            return
         with self._lock:
             changed = (activity != self.activity or unit != self.unit
-                       or total != self.limit or (name is not None and name != self.name)
+                       or total != self.limit or row != self._row
                        or (current is not None and self.current is not None and current < self.current))
             now = monotonic()
             if changed:
@@ -142,8 +199,9 @@ class Startup:
                 self.activity_started = now
                 self.activity_origin = current or 0
                 self.activity_finished = None
-            if name is not None:
-                self.name = name
+                if row is not None and self.console.interactive and self.console.heading is not None:
+                    self.console.above()        # the step's own line, which its files stand below
+            self._row = row
             self.activity, self.current, self.limit, self.unit = activity, current, total, unit
             percent = min(100, 100 * current // total) if current is not None and total else None
             if percent == 100 and self.activity_finished is None:
@@ -153,25 +211,33 @@ class Startup:
                 due = elapsed >= _TERMINAL_REFRESH or percent == 100 and self.bucket < 4
             else:
                 due = elapsed >= _LOG_REFRESH if percent is None else percent // 25 > self.bucket
-            if changed or due:
+            if (changed or due) and (self.console.interactive or current is not None):
                 self._render()
 
-    def complete(self, result):
-        with self._lock:
-            self.result = result
 
-
-def startup_progress(label, current=None, total=None, *, unit="tensors", name=None):
+def startup_progress(label, current=None, total=None, *, unit="tensors"):
     if observer := _observer.get():
-        observer.update(label, current, total, unit=unit, name=name)
+        observer.update(label, current, total, unit=unit)
 
 
-def startup_byte_progress(label):
+def startup_byte_progress(label, row=None):
+    """Called with the bytes so far and in all. ``row``: the short name of the file they belong to."""
     if observer := _observer.get():
-        return lambda current, total: observer.update(label, current, total, unit="bytes")
+        return lambda current, total: observer.update(label, current, total, unit="bytes", row=row)
     return None
 
 
-def startup_detail(message):
+def startup_cached(what):
     if observer := _observer.get():
-        observer.console.line(message)
+        observer.cached(what)
+
+
+def startup_reused(note):
+    if observer := _observer.get():
+        observer.reused(note)
+
+
+def startup_detail(message):
+    """A line for whoever looks into a launch."""
+    if _observer.get():
+        logger.debug("%s", message)

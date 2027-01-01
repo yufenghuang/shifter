@@ -213,9 +213,10 @@ def test_serve_hub_repository_uses_revision_pinned_cache_file(
 
     prepared = object()
 
-    def prepare(profiles, *, startup, resolved_model):
-        assert resolved_model
-        assert (startup.index, startup.total) == (2, 5)
+    def prepare(profiles, *, startup, acquire):
+        with startup.step("Resolve model"):
+            acquire()
+        assert (startup.index, startup.total) == (1, 4)
         assert [profile.model for profile in profiles] == [cached]
         assert model_bindings(profiles) == [(alias or repo, "artifact-name")]
         return prepared
@@ -235,13 +236,8 @@ def test_serve_hub_repository_uses_revision_pinned_cache_file(
     assert main(args) == 0
     captured = capsys.readouterr()
     assert not captured.out
-    assert "1/5  Resolve model  Done" in captured.err
-    if hit:
-        assert "2/5  Download GGUF  Already downloaded" in captured.err
-    else:
-        assert "1.0 / 4.1 KB" in captured.err
-        assert "4.1 / 4.1 KB" in captured.err
-        assert "2/5  Download GGUF  Done" in captured.err
+    assert "[1/4] Resolve model" in captured.err and "done" in captured.err and ("Model cached" in captured.err) == hit
+    assert hit or "1.0 / 4.0 KiB" in captured.err and "4.0 / 4.0 KiB" in captured.err
 
 
 
@@ -308,7 +304,7 @@ def test_serve_redacts_hub_transport_errors(monkeypatch, capsys):
     assert main(["serve", "owner/example", "--log-level", "debug"]) == 1
     captured = capsys.readouterr()
     assert not captured.out
-    assert "1/5  Resolve model  Failed" in captured.err
+    assert "[1/4] Resolve model              FAILED" in captured.err
     assert "Could not resolve Hugging Face model owner/example" in captured.err
     assert "credential" not in captured.err
 
@@ -328,6 +324,19 @@ def test_dense_recipe_rejects_expert_offload_before_loading(monkeypatch):
         launch.prepare_profiles([Profile(model="model.gguf", memory={"backing": {"experts": "ram"}, "ram_limit_gib": 8})])
 
 
+@pytest.mark.parametrize("value, expected", [
+    ("0000:03:00.0", {"device_uuid": "0000:03:00.0"}),
+    ("all", {"layer_split": {"stages": "auto"}}),
+    ("cuda:0, hip:0", {"layer_split": {"stages": "auto", "device_order": "fixed", "devices": [{"device_uuid": "cuda:0"}, {"device_uuid": "hip:0"}]}}),
+])
+def test_device_names_one_gpu_or_a_split(value, expected):
+    from shifter.cli import _launch_configuration, parser
+
+    profiles, _ = _launch_configuration(parser().parse_args(["serve", "model.gguf", "--device", value]))
+    chosen = profiles[0].model_dump(exclude_unset=True)
+    assert {key: chosen[key] for key in ("device_uuid", "layer_split") if key in chosen} == expected
+
+
 def test_serving_rejects_conflicting_vram_limits_before_loading(monkeypatch):
     from pathlib import Path
 
@@ -343,8 +352,8 @@ def test_serving_rejects_conflicting_vram_limits_before_loading(monkeypatch):
 
     monkeypatch.setattr(launch, "inspect_artifact", artifact)
     profiles = [
-        Profile(model="first", memory={"vram_limit_gib": 8}),
-        Profile(model="second", memory={"vram_limit_gib": 12}),
+        Profile(model="first", device=0, memory={"vram_limit_gib": 8}),
+        Profile(model="second", device=0, memory={"vram_limit_gib": 12}),
     ]
     with pytest.raises(ValueError, match=r"requires the same memory\.vram_limit_gib"):
         launch.prepare_profiles(profiles)
@@ -362,6 +371,11 @@ def test_obsolete_memory_fields_point_to_replacements(tmp_path, name, value, rep
     path.write_text(json.dumps({"model": "model.gguf", "memory": {name: value}}))
     with pytest.raises(ValueError, match=replacement):
         load_profile(path)
+
+
+def test_vision_residency_flags_become_vision_settings():
+    (profile, *_), _ = configuration("model.gguf", "--vision-residency", "elastic", "--vision-idle-timeout", "0")
+    assert profile.vision == {"residency": "elastic", "idle_timeout": 0}
 
 
 def test_direct_cli_accepts_backing_and_capacity():
@@ -400,3 +414,26 @@ def test_hub_quant_variant_selects_exact_file_and_passes_memory_options(monkeypa
     assert profile.memory == {"ram_limit_gib": 24, "backing": {"engram": "file"}}
     with pytest.raises(ValueError, match="no GGUF matching variant"):
         resolve_model_argument("hif1000/qwen4-35b-a3b-gguf:SQ3")
+
+
+def test_a_download_that_the_library_counts_twice_has_one_progress(monkeypatch, tmp_path):
+    """Its newer versions count what arrives and what is written in a bar each: the console went back and forth between them."""
+    import huggingface_hub
+
+    from shifter.weights import hub
+
+    told = []
+
+    def download(*, tqdm_class, **_):
+        written, arrived = tqdm_class(total=100), tqdm_class(total=100, name="x.transfer")
+        for step in (40, 60):
+            arrived.update(step)
+            written.update(step // 2)
+        written.update(50)
+        return str(tmp_path)
+
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda **_: None)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    monkeypatch.setattr(hub, "startup_byte_progress", lambda label, row: lambda *amounts: told.append(amounts))
+    hub.acquire_hub_file("owner/repository", "model.gguf", "0" * 40)
+    assert told == [(0, 100), (0, 100), (40, 100), (100, 100)]

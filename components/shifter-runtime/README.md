@@ -1,347 +1,157 @@
-# Shifter Engine
+# Shifter Runtime
 
-We use architecture recipes in Shifter Engine to run quantized language models.
-Each recipe prepares model weights, numerical kernels, and sequence state. We
-handle scheduling, generation policy, streaming, and cancellation in the engine.
+`shifter-runtime` serves quantized language models through an OpenAI-compatible
+API. The runtime schedules requests and manages their state. Model recipes
+connect that shared machinery to native CUDA, HIP, and SYCL implementations.
 
-The native CUDA recipes serve Shifter GGUF checkpoints for Qwen3.5 Dense and
-Qwen3.5 MoE. The model repository supplies the canonical GGUF. Use Shifter
-for inference. Stock llama.cpp cannot load these files yet.
+[Installation](../../docs/install.md) · [Serving guide](../../docs/serving.md) · [Supported models](../../README.md#supported-models) · [Contributing](../../CONTRIBUTING.md)
 
-## Supported serving
+## How a request runs
 
-We target single-GPU desktop and workstation inference with qualified Shifter
-SQ and SHI checkpoints. Our serving recipes use BF16 and integer activation
-profiles. Qwen defaults to full-head rotated INT8 KV with query protection.
-Plain rotated INT8 and BF16 are also available.
-All model weights and MoE experts must fit the GPU memory budget along with
-request state.
+1. The [server](src/shifter/server/) validates the request and resolves the
+   model and generation settings.
+2. The [scheduler](src/shifter/runtime/scheduler.py) admits requests, batches
+   prompt and decoding work, and tracks which tokens each request commits.
+3. The [prepared recipe](src/shifter/recipes/contracts.py) executes the batch
+   using the model's weights, sequence state, and native kernels.
+4. The runtime returns committed tokens to the client and releases request
+   resources on completion or cancellation.
 
-Serving models use Shifter weights or their declared BF16 tensors. The SM120a
-E0M3 path uses the block-scaled FP4 instruction primitive for integer SHI
-products.
+### Where to make a change
 
-## Standalone Engine installation
+| Area | Responsibility |
+|---|---|
+| [Runtime](src/shifter/runtime/) | Scheduling, request state, memory budgets, and transfers between devices. |
+| [Recipes](src/shifter/recipes/) | Model preparation, placement, execution order, and the choice of native implementations. |
+| [Regions](src/shifter/regions/) | Groups of operations such as attention or a feed-forward block. Keep model-specific state and dataflow with the architecture. |
+| [Kernels](src/shifter/kernels/) | Backend-specific arithmetic, memory access, and fused operations. |
+| [Weights](src/shifter/weights/) | Read GGUF metadata and tensor layouts and prepare the operands a recipe needs. |
+| [Shifter Quant](../shifter-quant/README.md) | Define quantized formats, transforms, and numerical operations independently of the model container. |
 
-For the Shifter launcher, follow the [main installation guide](../../docs/install.md).
-Use a separate Python environment for standalone builds because both Engine
-builds use the `shifter-runtime` distribution name and the `shifter-runtime` command.
+Keep request policy in the shared runtime. A recipe can fuse operations or
+choose a different kernel for each backend while preserving the same request
+and state semantics. See the [native interfaces](src/shifter/native/README.md)
+and [numerical library binding](docs/numerical-library-binding.md).
 
-With one locally built Linux CUDA 13 wheel per component in `./wheels`, install
-the local files directly on a machine with a compatible NVIDIA driver:
+## Bundled recipes
 
-```bash
-engine=(./wheels/shifter_runtime-*.whl)
-python -m pip install ./wheels/shifter_quant-*.whl "${engine[0]}[cuda]"
-```
+The [recipe catalog](src/shifter/recipes/catalog.py) maps checkpoint
+architectures to implementations. Recipe IDs use the architecture name,
+which can differ from the published model name.
 
-The CUDA extra installs NVIDIA's runtime and cuBLAS packages. Default CUDA
-serving runs without PyTorch or Triton.
-The engine wheel finds its native libraries relative to its installed location. Use a Python environment
-with a C++ runtime compatible with the wheel's build toolchain. Conda
-environments may need an updated `libstdc++` runtime within the environment.
+| Model | Recipe IDs | Concurrent slots |
+|---|---|---:|
+| [Qwen4-35B-A3B](../../docs/models/qwen4-35b-a3b.md) | `shifter/qwen4_moe/cuda`, `shifter/qwen4_moe/hip`, `shifter/qwen4_moe/sycl`, `shifter/qwen4_moe/layer-split` | Up to 32 |
+| [Qwen3.6-35B-A3B](../../docs/models/qwen3.6-35b-a3b.md) | `shifter/qwen3_5_moe/cuda` | Up to 8 |
+| [Qwen3.8-27B](../../docs/models/qwen3.8-27b.md) | `shifter/qwen3_5/cuda` | Up to 8 |
 
-### Building from source
-
-Python 3.10 or later is required. A CUDA source build uses a compatible CUDA
-toolkit and the standalone `shifter-quant` library.
-We use the same dense and MoE model recipes across GPUs in our native CUDA backend.
-The portable build defaults to SM80 binary code plus forward-compatible PTX;
-BF16 MMA and asynchronous shared-memory copies set the current minimum at SM80.
-Kernel selection follows compiled capabilities, including TMA, block-scaled FP8
-MMA and the optional Blackwell E0M3 implementation.
-
-In an environment with the build prerequisites installed:
+Available memory and context size determine how many slots fit. Inspect a
+local checkpoint and list matching recipes before loading weights onto a GPU.
 
 ```sh
-python -m pip install scikit-build-core pybind11 ninja
-python -m pip install '.[cuda,test]' --no-build-isolation \
-  -Ccmake.define.SHIFTER_BUILD_CUDA=ON
+shifter-runtime inspect ./model.gguf
+shifter-runtime recipes list --model ./model.gguf
+shifter-runtime devices
 ```
 
-CUDA builds also need the matching Shifter Quant CUDA source headers. CMake
-looks in a sibling `shifter-quant` checkout and the build Python environment.
-For a separate checkout, CMake install, or isolated build environment, pass
+### Qwen4 execution
+
+- **Multiple GPUs.** The [layer-split recipe](src/shifter/recipes/shifter/qwen4_moe/staged/)
+  assigns contiguous layers to each GPU. The [transfer layer](src/shifter/runtime/transfer.py)
+  passes activations through host memory. A staging buffer can be reused
+  only after the receiving GPU finishes reading it.
+- **Memory.** The runtime accounts for model weights, caches, and working
+  buffers. Routed experts and the KV cache can use system RAM when VRAM
+  is limited. See [memory settings](../../docs/serving.md#qwen4-memory-limits).
+- **Speculative decoding.** Automatic selection prefers DFlash2 with the
+  DBlaze-V4 SQ4 drafter, then embedded MTP, then ordinary decoding as memory
+  allows. Tree verification can check several candidate branches. Adaptive
+  width controls how many rows to verify each round. [Prompt lookup](../../docs/serving.md#prompt-lookup)
+  is optional and off by default.
+- **Vision.** Text-only serving is the default. The [vision encoder](src/shifter/recipes/shifter/qwen4_moe/vision.py)
+  can stay resident or release memory while idle. See [image input](../../docs/serving.md#accept-images)
+  for projector selection and request examples.
+
+## Building from source
+
+For a full engine build, follow the [CUDA, HIP, or SYCL instructions](../../docs/install.md#build-from-source)
+from the repository root. The [prebuilt runtime](../../docs/install.md#install-the-runtime-wheel-directly)
+includes all three backends in one wheel.
+
+### Standalone CUDA development
+
+To work on the runtime and Quant as separate packages, use a fresh Python 3.10+
+environment with the [CUDA prerequisites](../../docs/install.md#build-from-source-on-linux-cuda).
+The standalone package and the combined runtime share the `shifter-runtime`
+distribution name. Run the following commands from `components/shifter-runtime/`.
+
+```sh
+SHIFTER_QUANT_CUDA=1 python -m pip install '../shifter-quant[cuda13]'
+python -m pip install '.[cuda,test]' -Ccmake.define.SHIFTER_BUILD_CUDA=ON
+```
+
+The `cuda` extra installs Python dependencies. The CMake flag enables native
+CUDA compilation. CMake looks for Quant's CUDA headers in the sibling
+checkout. For another location, set
 `-Ccmake.define.SHIFTER_QUANT_CUDA_INCLUDE_DIR=/path/to/include`.
 
-For a deployment-specific binary, set the standard CMake architecture option,
-for example `-Ccmake.define.CMAKE_CUDA_ARCHITECTURES=86` for SM86 or
-`-Ccmake.define.CMAKE_CUDA_ARCHITECTURES=120a` for the optimized Blackwell path.
-A semicolon-separated target list builds a fat binary; shared host dispatch uses
-the feature set supported by every target. This is a build setting, not a change
-to the model recipe. Installed metadata records actual real/PTX targets and
-selected features, and checks device compatibility before loading weights.
-Use separate deployment builds to retain each target's available instructions.
-Use `86` for RTX 3090 and A6000, `89` for RTX 4090, and `120a` for the
-optimized RTX 50 build.
-
-CUDA builds that include an SM8x target compile the shared signed INT4 kernels.
-CMake downloads and verifies the pinned CUTLASS 4.2.1 archive on first configure.
-For an offline build, pass
-`-Ccmake.define.SHIFTER_NATIVE_CUTLASS_INCLUDE_DIR=/path/to/cutlass-4.2.1/include`.
-
-For a portable Blackwell build covering SM100a, SM103a, SM110a, generic SM120,
-and SM121a, build on the deployment host with the following settings.
+The default CUDA target is SM80 with forward-compatible PTX. A build with
+several targets uses their common feature set. Use a dedicated `120a` build
+for the optimized RTX 50 path. A portable Blackwell build can target several
+architectures with one quoted CMake setting.
 
 ```sh
-python -m pip install '.[cuda,test]' --no-build-isolation \
+python -m pip install '.[cuda,test]' -Cbuild-dir=build/portable \
   -Ccmake.define.SHIFTER_BUILD_CUDA=ON \
   '-Ccmake.define.CMAKE_CUDA_ARCHITECTURES=100a-real;103a-real;110a-real;120-real;121a-real'
 ```
 
-CUDA model execution keeps MoE expert weights on the GPU. A model and its
-request state must fit the device memory budget. Linux builds accept x86-64
-and AArch64 hosts. The installed binary must match the host CPU architecture.
-The portable target list disables patched E0M3. An explicit E0M3 prefill
-request falls back to packed A8 with a warning on a compatible portable build.
-Use a dedicated SM120a build for native E0M3.
+## CUDA implementation notes
 
-The portable backend uses stream ordering when programmatic dependent launch is
-unavailable, and regular asynchronous-copy BF16 MMA when TMA is unavailable.
-On qualified SM8x builds, signed SHI products can use native signed INT4 MMA.
-The recipe reports the prefill policy and any compatibility fallback during preparation.
+- **Projections.** CUDA recipes can compile Quant's source headers into
+  fused kernels or call the numerical library on a recipe-owned stream.
+  The recipe manages workspace and CUDA graph replay. A supported operation
+  alone does not establish checkpoint compatibility.
+- **Dense Qwen3.5 architecture.** The default `shi_execution: artifact`
+  preserves stored clipping factors. The optional `three-product-dynamic`
+  approximation changes activation arithmetic for SHI4 G8 gate/up and down
+  projections with 5120/17408 geometry on SM120a. This specialization does
+  not imply support for every published SHI4 file.
+- **Qwen3.5 MoE architecture.** Eligible short batches can reuse packed
+  expert weights. To compare against the per-token schedule, set
+  `kernel_bindings.moe_experts` to `shifter/kernels/cuda/moe-expert-per-token-v1`
+  in the profile. Omit the override for automatic selection.
+- **Qwen3.5 dense and MoE attention.** With `kv_cache.dtype: int8` and
+  `kv_cache.rotation: qkv`, each full K/V head vector has one FP16 scale.
+  QK uses INT8 products with INT32 accumulation, softmax uses FP32, and
+  PV uses FP16 inputs with FP32 accumulation. This affects attention
+  arithmetic independently of the weight format.
 
-The native CUDA build requires a C++20 compiler, CUDA 13.2, and CMake 3.28 or later.
-A build without `SHIFTER_BUILD_CUDA=ON` supports metadata inspection and configuration
-but does not provide CUDA model execution.
+## Examples and tests
 
-## GGML-style SQ GGUF
-
-The native CUDA recipe accepts Shifter GGUF v0.1
-(`shifter-ggml-0.1`) for the dense SQ and INT8 profiles and the mapped
-Qwen SQ and SHI4 profiles. Use the same `shifter-runtime serve` command as
-for other Shifter GGUFs. This file uses standard Qwen model and tokenizer
-metadata, Shifter-owned file type IDs, and explicit per-projection scale and
-Hadamard companions. It can also carry one native NextN block, which enables
-MTP3 by default. The block can reuse the model embedding and LM head.
-
-The loader reconstructs native projection views from the GGUF directory.
-SQ weights stay compact. Direct CUDA preparation can assemble packed banks
-from several GGUF ranges, including when reversing Qwen head layouts.
-Width conversion such as restoring a sign-extended SQ4 domain uses CPU
-preparation. Both routes feed the same recipe. The prepared cache remains
-optional and can be rebuilt from the GGUF alone.
-
-The v0.1 profiles cover dense and routed Qwen3.5 with optional bundled
-MTP. Use a checkpoint from the [supported model list](../../README.md#requirements-and-supported-models).
-
-## Model inspection and recipe selection
+Run these commands from `components/shifter-runtime/` after installation.
+Use an MTP-capable checkpoint for the draft examples.
 
 ```sh
-shifter-runtime inspect model.gguf
-shifter-runtime recipes list --model model.gguf
-shifter-runtime profiles list --model model.gguf --directory /path/to/profiles
-```
-
-Inspection reads the portable model contract and tensor descriptors without
-uploading model weights. Recipe listing reports matching declarations; actual
-preparation checks numerical policy, software and resource compatibility. Installed
-native-component declarations are compared with driver-reported device capabilities
-without importing the native binary or creating a CUDA context. Binary compatibility
-is reported separately from pending model numerical/geometry/resource checks.
-
-Bundled recipes:
-
-- `shifter/qwen3_5/cuda`
-- `shifter/qwen3_5_moe/cuda`
-
-The `cuda` recipe type prepares native C++/CUDA execution and owns its
-device buffers. Model-specific region bindings follow the recipe architecture
-folders. Reusable region compositions live under `shared/`.
-
-```text
-recipes/
-  types/cuda/             # batch translation, synchronization, lifecycle
-  shifter/
-    qwen3_5/cuda.py        # dense recipe
-    qwen3_5_moe/cuda.py    # MoE recipe
-regions/
-  shared/cuda/          # reusable composition and MLP bindings
-  shifter/
-    qwen3_5/                    # attention/GDN bindings and specialized SHI MLP
-    qwen3_5_moe/                # MoE composition reusing compatible Qwen regions
-kernels/                        # narrow numerical operations
-```
-
-A region belongs in an architecture folder when it depends on that architecture's
-state or dataflow. Shared implementations are imported and composed rather than
-copied. Backend-specific files distinguish implementations of the same region.
-
-Portable model reading belongs to this engine. The numerical `shifter-quant`
-library operates on quantized tensors and device buffers independently of the
-model container. The engine calls its C ABI for parameterized projections and
-compiles its CUDA source headers into the existing native launch targets for
-packed projections and fused kernels. Recipes select the arithmetic and
-implementation and own the CUDA stream, workspace, and graph lifecycle.
-
-## Shifter GGUF checkpoints
-
-Shifter reads typed tensor blocks and numerical companions directly from the
-GGUF directory. Mapped profiles also describe logical projections and routed
-expert banks. Weight packing, channel scales, signed Hadamard transforms, and
-SHI clipping factors travel with the model. CUDA derives its device layout
-during preparation.
-
-SQ2 and SHI2 keep their compact weight storage. SQ8 retains per-channel INT8
-weights with signed H512 rotation. MTP uses the bundled NextN tensors.
-
-## Serving
-
-```sh
-shifter-runtime serve -m model.gguf --context-size 8192 --parallel 1
-```
-
-A YAML profile can also select the recipe and preparation cache:
-
-```yaml
-model: /models/model.gguf
-recipe: auto
-prepared_cache: true
-cache_dir: /models/prepared-cache
-context_size: 8192
-cuda_graphs: true
-scheduling:
-  max_sequences: 1
-  prefill_chunk_size: 4096
-speculative:
-  method: none
-```
-
-```sh
-shifter profile profile.yaml
-shifter-runtime serve --profile profile.yaml
-```
-
-The HTTP server provides `/health`, `/v1/models`, `/v1/completions` and
-`/v1/chat/completions`. Embedded tokenizers and chat templates are used from the
-model artifact. Native preparation caches contain backend layouts, rather than
-refitted numerical weights.
-
-`-m` / `--model` selects the GGUF and `-np` / `--parallel` selects a positive
-number of concurrent request slots. The positional model and `--max-sequences`
-forms remain aliases. Pass `--prepared-cache` to save and reuse weights across
-launches. Use `--cache-dir` to choose the location for that cache. In profile
-mode, select the model, cache, scheduling, and
-generation settings in YAML. CLI server flags such as `--port` still apply.
-
-To replay the two-slot native serving smoke, use an MTP-capable Qwen GGUF and
-the installed CUDA engine. The test also uses the OpenAI Python client:
-
-```sh
-SHIFTER_TEST_SERVING_MODEL=/models/model.gguf \
-SHIFTER_TEST_SERVING_CACHE=/models/prepared-cache \
-python -m pytest -q tests/test_serving_gpu.py
-```
-
-MTP uses the same runtime admission and acceptance interfaces. Native CUDA
-preparation supports depths 1–5 and up to eight simultaneous sequences, with
-batched proposals, verification and transactional commits. Ordinary decode also
-shares one native forward across ready sequences. CUDA graphs and
-artifact-provided optimized proposal heads are supported.
-Target acceptance uses the shared Shifter sampling interface.
-
-For profiles that need less GPU scratch, set `scheduling.max_output_rows` to the
-largest number of logit rows requested in one forward. An eight-sequence MTP3
-profile requires at least 32 rows. The default is 256.
-
-Default CUDA sampling keeps logits on the GPU for greedy, unrestricted,
-and filtered sampling, including top-k, top-p, min-p and repetition penalties.
-Seeded streams are reproducible within a sampling implementation.
-
-## Numerical operations
-
-We use Quant's CUDA source SDK for the projection kernels shared across recipes.
-Quant's standalone device-pointer API supports caller streams and bounded
-workspace. Our reference tests check SQ/SHI arithmetic and CUDA graph replay.
-Parameterized numerical operations do not imply that every model artifact or
-execution profile is qualified by the bundled architecture recipes.
-See [numerical library binding](docs/numerical-library-binding.md) for preparation,
-phase ownership and current model-binding constraints.
-
-## Examples
-
-Run from this repository after installation:
-
-```sh
-python examples/generate.py /models/model.gguf --max-tokens 64
-python examples/generate.py /models/model.gguf --mtp 3 --max-tokens 64
-python examples/benchmark.py /models/model.gguf --lengths 1 4 8 17 128 512 2048 8192
-python examples/benchmark_concurrency.py /models/model.gguf --concurrency 1 2 4 8 --mtp 3
-```
-
-The benchmark loads the model once, uses fresh sequence state for every
-measurement and reports input-forward tokens/s. Generation reports output
-tokens per total request second, including prefill. These timing scopes are
-different and should not be compared as decode-only measurements.
-
-The concurrency example prepares the model once and submits independent requests
-through the production scheduler. It reports aggregate output tokens/s for each
-complete wave, including prefill and the request drain; this differs from a
-fully saturated decode-only interval. Increase `scheduling.max_sequences` in a
-serving profile to admit concurrent requests, subject to available memory.
-
-## Tests
-
-```sh
+python examples/generate.py ./model.gguf --mtp 3 --max-tokens 64
+python examples/benchmark.py ./model.gguf --lengths 1 4 8 17 128 512 2048 8192
+python examples/benchmark_concurrency.py ./model.gguf --concurrency 1 2 4 8 --mtp 3
 python -m pytest tests
 ```
 
-Framework and protocol tests run independently of model files. CUDA adapter tests
-use a CUDA-enabled `shifter-quant` installation. Some GPU reference tests use CUDA-enabled PyTorch.
-For native probes compiled from a source checkout, set `CUDA_HOME` to the matching
-toolkit and `SHIFTER_NATIVE_BUILD_DIR` to the CMake build directory so the probes
-can use its generated capability header. The MoE probe compiles for the actual
-device capability and retains an architecture-specific target when the installed
-backend uses one.
+The forward benchmark reports input tokens per second. Generation includes
+prefill, and the concurrency benchmark includes the time from starting a
+batch of requests until the last request finishes. Compare results only
+when the timing boundaries match.
+
+The [two-slot CUDA serving test](tests/test_serving_gpu.py) requires the
+OpenAI Python client. Set `SHIFTER_TEST_SERVING_MODEL` to a dense Qwen3.5
+architecture MTP GGUF or `SHIFTER_TEST_SERVING_MOE_MODEL` to its MoE
+counterpart. For cross-vendor release checks, see
+[wheel qualification](../../CONTRIBUTING.md#qualification-runners).
 
 ## License and attribution
 
-Apache-2.0. The native mathematical execution and fused kernels are derived from
-[NInfer](https://github.com/Neroued/ninfer). Original notices and bundled
-third-party licenses are retained under `third_party/attribution`; see `NOTICE`.
-
-## SHI projection execution
-
-The default `shi_execution: artifact` preserves the activation profile stored in
-an SHI artifact, including its static clipping factors. The optional
-`shi_execution: three-product-dynamic` selects the three-product dynamic
-activation approximation for SHI4 G8 dense gate/up and down projections. It is a
-numerical-policy change, not an invisible kernel substitution. Prepared derived
-weight-sum planes belong to the loaded model and appear in memory statistics;
-they do not replace or refit stored base codes or channel scales. Tiny-token
-execution retains the BF16 activation route.
-
-The three-product specialization currently requires the Qwen3.5 Dense
-5120/17408 projection geometry and SM120a. Other shapes must use a compatible
-implementation; unsupported profiles are rejected during preparation.
-
-## MoE expert schedule
-
-Native CUDA automatically reuses packed expert weights for eligible short MoE
-batches of 3–8 execution columns. To prefer the per-token expert schedule on
-a deployment, set this binding in its serving profile:
-
-```yaml
-kernel_bindings:
-  moe_experts: shifter/kernels/cuda/moe-expert-per-token-v1
-```
-
-Omit this binding for automatic selection. Both schedules use the same
-checkpoint arithmetic.
-
-## INT8 KV cache
-
-The Qwen3.5 dense/MoE native CUDA recipes accept this explicit cache profile:
-
-```yaml
-kv_cache:
-  dtype: int8
-  rotation: qkv
-```
-
-Each complete attention-head K/V vector has one FP16 scale. Fixed normalized
-Hadamard transforms prepare Q/K/V; attention restores output coordinates before
-its consumer. No sub-head scale groups are used. QK uses native INT8 products
-with INT32 accumulation; softmax is FP32 and PV uses FP16 inputs with FP32
-accumulation. This profile changes cache/attention numerics relative to BF16 or
-FP8 and must be selected explicitly. It does not change model weight codecs.
+Shifter Runtime is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE)
+for contributions from NInfer, vLLM, and Radiance, and the
+[third-party notices](../../THIRD_PARTY_NOTICES) for licenses and attributions.

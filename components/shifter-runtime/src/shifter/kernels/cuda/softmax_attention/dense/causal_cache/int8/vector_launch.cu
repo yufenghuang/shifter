@@ -38,6 +38,10 @@ template <class G, class Input, bool Writable>
 void grouped_instance(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache,
                       Input input, CausalKvPartition partition, CausalPartialView partial,
                       bool protect_query, cudaStream_t stream) {
+    if constexpr (std::is_same_v<Input, CausalTreeInput>) {
+        if (p.width != 1) throw std::logic_error("a draft tree takes one query a row");
+        return grouped<G, 1>(p, cache, input, partition, partial, protect_query, stream);
+    } else
     switch (p.width) {
 #define SHIFTER_NATIVE_INT8_GROUPED(T)                                                                     \
     case T:                                                                                        \
@@ -194,15 +198,19 @@ void int8_vector_kv_append_attention(const Tensor& q, const Tensor& k, const Ten
 void int8_vector_kv_verify_cached(const Tensor& q, const Tensor& positions, float scale,
                                   const ConstPagedKVLayerView& cache,
                                   CausalAttentionExecutionEnvelope envelope, MemoryArena& workspace,
-                                  Tensor& out, CudaExecutionView execution) {
+                                  Tensor& out, CudaExecutionView execution, const WindowTreeRows* tree) {
     // All queries share one sequence. Put independent width-one reductions in
     // the grid's batch dimension so each uses its own position and split count.
     auto plan = select_int8_kv_causal_plan(q.ne[1], 1, 1, envelope, execution.multiprocessor_count());
     plan.batch = q.ne[2];
     auto shape = q.view({q.ne[0], q.ne[1], 1, plan.batch});
     auto output = out.view({out.ne[0], out.ne[1], 1, plan.batch});
-    execute_grouped(shape, positions, scale, single_row_paged_kv_batch_view(cache),
-                    nullptr, nullptr, CausalCachedInput{}, plan, workspace, output, execution.stream());
+    const auto run = [&](auto input) {
+        execute_grouped(shape, positions, scale, single_row_paged_kv_batch_view(cache),
+                        nullptr, nullptr, input, plan, workspace, output, execution.stream());
+    };
+    if (tree) run(CausalTreeInput{tree});
+    else run(CausalCachedInput{});
 }
 
 void int8_vector_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,

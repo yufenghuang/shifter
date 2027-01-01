@@ -1,24 +1,24 @@
-from dataclasses import replace
+import contextlib
+import re
 from io import StringIO
-from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
-from shifter.runtime.scheduler import ServingSnapshot
 from shifter.configuration import Profile
 import shifter
 from shifter.recipes.shifter.cuda import ShifterCudaRecipe
 from shifter.installation import native_components
 from shifter.weights import inspection
-from shifter.server.console import Console
-from shifter.server.launch import _report_serving_settings
-from shifter.server.live import live_status, status_line
+from shifter.server.console import Console, console_logging
+from shifter.server.launch import _log_serving_settings
 from shifter import startup as startup_module
-from shifter.startup import Startup, startup_byte_progress, startup_progress
+from shifter.startup import Startup, startup_byte_progress, startup_cached, startup_progress, startup_reused
 
 
 class Terminal(StringIO):
+    encoding = "utf-8"
+
     def isatty(self):
         return True
 
@@ -26,55 +26,60 @@ class Terminal(StringIO):
 @pytest.mark.parametrize("stream", [StringIO, Terminal])
 def test_startup_progress_and_failure(stream, monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
     output = stream()
     startup = Startup(Console(output), 4)
     with startup.step("Resolve model"):
         startup.update("Local artifact")
     with pytest.raises(ValueError):
         with startup.step("Prepare and load"):
-            startup_progress("Preparing weights", name="Build prepared cache")
+            startup_progress("Preparing weights")
             startup_progress("Preparing tensors", 560, 787)
             startup_byte_progress("Writing canonical weights")(8000, None)
             raise ValueError("disk full")
     text = output.getvalue()
-    assert "1/4  Resolve model  Done" in text
+    assert re.search(r"\[1/4\] Resolve model +(done|✓) +\d+ ms", text)
     assert "560 / 787 tensors" in text
-    assert "8.0 KB" in text
-    assert "2/4  Build prepared cache  Failed" in text
+    assert "7.8 KiB" in text
+    assert re.search(r"\[2/4\] Prepare and load +FAILED", text)
     if stream is Terminal:
         assert "\r" in text
         saved = [line.rsplit("\r", 1)[-1] for line in text.split("\n")]
         assert any("560 / 787 tensors" in line for line in saved)
-        assert any("8.0 KB" in line for line in saved)
+        assert any("7.8 KiB" in line for line in saved)
         assert text.count("\n") == 4
     else:
-        assert "2/4  Build prepared cache  Preparing tensors" in text
+        assert "[2/4] Prepare and load  Preparing tensors   71%" in text
         assert text.count("\n") > 2 and "\r" not in text
     assert "\x1b" not in text
 
 
 def test_terminal_progress_shows_elapsed_rate_and_eta_for_a_resumed_download(monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
     now = [10.0]
     monkeypatch.setattr(startup_module, "monotonic", lambda: now[0])
     output = Terminal()
     console = Console(output)
-    with Startup(console, 1).step("Download GGUF"):
-        report = startup_byte_progress("Downloading")
-        report(2000, 8000)
+    startup = Startup(console, 1)
+    with startup.step("Resolve model"):
+        startup.about("Example · SQ4")
+        report = startup_byte_progress("Downloading the model", row="Model")
+        report(2048, 8192)
         assert "ETA" not in output.getvalue()
         now[0] += 2
-        report(4000, 8000)
+        report(4096, 8192)
         console.line("WARNING: retrying connection")
     text = output.getvalue()
-    assert "4.0 / 8.0 KB | elapsed 0:02 | ETA 0:04 | 1.0 KB/s" in text
+    assert "      Model     ██████████░░░░░░░░░░  4.0 / 8.0 KiB  1.0 KiB/s  ETA 4s" in text
+    assert text.startswith("[1/1] Resolve model") and "\r[1/1] Resolve model\n      Example · SQ4\n\n      Model " in text
     assert "WARNING: retrying connection\n" in text
-    assert text.count("\n") == 3
-    assert text.endswith("1/1  Download GGUF  Done (2.0 s)\n")
+    assert text.endswith("[1/1] Resolve model              ✓     2.0 s\n")
 
 
 def test_completed_progress_remains_visible_after_next_activity(monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
     now = [10.0]
     monkeypatch.setattr(startup_module, "monotonic", lambda: now[0])
     output = Terminal()
@@ -88,17 +93,18 @@ def test_completed_progress_remains_visible_after_next_activity(monkeypatch):
         now[0] += 3
         startup_progress("Initializing GPU runtime")
     saved = [line.rsplit("\r", 1)[-1] for line in output.getvalue().split("\n")]
-    assert any("100%" in line and "100 / 100 tensors" in line and "elapsed 0:02" in line
+    assert any("█" * 20 in line and "100 / 100 tensors" in line
                for line in saved)
-    assert saved[-2] == "2/2  Prepare and load  Done (5.0 s)"
+    assert saved[-2] == "[2/2] Prepare and load           ✓     5.0 s"
     assert startup.step_seconds["Prepare and load"] == 5
     assert startup.elapsed == 6
 
 
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("stream", [StringIO, Terminal])
-def test_preparation_shows_cache_tip_once_after_gpu_details(cached, stream, monkeypatch):
+def test_preparation_shows_cache_tip_once(cached, stream, monkeypatch):
     monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
     output = stream()
     console = Console(output)
 
@@ -107,8 +113,7 @@ def test_preparation_shows_cache_tip_once_after_gpu_details(cached, stream, monk
         lines = [line.rsplit("\r", 1)[-1] for line in output.getvalue().split("\n")]
         assert output.getvalue().count("--prepared-cache") == (0 if cached else 1)
         if not cached and stream is Terminal:
-            assert "GPU 0 NVIDIA RTX A6000" in lines[-3]
-            assert "--prepared-cache" in lines[-2]
+            assert "--prepared-cache" in "".join(lines[-4:-1])
             assert "50 / 100 tensors" in lines[-1]
         startup_progress("Preparing tensors", 100, 100)
         startup_byte_progress("Loading model weights")(8000, 8000)
@@ -121,50 +126,14 @@ def test_preparation_shows_cache_tip_once_after_gpu_details(cached, stream, monk
     }), raising=False)
     monkeypatch.setattr(inspection, "reader_for", open_checkpoint)
     plan = SimpleNamespace(configuration={"device": 0, "artifact": "checkpoint.gguf"})
-    with pytest.raises(ValueError, match="stop after checking preparation output"):
+    with pytest.raises(ValueError, match="stop after checking preparation output"), console_logging(console, "info"):
         with Startup(console, 1).step("Prepare and load"):
             ShifterCudaRecipe()._prepare(plan, None, persistent=cached)
     assert output.getvalue().count("--prepared-cache") == (0 if cached else 1)
 
 
-def test_live_window_keeps_finished_work_and_excludes_idle_and_reused_tokens():
-    idle = ServingSnapshot(at=10, submitted=0, prefill=0, reused=0, decode=0,
-                           prefill_seconds=0, prefill_in_flight=False,
-                           proposed=0, accepted=0, running=0, waiting=0, slots=4)
-    done = replace(idle, at=12, submitted=1, prefill=4096, reused=1024,
-                   prefill_seconds=1.6, decode=200, proposed=100, accepted=95)
-    assert status_line(idle, done) == (
-        "Prefill 2,560 tok/s | Decode 100 tok/s | Running 0 | Waiting 0 | Slots 0/4"
-        " | Cached 1,024 tok | MTP accepted 95%"
-    )
-    two_batches = replace(done, prefill=8192, prefill_seconds=3.2)
-    assert status_line(idle, two_batches) == status_line(idle, done)
-    assert status_line(done, replace(done, at=14)) is None
-    busy = replace(done, at=14, running=2, waiting=1)
-    assert status_line(done, busy) == (
-        "Prefill 0 tok/s | Decode 0 tok/s | Running 2 | Waiting 1 | Slots 2/4"
-    )
-    assert status_line(done, replace(busy, prefill_in_flight=True)) == (
-        "Prefill — tok/s | Decode 0 tok/s | Running 2 | Waiting 1 | Slots 2/4"
-    )
-
-
-def test_live_peaks_skip_short_windows_and_brief_prefill():
-    idle = ServingSnapshot(at=0, submitted=0, prefill=0, reused=0, decode=0,
-                           prefill_seconds=0, prefill_in_flight=False,
-                           proposed=0, accepted=0, running=0, waiting=0, slots=1)
-    peaks = {}
-    brief = replace(idle, at=2, prefill=512, prefill_seconds=.1)
-    assert "Peak" not in status_line(idle, brief, peaks=peaks)
-    sustained = replace(brief, at=4, prefill=4608, prefill_seconds=1.7, decode=200)
-    assert "Peak prefill 2,560 tok/s | Peak decode 100 tok/s" in status_line(brief, sustained, peaks=peaks)
-    partial = replace(sustained, at=4.25, decode=250)
-    assert "Decode 200 tok/s" in status_line(sustained, partial, peaks=peaks)
-    assert peaks["decode"] == 100
-
-
-def test_startup_reports_effective_settings_and_warns_on_deviations(caplog):
-    output = StringIO()
+def test_the_debug_log_has_the_effective_settings_and_deviations_warn(caplog):
+    caplog.set_level("DEBUG")
     profile = Profile(model="checkpoint.gguf", scheduling={"max_batch_tokens": 4096})
     plan = SimpleNamespace(configuration={"kv_dtype": "int8", "mtp_depth": 3, "context_size": 8192,
                                           "cuda_graphs": True, "gguf_mtp_proposal_format": "SQ4-G8A1S1",
@@ -178,38 +147,58 @@ def test_startup_reports_effective_settings_and_warns_on_deviations(caplog):
     ))
     deployment = SimpleNamespace(id="public-model", physical_model="checkpoint", execution=execution,
                                  context_size=8192, defaults={"temperature": .6, "stop": ["private"]}, locks=())
-    _report_serving_settings(Console(output), profile, plan, deployment, scheduler)
-    assert "KV BF16 | MTP2 (SQ4-G8A1S1; GGUF) | CUDA graphs off" in output.getvalue()
-    assert "Prefill chunks auto (2,048 alone, 512 with decode ready)" in output.getvalue()
-    assert "temperature=0.6" in output.getvalue()
-    assert "private" not in output.getvalue()
-    assert {record.args[1] for record in caplog.records} == {
+    _log_serving_settings(profile, plan, deployment, scheduler)
+    assert "KV BF16 | MTP2 (SQ4-G8A1S1; GGUF) | CUDA graphs off" in caplog.text
+    assert "Prefill chunks auto (2,048 alone, 512 with decode ready)" in caplog.text
+    assert "temperature=0.6" in caplog.text
+    assert "private" not in caplog.text
+    assert {record.args[1] for record in caplog.records if record.levelname == "WARNING"} == {
         "batch token budget", "KV cache dtype", "MTP depth", "CUDA graphs",
     }
+    plan.configuration["dflash2"] = {"draft_model": "drafter.gguf", "depth": 5}      # the CUDA recipe's record of a block drafter
+    caplog.clear()
+    _log_serving_settings(profile, plan, deployment, scheduler)
+    assert "DFlash2 (up to 5 draft tokens)" in caplog.text and "MTP2" not in caplog.text
 
 
-@pytest.mark.parametrize("stream", [StringIO, Terminal])
-def test_live_status_appends_lines_and_keeps_them_when_idle(stream):
-    idle = ServingSnapshot(at=10, submitted=0, prefill=0, reused=0, decode=0,
-                           prefill_seconds=0, prefill_in_flight=False,
-                           proposed=0, accepted=0, running=0, waiting=0, slots=4)
-    busy = replace(idle, at=12, submitted=1, prefill=4000, prefill_seconds=1, running=1)
-    done = replace(busy, at=14, decode=100, running=0)
-    quiet = replace(done, at=16)
-    snapshots = iter((idle, busy, done, quiet))
-    observed_idle = Event()
+def test_an_attempt_that_did_not_fit_leaves_its_step_open():
+    output = StringIO()
+    startup = Startup(Console(output), 4)
+    for attempt in range(3):
+        with contextlib.suppress(MemoryError), startup.step("Resolve model"):
+            startup.update("reading")
+        with contextlib.suppress(MemoryError), startup.step("Prepare and load", holds=MemoryError):
+            if attempt < 2:
+                raise MemoryError
+    with startup.step("Initialize runtime"):
+        pass
+    text = output.getvalue()
+    assert text.count("done") == 3 and "FAILED" not in text
+    assert [line[:5] for line in text.splitlines() if "done" in line] == ["[1/4]", "[2/4]", "[3/4]"]
+    with contextlib.suppress(MemoryError), startup.step("Start API server", holds=MemoryError):
+        raise MemoryError
+    startup.failed()
+    assert output.getvalue().splitlines()[-1].startswith("[4/4] Start API server") and "FAILED" in output.getvalue()
 
-    def snapshot():
-        sample = next(snapshots, quiet)
-        if sample is quiet:
-            observed_idle.set()
-        return sample
 
-    output = stream()
-    with live_status(Console(output), snapshot, interval=.01):
-        assert observed_idle.wait(2)
-    assert output.getvalue() == (
-        "Prefill 4,000 tok/s | Decode 0 tok/s | Running 1 | Waiting 0 | Slots 1/4 | Peak prefill 4,000 tok/s\n"
-        "Prefill 0 tok/s | Decode 50 tok/s | Running 0 | Waiting 0 | Slots 0/4"
-        " | Peak prefill 4,000 tok/s | Peak decode 50 tok/s\n"
-    )
+def test_a_download_of_unknown_size_and_cached_files(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setenv("NO_COLOR", "1")
+    now = [10.0]
+    monkeypatch.setattr(startup_module, "monotonic", lambda: now[0])
+    output = Terminal()
+    startup = Startup(Console(output), 4)
+    with startup.step("Resolve model"):
+        startup_cached("model")
+        report = startup_byte_progress("Downloading the drafter", row="Drafter")
+        report(0, None)
+        now[0] += 3
+        report(3 << 20, None)
+    text = output.getvalue()
+    assert "      Drafter   3.0 MiB  1.0 MiB/s  elapsed 0:03" in text and "ETA" not in text and "Model cached" in text
+    with startup.step("Prepare and load weights"):
+        startup_reused("Prepared weights reused")
+    with startup.step("Again"):
+        startup_cached("model")
+        startup_cached("drafter")
+    assert "[2/4] Prepare and load weights   ✓  Prepared weights reused" in output.getvalue() and "✓  Model and drafter cached" in output.getvalue()

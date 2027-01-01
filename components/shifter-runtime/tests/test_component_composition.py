@@ -11,7 +11,7 @@ import sys
 from shifter.recipes.resolution import builtin_recipes
 items = builtin_recipes()
 assert {x.architecture for x in items} == {'qwen3_5', 'qwen3_5_moe', 'qwen4_moe'}
-assert all(x.runtime_type == 'cuda' for x in items)
+assert {x.runtime_type for x in items if x.architecture != 'qwen4_moe'} == {'cuda'}
 assert not any(x.startswith('shifter.recipes.shifter.') for x in sys.modules)
 assert 'torch' not in sys.modules
 assert 'shifter._cuda' not in sys.modules

@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "shifter-runtime"
-version = "0.2.0"
+version = "0.3.0"
 description = "Recipe-first local inference engine"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,7 +13,8 @@ dependencies = [
   "pydantic>=2.11,<3",
   "PyYAML>=6,<7",
   "huggingface-hub>=1.1,<3",
-  "shifter-quant>=0.2.0",
+  "pillow>=10.3,<13",
+  "shifter-quant>=0.3.0",
 ]
 
 [project.optional-dependencies]
@@ -25,6 +26,7 @@ cuda = [
   "nvidia-cublas>=13,<14; sys_platform == 'linux'",
 ]
 qwen4 = ["tiktoken>=0.9,<1"]
+vision = []        # Pillow comes with every install; the name stays for older commands
 test = ["pytest>=8,<10", "jinja2>=3.1.6,<4"]
 
 [project.scripts]
@@ -33,7 +35,7 @@ shifter-runtime = "shifter.cli:runtime_main"
 [tool.scikit-build]
 cmake.version = ">=3.28"
 wheel.packages = ["src/shifter"]
-wheel.license-files = ["LICENSE", "NOTICE", "third_party/**/LICENSE*", "third_party/**/NOTICE*", "third_party/**/UNICODE-LICENSE", "third_party/attribution/*LICENSE"]
+wheel.license-files = ["LICENSE", "NOTICE", "third_party/**/LICENSE*", "third_party/**/NOTICE*", "third_party/**/UNICODE-LICENSE", "third_party/attribution/*LICENSE", "third_party/attribution/*NOTICE"]
 build-dir = "build/{wheel_tag}"
 build.targets = ["shifter_package"]
 sdist.include = [

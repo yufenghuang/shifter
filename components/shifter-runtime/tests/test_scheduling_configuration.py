@@ -89,9 +89,13 @@ def test_adaptive_depth_settings_are_recipe_declared():
     from shifter.recipes.types.cuda.configuration import native_speculation_settings
 
     profile = {"speculative": {"method": "mtp", "adaptive_depth": False, "depth_costs_ms": [0.4, 4, 5, 5.5, 6]}}
-    assert native_speculation_settings(profile, supports_adaptive_depth=True)["adaptive_depth"] is False
+    assert native_speculation_settings(profile, adaptive_widths=4)["adaptive_depth"] is False
     with pytest.raises(ValueError, match="unsupported"):
         native_speculation_settings(profile)
     for costs in ([1, 2, 3], [0.4, 4, 5, 5.5, -6], "0.4,4,5,5.5,6"):
         with pytest.raises(ValueError, match="depth_costs_ms"):
-            native_speculation_settings({"speculative": {"depth_costs_ms": costs}}, supports_adaptive_depth=True)
+            native_speculation_settings({"speculative": {"depth_costs_ms": costs}}, adaptive_widths=4)
+    # Another recipe prices as many widths as it declares.
+    assert native_speculation_settings({"speculative": {"depth_costs_ms": [1, 2, 3]}}, adaptive_widths=2)
+    with pytest.raises(ValueError, match="rounds of 1 to 2 rows"):
+        native_speculation_settings(profile, adaptive_widths=2)

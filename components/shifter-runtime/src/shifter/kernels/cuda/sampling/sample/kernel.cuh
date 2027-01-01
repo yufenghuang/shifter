@@ -77,18 +77,7 @@ __launch_bounds__(S::kSamplerBlock) __global__
     }
 
     if (tid != 0) { return; }
-    const int support = n_support;
-    const float u     = sampling_uniform(cfg.seed, logical_positions[row], purpose, 0u);
-    float acc         = 0.0f;
-    int picked        = cand_idx[support - 1];
-    for (int j = 0; j < support; ++j) {
-        acc += prob[j]; // prob is normalized: goal == u
-        if (u < acc) {
-            picked = cand_idx[j];
-            break;
-        }
-    }
-    out[row] = picked;
+    out[row] = sampling_draw_token(cand_idx, prob, n_support, cfg.seed, logical_positions[row], purpose);
 }
 
 template <class S, bool WarpTiles = false>
@@ -311,18 +300,7 @@ __launch_bounds__(S::kSamplerGroupBlock) __global__
 
     sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap);
     if (tid == 0) {
-        const int support = n_support;
-        const float u     = sampling_uniform(cfg.seed, logical_positions[col], purpose, 0u);
-        float acc         = 0.0f;
-        int picked        = cand_idx[support - 1];
-        for (int j = 0; j < support; ++j) {
-            acc += prob[j];
-            if (u < acc) {
-                picked = cand_idx[j];
-                break;
-            }
-        }
-        out[col] = picked;
+        out[col] = sampling_draw_token(cand_idx, prob, n_support, cfg.seed, logical_positions[col], purpose);
         workspace.group_done[col] = 0;
     }
 }

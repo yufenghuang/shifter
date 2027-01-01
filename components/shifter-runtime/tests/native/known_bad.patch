@@ -1,0 +1,74 @@
+diff --git a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/batched.cpp b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/batched.cpp
+index 84d3e93..965dac4 100644
+--- a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/batched.cpp
++++ b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/batched.cpp
+@@ -300,7 +300,7 @@ void Program::Impl::attention_batch(const Tensor& x, const std::string& base, La
+     }
+     if (concurrent)
+         for (std::size_t r = 0; r < rows.size(); ++r) CUDA_CHECK(cudaStreamWaitEvent(main, row_events[r], 0));
+-    join_kv_persist();
++    if (!std::getenv("FAULT_KV_RACE")) join_kv_persist();
+     select(restore);
+     if (state_only) return;
+     if (state.attention_output) projection(attended, *state.attention_output, out);
+diff --git a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/forward.cpp b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/forward.cpp
+index ed79bba..35ffeb3 100644
+--- a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/forward.cpp
++++ b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/forward.cpp
+@@ -773,7 +773,7 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
+                 if (!replay->graph.executable.ready()) {
+                     if (ple_segments) {
+                         // Submit the first layers while the driver prepares the rest of the replay.
+-                        join_kv_persist();
++                        if (!std::getenv("FAULT_KV_RACE")) join_kv_persist();
+                         std::optional<DecodeGraphCapture> capture;
+                         capture.emplace(context.stream());
+                         const auto split = [&](int layer) {
+@@ -785,7 +785,7 @@ std::vector<float> Program::Impl::execute(std::span<const int> ids, int start, s
+                         replay->graph.definition = capture->finish();
+                         for (auto* segment : {&replay->prefix_graph, &replay->engram_graph, &replay->graph}) {
+                             // A stage that ends at the PLE layer has no boundary behind it: that layer is the last graph.
+-                            if (segment == &replay->engram_graph && !segment->definition.ready()) continue;
++                            if (!std::getenv("FAULT_ENGRAM_BOUNDARY") && segment == &replay->engram_graph && !segment->definition.ready()) continue;
+                             segment->executable.instantiate(segment->definition);
+                             segment->executable.upload(context.stream());
+                         }
+diff --git a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/graphs.cpp b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/graphs.cpp
+index 567f91e..d43da23 100644
+--- a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/graphs.cpp
++++ b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/graphs.cpp
+@@ -3,7 +3,7 @@
+ namespace shifter_native::models::qwen4_moe {
+ 
+ void Program::Impl::launch_graph(GraphSegment& segment) {
+-    join_kv_persist();
++    if (!std::getenv("FAULT_KV_RACE")) join_kv_persist();
+     if (segment.copies_version != placement_version) {
+         segment.executable.update_copies(segment.definition, [&](const void* destination, const void* source) {
+             return weights.residency().staged_copy_bytes(destination, source);
+diff --git a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/mtp.cpp b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/mtp.cpp
+index 8f85166..5e30e64 100644
+--- a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/mtp.cpp
++++ b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/execution/mtp.cpp
+@@ -22,7 +22,7 @@ Tensor Program::Impl::mtp_block(const Tensor& embedding, const Tensor& prior, co
+     const std::string base="mtp.layers.0.";
+     auto x=mix(streams,base+"attn_hyper_connection.",&update.gates);
+     attention(x,base+"self_attn.",draft_layer,pos,start,stationary_shape,update.value,kv_only);
+-    join_kv_persist();      // the next draft reads what this prompt left in RAM
++    if (!std::getenv("FAULT_KV_RACE")) join_kv_persist();      // the next draft reads what this prompt left in RAM
+     if (kv_only) return {};
+     update.pending=true;
+     x=mix(streams,base+"mlp_hyper_connection.",&update.gates,&update);
+diff --git a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/program_impl.h b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/program_impl.h
+index 6291f0b..e9d8d28 100644
+--- a/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/program_impl.h
++++ b/components/shifter-runtime/src/shifter/recipes/shifter/qwen4_moe/native/program_impl.h
+@@ -448,7 +448,7 @@ struct Program::Impl {
+     // Captures, instantiates and uploads a graph; when the device has no memory left for it, the
+     // expert tier gives some back (release_graph_memory) and the failed step runs once more.
+     void prepare_graph(GraphSegment& segment, const std::function<void()>& body) {
+-        join_kv_persist();      // a recording can neither wait for that copy nor read its pages before it
++        if (!std::getenv("FAULT_KV_RACE")) join_kv_persist();      // a recording can neither wait for that copy nor read its pages before it
+         const auto before = graph_captured_bytes();
+         segment.prepare(exec(), body, nullptr, [this] { return release_graph_memory(); });
+         largest_graph = std::max(largest_graph, graph_captured_bytes() - before);

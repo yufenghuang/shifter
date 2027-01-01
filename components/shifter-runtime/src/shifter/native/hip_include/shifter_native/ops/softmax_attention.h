@@ -1,0 +1,196 @@
+#include "hip/hip_runtime.h"
+#pragma once
+
+#include "shifter/native/include/shifter_native/ops/attention_geometry.h"
+
+#include "shifter/recipes/types/hip/native/core/arena.h"
+#include "shifter/recipes/types/hip/native/core/device.h"
+#include "shifter/recipes/types/hip/native/core/paged_kv_cache.h"
+#include "shifter/recipes/types/hip/native/core/tensor.h"
+
+
+#include <cstddef>
+#include <cstdint>
+
+namespace shifter_native::ops {
+
+inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys = 262144;
+
+struct CausalAttentionExecutionEnvelope {
+    std::uint32_t min_visible_keys = 0;
+    std::uint32_t max_visible_keys = 0;
+    bool protect_int8_query = false; // Grouped rotated INT8 attention only.
+};
+
+struct ContextAttentionExecutionEnvelope {
+    std::uint32_t min_context = 0;
+    std::uint32_t max_context = 0;
+};
+
+/**
+ * Scaled dot-product attention over each entry's visible key set J:
+ *   kvh = floor(h / (Hq/Hkv)); score[j] = scale * dot(q[:,h,i], K[:,kvh,j]);
+ *   out[:,h,i] = BF16(sum_j softmax(score)[j] * V[:,kvh,j]).
+ *
+ * Inputs are interpreted in their represented dtype. BFloat16 caches store BF16 K and
+ * FP16_RNE(BF16 input) V. Quantized rows follow kv_cache_append's persistent representation.
+ * INT8-G64 keys represent R*K, R=H256/16; their logits use R*q and decoded keys. The
+ * int8-hadamard vector profile stores R*K and R*V with one FP16 scale per complete head and
+ * applies R^T after the complete value reduction; QK
+ * accumulates all 256 signed-INT8 products in INT32 before applying row scales once. Newly appended rows
+ * cross the persistent codec boundary before attention consumes them. Internal MMA operands,
+ * softmax probabilities and partial sums are not additional public tensor boundaries.
+ */
+
+/**
+ * Dense, non-causal single-segment attention.
+ *
+ * The registered profiles are D in {64,72}, Hq=Hkv=16, scale=1/sqrt(D). q/k/v are BF16 [D,16,T]
+ * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
+ * BF16 [D,16,T], with T>0. Every query attends all T keys. q/k/v/out are mutually non-overlapping,
+ * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
+ * effect. The single segment needs no transient workspace.
+ */
+void softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                       AttentionHeadGeometry geometry, float scale, MemoryArena& workspace,
+                       Tensor& out, CudaExecutionView execution);
+
+/**
+ * Packed block-diagonal dense attention for the same D64/D72, H16 profiles.
+ *
+ * cu_seqlens is contiguous device I32 [S+1], starts at 0, ends at T, and is strictly increasing.
+ * Each range [cu_seqlens[s],cu_seqlens[s+1]) is an independent non-causal segment; no score crosses
+ * a segment boundary. q/k/v/out have the dtype, layout, alias, numerical, mutation, and state
+ * contract of softmax_attention. Opaque tile descriptors are allocated from workspace for the
+ * duration of the call; a single segment consumes no capacity.
+ */
+void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              AttentionHeadGeometry geometry, float scale, const Tensor& cu_seqlens,
+                              MemoryArena& workspace, Tensor& out, CudaExecutionView execution);
+
+/**
+ * Equal-length form of packed_softmax_attention. T is divisible by segment_length and consecutive
+ * ranges [s*segment_length,(s+1)*segment_length) are the independent segments. Segment descriptors
+ * are derived directly, so this form needs no workspace or descriptor-setup launch.
+ */
+void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              AttentionHeadGeometry geometry, float scale,
+                              std::int32_t segment_length, Tensor& out,
+                              CudaExecutionView execution);
+
+/**
+ * Return caller-owned transient capacity for every legal (T,S) pair in the inclusive envelope.
+ * A pair is legal when 1 <= S <= T. An envelope with no legal pair throws; a legal single-segment
+ * envelope may return zero.
+ */
+[[nodiscard]] std::size_t packed_softmax_attention_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, std::int32_t min_tokens, std::int32_t max_tokens,
+    std::int32_t min_segments, std::int32_t max_segments);
+
+/**
+ * Append K/V for B independent rows and compute causal grouped-query attention.
+ *
+ * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with
+ * scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
+ * [D,Hkv,W,B], positions are contiguous device I32 [W,B], kv_table_rows is contiguous device I32
+ * [B], and the cache is BF16, INT8-G64 or int8-hadamard. valid_columns is
+ * either contiguous device I32 [B] or an empty Tensor meaning every row has W live columns. This
+ * dense/masked topology is chosen by the caller and never inferred by copying device metadata to
+ * the host. B=1 accepts every positive W in the current prompt/decode domain; B=2..8 accepts
+ * W=1..16.
+ *
+ * Let Vb be W for dense input or valid_columns[b] otherwise. For live column j<Vb with absolute
+ * position p=positions[j,b], query head h attends cache rows [0,p] through table row
+ * kv_table_rows[b]. The current k/v row is appended before it is observed, so the formula above
+ * uses J=[0,p]. Each masked row has a live prefix [0,Vb); its live positions are sequential and
+ * address populated histories. A nonempty row repeats its last live position through the inert
+ * tail; an empty row uses zero positions. Other tail values are safe dummies.
+ * Tail columns do not mutate cache and produce exact BF16 zero.
+ *
+ * Cache planes share packed page records selected by an I64 byte-offset table. Row and head
+ * strides describe fields inside one record. Attention consumes this cache directly.
+ * Caller-owned transient storage is bounded by the capacity query below; implementations that
+ * need no partial state return zero capacity.
+ *
+ * The caller guarantees that the maximum p+1 over live rows lies within envelope. The envelope is
+ * a host launch/workspace resource promise over that batch maximum, not a mask and not persistent
+ * state. A masked physical width may exceed max_visible_keys when its live prefix is shorter.
+ * With fixed tensor views, geometry and cache storage, calls with W<=16 remain CUDA Graph
+ * update-compatible across valid envelopes. Live row lengths determine the KV work partition within
+ * each capture. Inputs, output, addressed cache fields, the offset table, and live workspace
+ * suballocations are pairwise non-overlapping. The Op overwrites every addressed cache row but owns
+ * no cache allocation, frontier, request identity, or commit authority. `execution` supplies the
+ * stream and positive physical SM count used for launch and workspace planning; capacity queries
+ * must use the same count as execution.
+ */
+void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
+                              const Tensor& positions, const Tensor& valid_columns,
+                              const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
+                              float scale, PagedKVBatchLayerView cache,
+                              CausalAttentionExecutionEnvelope envelope, MemoryArena& workspace,
+                              Tensor& out, CudaExecutionView execution);
+
+/**
+ * Read-only single-sequence causal attention over an already populated cache.
+ *
+ * q/out are contiguous BF16 [256,24|16,T], positions is contiguous sequential device I32 [T],
+ * and cache geometry, visible rows, scale, numerical semantics, envelope, alias, and workspace
+ * rules are the same as causal_softmax_attention. The Op accepts no new K/V and leaves every cache
+ * byte unchanged; out is completely overwritten.
+ */
+void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
+                                     AttentionHeadGeometry geometry, float scale,
+                                     const ConstPagedKVLayerView& cache,
+                                     CausalAttentionExecutionEnvelope envelope,
+                                     MemoryArena& workspace, Tensor& out,
+                                     CudaExecutionView execution);
+
+/**
+ * Return transient capacity for every W in the inclusive interval at one exact batch size. The
+ * head geometry, cache dtype, execution envelope and device SM count are fixed
+ * implementation-profile inputs.
+ * Invalid profiles or intervals throw. The returned capacity may be zero.
+ */
+[[nodiscard]] std::size_t causal_softmax_attention_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, KvCacheStorage cache_storage,
+    CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t min_tokens,
+    std::int32_t max_tokens, std::int32_t multiprocessor_count);
+
+/**
+ * Non-causal grouped-query attention over persistent context plus one live query block.
+ *
+ * The registered profile is D=128, Hq=32, Hkv=8 (group 4), scale=1/sqrt(128), T=1..16, and
+ * B=1..8. q/out are contiguous BF16 [128,32,T,B], query_k/query_v are contiguous BF16
+ * [128,8,T,B], and context_lengths, valid_columns, and table_rows are contiguous device I32 [B].
+ * The read-only BFloat16 context stores BF16 K and FP16 V fields [128,64,8] within each
+ * packed page record. Its I64 [logical_pages,table_rows] table contains arena-relative byte
+ * offsets; table_rows selects a row of that table.
+ *
+ * For row b, let L=context_lengths[b] and V=valid_columns[b]. Every live query i<V attends the
+ * complete logical set consisting of context rows [0,L) followed by every temporary query K/V row
+ * [0,V). There is no causal triangle. Columns i>=V are inert and produce exact BF16 zero. The
+ * context and temporary query K/V remain separate physical segments; every input and cache byte is
+ * unchanged, and out is the only observable mutation and is completely overwritten.
+ *
+ * The caller guarantees envelope.min_context <= L <= envelope.max_context and materialized block
+ * table entries for every logical page intersecting [0,L). The envelope may affect finite launch
+ * selection and workspace capacity, never the admitted key set or numerical result. Inputs,
+ * context, output, and live workspace allocations are pairwise non-overlapping.
+ */
+void context_softmax_attention(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+                               const Tensor& context_lengths, const Tensor& valid_columns,
+                               const Tensor& table_rows, AttentionHeadGeometry geometry,
+                               float scale, const ConstPagedKVBatchLayerView& context,
+                               ContextAttentionExecutionEnvelope envelope, MemoryArena& workspace,
+                               Tensor& out, CudaExecutionView execution);
+
+/**
+ * Return transient capacity for every T in the inclusive optimized interval at the exact batch
+ * size. The execution envelope is fixed; invalid profiles or intervals throw.
+ * An envelope with max_context=0 requires no transient storage.
+ */
+[[nodiscard]] std::size_t context_softmax_attention_workspace_capacity_bytes(
+    AttentionHeadGeometry geometry, ContextAttentionExecutionEnvelope envelope,
+    std::int32_t min_tokens, std::int32_t max_tokens, std::int32_t batch_size);
+
+} // namespace shifter_native::ops

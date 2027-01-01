@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from shifter.recipes.types.memory.planner import (
@@ -54,6 +56,21 @@ def test_a_refused_preferred_plan_is_reported_as_a_preparation_limit():
     # The consumer refused every plan with resident experts.
     following = [plan for plan in plans if plan.placements[0].option.binding != "resident"]
     assert following[0].placements[0].reason is Reason.PREPARATION_CAPACITY
+
+
+def test_a_plan_without_room_to_be_prepared_is_not_offered():
+    needs = {"resident": 30, "host slots": 0, "file slots": 0}
+    declared = replace(DECLARATION, preparation=lambda bindings: needs[bindings["experts"]])
+
+    def experts(device):
+        return [plan.binding("experts") for plan in candidate_plans(declared, Limits(Bytes(device, 145), True, False))]
+
+    assert experts(139) == ["host slots"]
+    assert experts(140) == ["resident", "host slots"]
+    # The extra room only decides whether a plan is offered; its bytes and the floors stay the plan's own.
+    limits = Limits(Bytes(140, 145), True, False)
+    assert first(declared, limits).minimum == first(DECLARATION, limits).minimum
+    assert minimum_plan(declared, limits).minimum == minimum_plan(DECLARATION, limits).minimum
 
 
 def test_minimum_plan_is_the_device_floor():

@@ -102,14 +102,29 @@ __global__ void rotate_h512(const __nv_bfloat16* x,const __nv_bfloat16* signs,fl
     out[std::int64_t(blockIdx.y)*k+col]=v*0.04419417382415922f;
 }
 __global__ void rotate_h512_bf16(const __nv_bfloat16* x,const __nv_bfloat16* signs,__nv_bfloat16* out,int k) {
+    // Dependents start before this kernel's own wait: a projection behind the rotation loads its weights meanwhile, and waits for
+    // the end of this kernel, which comes after the end of the one before.
 #if SHQ_CUDA_ENABLE_PDL && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (!threadIdx.x) cudaTriggerProgrammaticLaunchCompletion();
+    cudaGridDependencySynchronize();
 #endif
     __shared__ float exchange[512];
     const int j=threadIdx.x,col=blockIdx.x*512+j;
     float v=__bfloat162float(x[std::int64_t(blockIdx.y)*k+col])*__bfloat162float(signs[col]);
     for(int stride=1;stride<32;stride*=2) {const float other=__shfl_xor_sync(0xffffffffu,v,stride);v=(j&stride)?other-v:v+other;}
-    for(int stride=32;stride<512;stride*=2) {exchange[j]=v;__syncthreads();const float other=exchange[j^stride];v=(j&stride)?other-v:v+other;__syncthreads();}
+    // The last four stages in one exchange: a thread repeats the additions its value goes through, in their order.
+    exchange[j]=v;
+    __syncthreads();
+    float a[16];
+    #pragma unroll
+    for(int i=0;i<16;++i)a[i]=exchange[i*32+(j&31)];
+    #pragma unroll
+    for(int step=0;step<4;++step) {
+        const bool minus=j&(32<<step);
+        #pragma unroll
+        for(int i=0;i<(8>>step);++i)a[i]=minus?a[2*i]-a[2*i+1]:a[2*i]+a[2*i+1];
+    }
+    v=a[0];
     out[std::int64_t(blockIdx.y)*k+col]=__float2bfloat16_rn(v*0.04419417382415922f);
 }
 __global__ void rotate_h512_warp_bf16(const __nv_bfloat16* x,const __nv_bfloat16* signs,__nv_bfloat16* out,int k,int tokens) {

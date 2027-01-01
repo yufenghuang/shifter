@@ -28,6 +28,8 @@ std::size_t pquant_capacity(QType type, int rows, int k, int first, int last, bo
 bool try_flat_h512_a8(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t);
 // Apply the weight's signed H512 transform into caller-owned BF16 storage.
 void rotate_pquant_bf16_input(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+// Whether pquant_linear finishes the rotation of Weight::half_rotated_input for this many tokens. The result has the same bits.
+bool takes_half_rotated_input(const Weight&, int tokens);
 void pquant_linear(const Tensor&, const Weight&, Tensor&, MemoryArena*, cudaStream_t, bool allow_a8=false, bool allow_a4=false);
 void pquant_add(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t, bool allow_a8=false, bool allow_a4=false);
 void pquant_swiglu(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t, bool allow_a8=false, bool allow_a4=false);

@@ -121,8 +121,8 @@ def test_qwen4_mtp_default_and_explicit_override(speculative, expected_depth):
     assert plan.configuration["mtp_depth"] == expected_depth
 
 
-@pytest.mark.parametrize("speculative", [{}, {"method": "mtp"}, {"method": "none"}])
-def test_qwen4_without_mtp_uses_ordinary_decode(speculative, caplog):
+@pytest.mark.parametrize("speculative", [{}, {"method": "auto"}, {"method": "none"}])
+def test_qwen4_without_mtp_uses_ordinary_decode(speculative):
     from shifter.recipes.shifter.qwen4_moe.cuda import Qwen4MoeRecipe
 
     artifact = Artifact(Path("model.gguf"), "qwen4_moe", False, {"default": None}, {
@@ -131,4 +131,29 @@ def test_qwen4_without_mtp_uses_ordinary_decode(speculative, caplog):
     })
     plan = Qwen4MoeRecipe().resolve(RecipeContext(artifact, {"speculative": speculative}, Path(".")))
     assert plan.configuration["mtp_depth"] == 0
-    assert ("no MTP draft block" in caplog.text) == (speculative.get("method") == "mtp")
+
+
+def test_qwen4_strict_partial_requires_a_bounded_profile_and_speculates_only_in_a_split():
+    from shifter.configuration import Profile
+    from shifter.recipes.shifter.qwen4_moe.cuda import Qwen4MoeRecipe
+
+    artifact = Artifact(Path("model.gguf"), "qwen4_moe", False, {"default": None}, {
+        "artifact_format": "qwen4exp-mapped-sq",
+        "config": {"max_position_embeddings": 262144, "mtp_draft_layers": 1},
+    })
+    profile = {
+        "scheduling": {"max_sequences": 1},
+        "speculative": {"method": "none"},
+        "memory": {"expert_ram_mib": 12800, "backing": {"experts": "ram"}},
+    }
+    profile = Profile.model_validate({"model": "model.gguf", **profile}).model_dump(exclude_unset=True)
+    recipe = Qwen4MoeRecipe()
+    plan = recipe.resolve(RecipeContext(artifact, profile, Path(".")))
+    assert recipe._expert_pool(plan, {"experts": 20 << 30}) == 12800 << 20
+    with pytest.raises(ValueError, match="less RAM than the whole expert payload"):
+        recipe._expert_pool(plan, {"experts": 10 << 30})
+    profile["scheduling"]["max_sequences"] = 2
+    assert recipe.resolve(RecipeContext(artifact, profile, Path("."))).configuration["capacity"] == 2
+    profile["speculative"] = {"method": "mtp", "max_tokens": 3}
+    with pytest.raises(ValueError, match="speculates only in a layer split"):
+        recipe.resolve(RecipeContext(artifact, profile, Path(".")))
