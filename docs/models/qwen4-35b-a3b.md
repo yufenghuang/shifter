@@ -75,3 +75,9 @@ Append these options to `shifter serve` as needed.
 
 Run `shifter devices` to find your GPU identifiers. See [Installation](../install.md)
 and [Serving](../serving.md) for setup and API examples.
+
+## Appendix — Multi-GPU benchmarks (tok/s)
+
+| GPUs | Quant | Overall decode | Python | JSONL | SQL | CSV | Math | Prose | 7K prefill | 260K prefill |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2× RTX 5070 Ti | SQ4_K_XL | 517.7 | 551.4 | 726.9 | 440.5 | 523.3 | 592.4 | 368.5 | 22,595 | 24,532 |
