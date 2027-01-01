@@ -75,3 +75,58 @@ Append these options to `shifter serve` as needed.
 
 Run `shifter devices` to find your GPU identifiers. See [Installation](../install.md)
 and [Serving](../serving.md) for setup and API examples.
+
+## Appendix — Multi-GPU benchmarks
+
+| GPUs | Quant | Shifter | Decode (tok/s) | 7,691-token prefill (tok/s) | 260,107-token prefill (tok/s) |
+|---|---|---|---:|---:|---:|
+| [2× RTX 5070 Ti](#dual-rtx-5070-ti) | SQ4_K_XL | 0.3.0 | 517.7 | 22,595 | 24,532 |
+
+### Dual RTX 5070 Ti
+
+We ran one benchmark round with a single stream, a 262,144-token context
+and two 16 GiB cards at 300 W each. To use the same configuration:
+
+```bash
+shifter serve hif1000/qwen4-35b-a3b-gguf:SQ4_K_XL \
+  --device cuda:0,cuda:1 -c 262144
+```
+
+Shifter split the layers automatically and kept all experts and the KV
+history on the GPUs. It used INT8 prefill, BF16 decoding and DFlash2 tree
+verification with the DBlaze-V4 SQ4 drafter.
+
+| GPU | Layers | Allocated VRAM | Output head | Drafter |
+|---|---|---:|---:|---|
+| CUDA 0 | 0–21 | 13.9 GiB | 0% | — |
+| CUDA 1 | 22–39 | 13.2 GiB | 100% | DBlaze-V4 SQ4 |
+
+#### Single-stream decoding
+
+| Prompt | Output tokens | Run 1 (tok/s) | Run 2 (tok/s) |
+|---|---:|---:|---:|
+| Python | 199 | 498.8 | 551.4 |
+| JSONL | 256 | 683.0 | 726.9 |
+| SQL | 99 | 440.0 | 440.5 |
+| CSV | 256 | 501.8 | 523.3 |
+| Math | 256 | 559.8 | 592.4 |
+| Prose | 256 | 348.0 | 368.5 |
+
+After warm-up, we ran each prompt twice at temperature 0 with a 256-token
+limit. Both runs produced identical text for each prompt. We took the faster
+run per prompt and divided total tokens after the first token of each response
+by total decoding time. That gave **517.7 tok/s**, averaging 3.94 tokens per
+speculative round and 7.61 ms per round.
+
+#### Uncached prefill
+
+| Prompt tokens | Median time to first token | Prefill (tok/s) | Retrieval results |
+|---:|---:|---:|---|
+| 7,691 | 340.4 ms | 22,595 | 4 correct, including warm-up |
+| 260,107 | 10.60 s | 24,532 | 1 correct, 1 refusal |
+
+Prefill throughput is the prompt length divided by median time to first
+token. We timed the last three short requests and both long requests.
+All six requests had zero cached tokens. On one long request, the model
+identified the planted line as a possible prompt injection and declined
+to return the code.
