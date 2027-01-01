@@ -44,10 +44,11 @@ def test_qwen4_reserves_index_slack_for_the_largest_admitted_row():
     execution = Program()
     execution.mtp_depth = 3
     execution.preempt = True
+    execution.arbitration = None
     execution.program = SimpleNamespace(
         kv_pages=128, free_kv_pages=128, kv_pages_needed=lambda tokens: (tokens + 63) // 64,
         frontier_of=lambda _slot: 0, slot_kv_pages=lambda _slot: (0, 0),
-        index_budget_bytes=256, index_bytes_needed=lambda tokens: tokens,
+        index_shortfall=lambda demand, lanes: max(0, demand * lanes - 256), index_bytes_needed=lambda tokens: tokens,
     )
     resources = Qwen4SequenceResources(execution, 2, 1024, 128)
     assert resources.reserve_request(140) == [0]

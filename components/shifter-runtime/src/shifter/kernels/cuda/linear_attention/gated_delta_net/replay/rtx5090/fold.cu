@@ -49,11 +49,11 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
     };
     const dim3 block(common::kWarpSize, kNumWarps, 1);
     if (convolution_only) {
-        const dim3 grid(Geometry::kConvChannels / 128, active_rows, Geometry::kLayers);
+        const dim3 grid(Geometry::kConvChannels / 128, active_rows, records.spec.layers);
         convolution_fold_kernel<Geometry, Rows><<<grid, block, 0, stream>>>(access);
     } else {
         const dim3 grid(Geometry::kValueHeads, active_rows,
-                        Geometry::kLayers * (kStateDim / kBlockDv));
+                        records.spec.layers * (kStateDim / kBlockDv));
         recurrent_fold_kernel<Geometry, Rows><<<grid, block, 0, stream>>>(access);
     }
     CUDA_CHECK(cudaGetLastError());

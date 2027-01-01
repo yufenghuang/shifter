@@ -6,15 +6,27 @@ shared preparation health and batch/speculative failure boundaries.
 
 from __future__ import annotations
 
+import logging
+from collections import Counter
 from collections.abc import Mapping
+from contextlib import suppress
 from threading import RLock
+from traceback import clear_frames, format_tb
 from typing import Any
 
+from shifter.runtime.cleanup import add_note, attempt, note
+from shifter.runtime.memory import MemoryLimitError
+from shifter.runtime.regions import ResizeRefused
 from shifter.recipes.contracts import (
     BatchFailureScope,
     DecodeToken,
     ExecutionQuarantinedError,
+    FailureReport,
+    OperationRefused,
 )
+
+logger = logging.getLogger(__name__)
+MEMORY_ERRORS = MemoryError, MemoryLimitError, ResizeRefused
 
 
 class BoundExecution:
@@ -33,8 +45,11 @@ class BoundExecution:
         self.state_pool = self.resources
         self.failure_scope = owner.failure_scope
         self._capabilities = dict(self._execution.capabilities(mode))
-        mtp = getattr(self._execution, "mtp", None)
-        self._speculation = None if mtp is None else BoundSpeculation(self, mtp)
+        # An execution's `speculation`, whatever drafts. Recipes older than that name call it `mtp`.
+        speculative = getattr(self._execution, "speculation", None) or getattr(self._execution, "mtp", None)
+        self._speculation = None if speculative is None else BoundSpeculation(self, speculative)
+        self.candidate_width = int(getattr(self._execution, "candidate_width", 0))
+        self.batch_argmax = bool(getattr(self._execution, "batch_argmax", False))
         self.supports_decode_token = callable(getattr(self._execution, "execute_token", None))
         self._closed = False
 
@@ -52,22 +67,21 @@ class BoundExecution:
 
     def execute_batch(self, batch):
         self._open()
-        try:
-            if isinstance(batch, DecodeToken):
-                return self._execution.execute_token(batch, mode=self.mode)
-            execute = getattr(self._execution, "execute_batch", None)
-            if callable(execute):
-                return execute(batch, mode=self.mode)
-            program = getattr(self._execution, "program", None)
-            execute_mode = getattr(program, "execute_mode", None)
-            if callable(execute_mode):
-                return execute_mode(batch, self.mode)
-            raise NotImplementedError(
-                "prepared backend has not migrated to the common batch boundary"
-            )
-        except Exception as error:
-            self._owner.record_batch_failure(error)
-            raise
+        return self._owner.run(self._execute, batch)
+
+    def _execute(self, batch):
+        if isinstance(batch, DecodeToken):
+            return self._execution.execute_token(batch, mode=self.mode)
+        execute = getattr(self._execution, "execute_batch", None)
+        if callable(execute):
+            return execute(batch, mode=self.mode)
+        program = getattr(self._execution, "program", None)
+        execute_mode = getattr(program, "execute_mode", None)
+        if callable(execute_mode):
+            return execute_mode(batch, self.mode)
+        raise NotImplementedError(
+            "prepared backend has not migrated to the common batch boundary"
+        )
 
     def compatibility_key(self, operation, work=None):
         """Stable batching key; model code does not participate in scheduling."""
@@ -86,6 +100,20 @@ class BoundExecution:
     def speculation(self):
         self._open()
         return self._speculation
+
+    def drafter_record(self):
+        """What the bound drafter is, as it says itself; {} without one."""
+        self._open()
+        record = getattr(self._execution, "drafter_record", None)
+        return dict(record() or {}) if self._speculation is not None and callable(record) else {}
+
+    def verifier(self):
+        """Verifies tokens from outside a drafter: the speculation if there is one, else what the target alone offers, or None."""
+        self._open()
+        if self._speculation is not None:
+            return self._speculation
+        implementation = getattr(self._execution, "verifier", None)
+        return None if implementation is None else BoundSpeculation(self, implementation)
 
     def create_sampler(self, policy):
         """Let a backend handle its scores through the shared request policy."""
@@ -109,7 +137,7 @@ class BoundExecution:
         pool_stats = getattr(self.resources, "statistics", None)
         if callable(pool_stats):
             result.setdefault("resource_pool", pool_stats())
-        return result
+        return self._owner.add_grants(result)
 
     def observed_bindings(self):
         inspect = getattr(self._execution, "observed_bindings", None)
@@ -124,8 +152,26 @@ class BoundExecution:
     def health(self):
         return self._owner.health()
 
+    def check_usable(self):
+        """Raise if no request can run here any more."""
+        self._open()
+
+    def record_failure(self, error, before=None):
+        """An error outside `execute_batch` and speculation, such as one while a sequence slot changes hands. ``before``: the mark taken ahead of it."""
+        return self._owner.record_batch_failure(error, before)
+
+    def failure_report(self, error, before=None):
+        return self._owner.failure_report(error, before)
+
+    def work_mark(self):
+        return self._owner.work_mark()
+
+    @property
+    def recoveries(self):
+        return self._owner.recoveries
+
     def failure_scope_for(self, error):
-        return self._owner._classify_batch_failure(error)
+        return self._owner.failure_report(error).scope
 
     def speculative_statistics(self):
         self._open()
@@ -149,6 +195,19 @@ class BoundExecution:
         self._closed = True
 
 
+class BoundCompletion:
+    """When every stage has committed a round. A failure found here fails the execution like any other."""
+
+    def __init__(self, execution, completion):
+        self._execution, self._completion = execution, completion
+
+    def done(self):
+        return self._completion.done()
+
+    def result(self):
+        return self._execution._owner.run(self._completion.result)
+
+
 class BoundSpeculation:
     """Bind one shared recipe's speculative implementation to a logical mode."""
 
@@ -157,21 +216,21 @@ class BoundSpeculation:
         self._implementation = implementation
         self.method = getattr(self._implementation, 'method', 'mtp')
         self.depth = int(implementation.depth)
+        self.external = getattr(implementation, "external", None)       # ExternalVerification, or None
         self.capacity = int(getattr(implementation, "capacity", 1))
         self.checkpoint_support = bool(getattr(implementation, "checkpoint_support", False))
         self.supports_batch_verification = callable(
             getattr(implementation, "verify_batch", None)
         )
         self.supports_batch_commit = callable(getattr(implementation, "commit_batch", None))
+        # Rounds of disjoint sequences that overlap: begin_round / finish_round / commit_round (see MtpExecution).
+        self.supports_overlapped_rounds = bool(getattr(implementation, "supports_overlapped_rounds", False))
+        self.overlap_cohorts = int(getattr(implementation, "overlap_cohorts", 2)) if self.supports_overlapped_rounds else 2
 
     def admit(self, target_slot: int):
         self._execution._open()
-        try:
-            session = self._implementation.admit(target_slot, self._execution.mode)
-        except Exception as error:
-            self._execution._owner.record_batch_failure(error)
-            raise
-        return BoundSpeculativeSession(self._execution, session)
+        session = self._execution._owner.run(self._implementation.admit, target_slot, self._execution.mode)
+        return BoundSpeculativeSession(self._execution, session, self.external)
 
     def verify_batch(self, sessions, proposals):
         self._execution._open()
@@ -181,11 +240,7 @@ class BoundSpeculation:
             session._session if isinstance(session, BoundSpeculativeSession) else session
             for session in sessions
         )
-        try:
-            return tuple(self._implementation.verify_batch(native_sessions, proposals))
-        except Exception as error:
-            self._execution._owner.record_batch_failure(error)
-            raise
+        return tuple(self._execution._owner.run(self._implementation.verify_batch, native_sessions, proposals))
 
     def propose_verify_batch(self, sessions, pending, counts, samplers):
         """Optional fused handoff; scheduling and target acceptance stay outside."""
@@ -197,11 +252,34 @@ class BoundSpeculation:
             return proposals, self.verify_batch(sessions, proposals)
         native_sessions = tuple(session._session if isinstance(session, BoundSpeculativeSession)
                                 else session for session in sessions)
-        try:
-            return operation(native_sessions, pending, counts, samplers)
-        except Exception as error:
-            self._execution._owner.record_batch_failure(error)
-            raise
+        return self._execution._owner.run(operation, native_sessions, pending, counts, samplers)
+
+    def _native(self, sessions):
+        return tuple(session._session if isinstance(session, BoundSpeculativeSession) else session
+                     for session in sessions)
+
+    def begin_round(self, sessions, pending, counts, samplers):
+        self._execution._open()
+        return self._execution._owner.run(self._implementation.begin_round, self._native(sessions), pending, counts, samplers)
+
+    def finish_round(self, handle):
+        self._execution._open()
+        return self._execution._owner.run(self._implementation.finish_round, handle)
+
+    def commit_round(self, sessions, verifications, decisions):
+        self._execution._open()
+        completion = self._execution._owner.run(self._implementation.commit_round, self._native(sessions), verifications, decisions)
+        return None if completion is None else BoundCompletion(self._execution, completion)
+
+    def abandon_rounds(self):
+        return self._implementation.abandon_rounds()
+
+    def flush_rounds(self):
+        """Wait for the work of earlier rounds. A quarantined execution takes no new work, but what it has queued must end
+        before anyone reuses or frees the slots and buffers of those rounds: this is the wait for it."""
+        if self._execution._closed or self._execution._owner.closed:
+            raise RuntimeError("loaded execution is closed")
+        return self._execution._owner.run(self._implementation.flush_rounds)
 
     def commit_batch(self, sessions, verifications, decisions):
         self._execution._open()
@@ -209,29 +287,22 @@ class BoundSpeculation:
             raise NotImplementedError('speculative implementation has no batch commit')
         native_sessions = tuple(session._session if isinstance(session, BoundSpeculativeSession)
                                 else session for session in sessions)
-        try:
-            return self._implementation.commit_batch(native_sessions, verifications, decisions)
-        except Exception as error:
-            self._execution._owner.record_batch_failure(error)
-            raise
+        return self._execution._owner.run(self._implementation.commit_batch, native_sessions, verifications, decisions)
 
 
 class BoundSpeculativeSession:
     """Apply the preparation failure contract to speculative operations."""
 
-    def __init__(self, execution: BoundExecution, session: Any):
+    def __init__(self, execution: BoundExecution, session: Any, external=None):
         self._execution = execution
         self._session = session
         self.depth = int(session.depth)
         self.vocabulary = int(session.vocabulary)
+        self.external = external
 
     def _call(self, name, *args):
         self._execution._open()
-        try:
-            return getattr(self._session, name)(*args)
-        except Exception as error:
-            self._execution._owner.record_batch_failure(error)
-            raise
+        return self._execution._owner.run(getattr(self._session, name), *args)
 
     def prefill(self, tokens):
         return self._call("prefill", tokens)
@@ -252,6 +323,19 @@ class BoundSpeculativeSession:
         proposal=self.propose(pending,count,sampler)
         return proposal,self.verify(proposal)
 
+    def begin_next(self, pending, count, sampler):
+        """Start the coming `propose_verify` of these arguments beside the caller; False where the execution cannot."""
+        return callable(getattr(self._session, "begin_next", None)) and self._call("begin_next", pending, count, sampler)
+
+    def draft(self, pending, count, sampler):
+        return self._call("draft", pending, count, sampler)
+
+    def verify_given(self, pending, tokens, sampler):
+        greedy = bool(getattr(sampler, "can_reuse_argmax", False))
+        if len(tokens) > self.depth and (self.external is None or len(tokens) + 1 not in self.external.rows(greedy)):
+            raise ValueError(f"this execution does not verify {len(tokens) + 1} supplied rows")
+        return self._call("verify_given", pending, tokens, sampler)
+
     def verify(self, proposal):
         return self._call("verify", proposal)
 
@@ -261,11 +345,7 @@ class BoundSpeculativeSession:
         )
 
     def close(self):
-        try:
-            return self._session.close()
-        except Exception as error:
-            self._execution._owner.record_batch_failure(error)
-            raise
+        return self._execution._owner.run(self._session.close)
 
 
 class SharedPreparedRecipe:
@@ -276,6 +356,8 @@ class SharedPreparedRecipe:
             raise ValueError("prepared recipe must expose at least one mode")
         self.execution = execution
         self.modes = dict(modes)
+        self._failures: list[BaseException] = []
+        self.grants = None      # the MemoryManager this preparation's native budgets were sized from
         self.shared_resources = getattr(
             execution,
             "resources",
@@ -288,12 +370,35 @@ class SharedPreparedRecipe:
         self.closed = False
         declared = getattr(execution, "batch_failure_scope", BatchFailureScope.PREPARATION)
         self.failure_scope = BatchFailureScope(declared)
+        self._mark = getattr(execution, "work_mark", None)        # read before every call: one integer; it must not wait for a round that runs ahead
+        self.drafter_file = {}
+        self.recoveries = Counter()         # what was refused and went on, by kind
         self.quarantined = False
         self.quarantine_reason = None
 
     def resolved_placements(self):
         placements = getattr(self.execution, "resolved_placements", None)
         return placements() if callable(placements) else {}
+
+    def kernel_paths(self):
+        """The kernels each region runs for its weight formats, where the execution reports them."""
+        paths = getattr(self.execution, "kernel_paths", None)
+        return paths() if callable(paths) else {}
+
+    def kernel_report(self):
+        """Per physical GPU: kernels chosen, launched and fallen back from (kernel_report.py). Safe during a step."""
+        report = getattr(self.execution, "kernel_report", None)
+        return report() if callable(report) else []
+
+    def execution_report(self):
+        """One row for each role on each physical GPU: what effectively runs it (execution_report.py)."""
+        from .execution_report import execution_rows
+
+        rows = execution_rows(self.execution)
+        for row in rows:
+            if row["role"] == "drafter":
+                row.update(self.drafter_file)       # its family, format and name, which the launch resolved
+        return rows
 
     def cache_targets(self):
         targets = getattr(self.execution, "cache_targets", None)
@@ -304,21 +409,61 @@ class SharedPreparedRecipe:
         sizes = getattr(self.execution, "cache_sizes", None)
         return sizes() if callable(sizes) else {}
 
-    def _classify_batch_failure(self, error):
-        classify = getattr(self.execution, "classify_batch_failure", None)
-        if callable(classify):
-            return BatchFailureScope(classify(error))
-        if isinstance(error, (ValueError, TypeError, NotImplementedError)):
-            return BatchFailureScope.UNCHANGED
-        return self.failure_scope
+    def work_mark(self):
+        """What the execution has begun so far, or None if it does not say. Two equal marks: nothing was begun or changed between them."""
+        return None if self._mark is None else self._mark()
 
-    def record_batch_failure(self, error):
+    def failure_report(self, error, before=None):
+        """The report of a failed call. ``before``: the mark taken when it began. The first report of an error stands."""
+        known = getattr(error, "failure_report", None)
+        if isinstance(known, FailureReport):
+            return known
+        same = None if before is None else before == self.work_mark()
+        # An unchanged mark clears the execution of errors in what it was asked. Any other error may be the device's.
+        harmless = same and isinstance(error, (ValueError, TypeError, NotImplementedError, *MEMORY_ERRORS))
+        scope = BatchFailureScope.UNCHANGED if harmless else self.failure_scope
+        began = None if same is None else not same
+        report = FailureReport(scope, f"{type(error).__name__}: {error}", began, began, isinstance(error, (OperationRefused, *MEMORY_ERRORS)))
+        with suppress(AttributeError):
+            error.failure_report = report
+        return report
+
+    def run(self, call, *args):
+        """Every call into the execution. One that was refused for memory before it began anything is made once more, after the execution gave
+        back what it can spare."""
+        before = self.work_mark()
+        try:
+            return call(*args)
+        except Exception as error:
+            report = self.failure_report(error, before)
+            if not (report.refused and isinstance(error, MEMORY_ERRORS) and self._reclaim()):
+                self.record_batch_failure(error, before)
+                raise
+            logger.warning("GPU memory ran short. Caches were released and the step runs again; no request is lost.")
+            logger.debug("short before a step began: %s", report.reason)
+        try:
+            result = call(*args)
+        except Exception as error:
+            self.recoveries["memory retry failed"] += 1
+            self.record_batch_failure(error, before)
+            raise
+        self.recoveries["memory retry"] += 1
+        return result
+
+    def _reclaim(self):
+        """Whether the execution released memory that nothing needs now. Its memory regions decide what that is."""
+        reclaim = getattr(self.execution, "reclaim_memory", None)
+        return callable(reclaim) and bool(reclaim())
+
+    def record_batch_failure(self, error, before=None):
         with self._lock:
-            scope = self._classify_batch_failure(error)
-            if scope is BatchFailureScope.PREPARATION and not self.quarantined:
-                self.quarantined = True
-                self.quarantine_reason = f"{type(error).__name__}: {error}"
-            return scope
+            report = self.failure_report(error, before)
+            if report.scope is BatchFailureScope.PREPARATION:
+                self._failures.append(error)
+                if not self.quarantined:
+                    self.quarantined = True
+                    self.quarantine_reason = report.reason
+            return report.scope
 
     def health(self):
         with self._lock:
@@ -348,7 +493,12 @@ class SharedPreparedRecipe:
             pool_stats = getattr(self.shared_resources, "statistics", None)
             if callable(pool_stats):
                 result.setdefault("resource_pool", pool_stats())
-            return result
+            return self.add_grants(result)
+
+    def add_grants(self, statistics):
+        if self.grants is not None:
+            statistics["grants"] = {"pools": self.grants.statistics(), "disagreements": self.grants.reconcile()}
+        return statistics
 
     def close(self):
         with self._lock:
@@ -357,10 +507,28 @@ class SharedPreparedRecipe:
             for binding in self._bindings.values():
                 binding.close()
             self.execution.close()
+            _forget_frames(self._failures)
             self.execution = None
             self.shared_resources = None
             self.processor = None
             self.closed = True
+
+
+def _forget_frames(errors):
+    """Drop the frames a failure passed through, after writing them into the error as text. Whoever keeps the error would
+    otherwise keep the closed preparation, its device buffers and its mapped files. Clearing the frames' locals is not
+    enough: a frame also keeps its function, and with it the function's defaults and closure."""
+    seen = set()
+    while errors:
+        error = errors.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        if error.__traceback__ is not None:
+            add_note(error, "Raised at (most recent call last):\n" + "".join(format_tb(error.__traceback__)))
+            clear_frames(error.__traceback__)
+            error.__traceback__ = None
+        errors += [error.__cause__, error.__context__]
 
 
 def prepare_execution(execution: Any, modes: Mapping[str, int | None]):
@@ -368,8 +536,10 @@ def prepare_execution(execution: Any, modes: Mapping[str, int | None]):
 
     try:
         return SharedPreparedRecipe(execution, modes)
-    except BaseException:
-        execution.close()
+    except BaseException as error:
+        errors = []
+        attempt(errors, execution.close)
+        note(error, errors)
         raise
 
 

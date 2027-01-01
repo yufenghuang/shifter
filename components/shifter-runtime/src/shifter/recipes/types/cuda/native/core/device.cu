@@ -1,5 +1,8 @@
 #include "shifter/recipes/types/cuda/native/core/device.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -49,8 +52,8 @@ void destroy_event(cudaEvent_t& event) noexcept {
 
 } // namespace
 
-DeviceAllocationError::DeviceAllocationError(const char* operation, std::size_t requested_bytes)
-    : std::runtime_error(std::string(operation) + ": insufficient Device memory"),
+DeviceAllocationError::DeviceAllocationError(const std::string& operation, std::size_t requested_bytes)
+    : std::runtime_error(operation + ": insufficient Device memory"),
       requested_bytes_(requested_bytes) {}
 
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
@@ -76,10 +79,24 @@ int current_cuda_capability() {
     return cached.capability;
 }
 
-DeviceContext::DeviceContext(int device_id, int capability_ceiling)
+namespace {
+std::array<std::atomic<int>, 64> multiprocessor_ceilings{};
+}
+
+int usable_multiprocessors(int device_id) {
+    int count = 0;
+    const auto err = cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device_id);
+    if (err != cudaSuccess) throw std::runtime_error(cuda_error_message("cudaDeviceGetAttribute failed", err));
+    const int ceiling = device_id < int(multiprocessor_ceilings.size()) ? multiprocessor_ceilings[device_id].load() : 0;
+    return ceiling ? std::min(count, ceiling) : count;
+}
+
+DeviceContext::DeviceContext(int device_id, int capability_ceiling, int multiprocessor_ceiling, int l2_ceiling_bytes)
     : device_(Device::cuda(device_id)), capability_ceiling_(capability_ceiling) {
     if (capability_ceiling != 0 && capability_ceiling != 86 && capability_ceiling != 89)
         throw std::invalid_argument("CUDA capability ceiling must be 86 or 89");
+    if (multiprocessor_ceiling < 0 || l2_ceiling_bytes < 0)
+        throw std::invalid_argument("a CUDA device ceiling cannot be negative");
     const unsigned int sync_flags = cudaDeviceScheduleSpin;
     int count                     = 0;
     cudaError_t err               = cudaGetDeviceCount(&count);
@@ -100,6 +117,9 @@ DeviceContext::DeviceContext(int device_id, int capability_ceiling)
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaGetDeviceProperties failed", err));
     }
+    if (device_id < int(multiprocessor_ceilings.size())) multiprocessor_ceilings[device_id] = multiprocessor_ceiling;
+    if (multiprocessor_ceiling) props_.multiProcessorCount = std::min(props_.multiProcessorCount, multiprocessor_ceiling);
+    if (l2_ceiling_bytes) props_.l2CacheSize = std::min(props_.l2CacheSize, l2_ceiling_bytes);
 
     cudaStream_t compute = nullptr;
     cudaStream_t load    = nullptr;

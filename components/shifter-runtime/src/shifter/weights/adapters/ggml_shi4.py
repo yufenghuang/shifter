@@ -159,6 +159,8 @@ class Reader:
                                                          manifest["clipping"]["source_sha256"])
             self.physical = directory.tensors(_TYPES, 32, codec_layout=codec_layout)
             validate_planes(self.physical, (bank.planes for bank in self.banks))
+            self.tensors = {bank.spec.id: {"bytes": sum(self.physical[plane.name].nbytes for plane in bank.planes)}
+                            for bank in self.banks if bank.kind != "resource"}
             self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
             weights = []
             for bank in self.banks:

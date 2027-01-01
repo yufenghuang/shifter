@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import shutil
 
-from verify_wheels import PLATFORM, read_manifest, sha256_file
+from verify_wheels import PLATFORM, SYSTEM_SOURCES, read_manifest, sha256_file
 
 
 def main():
@@ -22,6 +22,8 @@ def main():
         if not path.is_file():
             parser.error(f"missing asset: {path}")
     args.assets.mkdir(parents=True, exist_ok=False)
+    # Publish sources alongside the wheel without making the launcher download them.
+    shutil.copyfile(args.output / SYSTEM_SOURCES, args.assets / SYSTEM_SOURCES)
     target = {}
     for kind, path in paths.items():
         copied = args.assets / path.name

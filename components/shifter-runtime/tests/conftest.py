@@ -7,6 +7,21 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def no_real_gpu_power_state(monkeypatch, tmp_path_factory):
+    """The power state of this machine's GPUs decides no host test."""
+    from shifter.host import gpu_power
+
+    monkeypatch.setattr(gpu_power, "PCI_DEVICES", tmp_path_factory.getbasetemp() / "no-gpus")
+
+
+@pytest.fixture(autouse=True)
+def cards_without_a_driver(request, monkeypatch):
+    """A made-up card is known by its runtime and ordinal, whatever cards this machine has."""
+    if "FakeNative" in vars(request.module):
+        monkeypatch.setattr("shifter.recipes.types.cuda.devices.cuda_device_uuids", lambda: ())
+
+
 @pytest.fixture(scope="session")
 def quant_cuda_sdk():
     override = os.environ.get("SHIFTER_QUANT_CUDA_INCLUDE_DIR")

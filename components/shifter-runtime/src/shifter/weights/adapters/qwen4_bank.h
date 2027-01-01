@@ -48,6 +48,38 @@ struct Field {
         }
     }
 
+    // `take` bytes of each `block`-byte block, over whole rows that are `stride` bytes apart. The packed codecs' sizes are
+    // copies of a fixed size, which are plain loads and stores; a copy whose size is known only at run time costs more than
+    // the bytes it moves, and a model has some 10^9 blocks.
+    template<std::size_t Take>
+    static void split_fixed(const std::byte* source, std::size_t stride, std::size_t block, std::size_t blocks,
+                            std::size_t rows, std::byte* target) {
+        for (std::size_t row = 0; row < rows; ++row, source += stride) {
+            const std::byte* at = source;
+            for (std::size_t i = 0; i < blocks; ++i, at += block, target += Take) std::memcpy(target, at, Take);
+        }
+    }
+
+    static void split_rows(const std::byte* source, std::size_t stride, std::size_t block, std::size_t blocks,
+                           std::size_t take, std::size_t rows, std::byte* target) {
+        switch (take) {
+            case 2: return split_fixed<2>(source, stride, block, blocks, rows, target);
+            case 4: return split_fixed<4>(source, stride, block, blocks, rows, target);
+            case 6: return split_fixed<6>(source, stride, block, blocks, rows, target);
+            case 8: return split_fixed<8>(source, stride, block, blocks, rows, target);
+            case 10: return split_fixed<10>(source, stride, block, blocks, rows, target);
+            case 12: return split_fixed<12>(source, stride, block, blocks, rows, target);
+            case 14: return split_fixed<14>(source, stride, block, blocks, rows, target);
+            case 16: return split_fixed<16>(source, stride, block, blocks, rows, target);
+            case 20: return split_fixed<20>(source, stride, block, blocks, rows, target);
+            case 24: return split_fixed<24>(source, stride, block, blocks, rows, target);
+            case 28: return split_fixed<28>(source, stride, block, blocks, rows, target);
+            default:
+                for (std::size_t row = 0; row < rows; ++row, source += stride)
+                    for (std::size_t i = 0; i < blocks; ++i, target += take) std::memcpy(target, source + i * block, take);
+        }
+    }
+
     template<class Read>
     void read(std::size_t offset, std::span<std::byte> target, Read read_source) const {
         if (offset > bytes || target.size() > bytes-offset)
@@ -89,7 +121,10 @@ struct Field {
                     const auto read_rows = (within+n+row_bytes-1)/row_bytes;
                     buffer.resize(read_rows*stride);
                     read_source(first,buffer);
-                    for (std::size_t pos=within, copied=0; copied<n;) {
+                    const auto whole = !within && !(n % row_bytes) && !(row_bytes % block[2]);
+                    if (whole)
+                        split_rows(buffer.data()+block[1],stride,block[0],row_bytes/block[2],block[2],n/row_bytes,target.data());
+                    for (std::size_t pos=within, copied=whole ? n : 0; copied<n;) {
                         const auto within_block = pos % block[2];
                         const auto take = std::min(n-copied,block[2]-within_block);
                         const auto source = pos/row_bytes*stride + pos%row_bytes/block[2]*block[0]
@@ -119,7 +154,7 @@ struct BankDescriptor {
     std::map<std::string, Field, std::less<>> fields;
     ops::PackedRowEncoding encoding{};
     int width = 0, rows = 0;
-    bool packed = false, grouped = false, host_resident = false, sq9 = false;
+    bool packed = false, grouped = false, host_resident = false;
 };
 
 inline DType dtype(const std::string& name) {
@@ -156,20 +191,7 @@ inline BankDescriptor describe_bank(const Json& description) {
     }
     bank.packed = !bank.fields.contains("weight");
     bank.grouped = bank.fields.contains("r");
-    bank.sq9 = bank.packed && description.at("codec") == "SQ9";
-    if (bank.sq9) {
-        const auto valid = [&](std::string_view name, DType type, const std::vector<int>& shape) {
-            const auto field = bank.fields.find(name);
-            return field != bank.fields.end() && field->second.dtype == type && field->second.shape == shape;
-        };
-        const bool rotated = bank.fields.contains("signs");
-        if (bank.host_resident || bank.shape.size() != 2 || bank.width % 32 ||
-            bank.width / 8 > std::numeric_limits<int>::max() / 9 || bank.fields.size() != (rotated ? 3 : 2) ||
-            !valid("q", DType::U8, {bank.rows, bank.width / 8 * 9}) ||
-            !valid("co", DType::BF16, {bank.rows}) ||
-            (rotated && (bank.width % 512 || !valid("signs", DType::I8, {bank.width}))))
-            throw std::invalid_argument("invalid Qwen4 SQ9 projection operands");
-    } else if (bank.packed) {
+    if (bank.packed) {
         bank.encoding = packed_weights::packed_row_encoding(description.at("codec").get<std::string>());
         packed_weights::validate_rows(bank.encoding,bank.rows,bank.width,bank.fields.contains("signs"),
             [&](std::string_view name,DType type,std::vector<int> shape) {

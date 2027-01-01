@@ -1,5 +1,6 @@
 import http.client
 import json
+import re
 import socket
 import signal
 import threading
@@ -113,7 +114,8 @@ def request(url, path, body=None, *, auth=True):
     return urllib.request.urlopen(urllib.request.Request(url+path,data=data,headers=headers),timeout=5)
 
 
-def test_ctrl_c_cancels_queued_requests_and_stops_after_current_batch(endpoint, monkeypatch):
+def test_ctrl_c_cancels_queued_requests_and_stops_after_current_batch(endpoint, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="shifter")
     url, service, execution = endpoint
     handlers = {}
     handlers_ready = threading.Event()
@@ -180,9 +182,11 @@ def test_ctrl_c_cancels_queued_requests_and_stops_after_current_batch(endpoint, 
     assert execution.resources.live == set()
     assert service.server.cancelled_requests_total == 2
     lines = output.getvalue().splitlines()
-    timing = next(i for i, line in enumerate(lines) if line.startswith("Total startup"))
-    assert " | Prepare and load " in lines[timing]
-    assert lines[timing + 1].startswith("2/2  Start HTTP server  Ready on")
+    started = next(i for i, line in enumerate(lines) if line.startswith("[2/2] Start API server           done"))
+    assert re.search(r" INFO ready base_url=http://127\.0\.0\.1:\d+/v1 .* auth=disabled startup_s=", lines[started + 1])
+    assert "model_id id=" in lines[started + 2]
+    assert sum("status=cancelled" in line for line in lines) == 2 and sum("INFO session complete=true" in line for line in lines) == 1
+    assert not any("INFO idle " in line for line in lines) and "cancelled=2" in lines[-1] and "No requests remain. GPU resources released." in caplog.text
 
 
 def test_discovery_completion_chat_and_statistics(endpoint):
@@ -195,7 +199,7 @@ def test_discovery_completion_chat_and_statistics(endpoint):
     with request(url,"/v1/completions",body) as response:
         result = json.load(response)
     assert result["choices"][0]["text"] == "3,4,5,"
-    assert result["usage"] == {"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
+    assert result["usage"] == {"prompt_tokens":2,"completion_tokens":3,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":0}}
     assert result["pquant"]["performance"]["completion_tokens"] == 3
     chat = dict(model="demo-int6",messages=[{"role":"user","content":"1 2"}],max_tokens=2,temperature=.7)
     with request(url,"/v1/chat/completions",chat) as response:
@@ -441,7 +445,7 @@ def test_virtual_stream_and_template_defaults_reach_request_processing(endpoint)
         assert b"data: [DONE]" in response.read()
     with request(url, "/v1/chat/completions", body | {"stream": False}) as response:
         ordinary = json.load(response)
-    assert ordinary["usage"] == {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}
+    assert ordinary["usage"] == {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4, "prompt_tokens_details": {"cached_tokens": 0}}
     assert ordinary["choices"][0]["message"]["content"] == "2,3,"
 
 

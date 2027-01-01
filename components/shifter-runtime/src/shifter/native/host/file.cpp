@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -147,8 +148,27 @@ std::size_t ReadOnlyFile::read_at(std::uint64_t offset, std::span<std::byte> des
     do {
         n = ::pread(descriptor_, destination.data(), destination.size(), position(offset));
     } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == EFAULT) {
+        // A destination the kernel may not write while user space may: SYCL shared (USM) memory the GPU runtime has migrated to
+        // the device is access-protected and moves back on a user-space fault, which a read() inside the kernel never raises.
+        // Read through a bounce buffer and copy in user space.
+        constexpr std::size_t bounce_bytes = 1u << 20;
+        const auto bytes = std::min(destination.size(), bounce_bytes);
+        std::unique_ptr<std::byte[]> bounce(new std::byte[bytes]);
+        do {
+            n = ::pread(descriptor_, bounce.get(), bytes, position(offset));
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) std::memcpy(destination.data(), bounce.get(), std::size_t(n));
+    }
 #endif
-    if (n < 0) fail(path_, "read");
+    if (n < 0) {
+        const int error = errno;
+        char where[96];
+        std::snprintf(where, sizeof(where), "read %zu bytes at %llu into %p", destination.size(), (unsigned long long)offset,
+                      static_cast<void*>(destination.data()));
+        errno = error;
+        fail(path_, where);
+    }
     return static_cast<std::size_t>(n);
 }
 
@@ -164,6 +184,15 @@ void ReadOnlyFile::read_exact(std::uint64_t offset, std::span<std::byte> destina
         offset += n;
         destination = destination.subspan(n);
     }
+}
+
+void ReadOnlyFile::expect(std::uint64_t offset, std::size_t bytes) const noexcept {
+#ifdef __linux__
+    if (view_.mode == ReadMode::Buffered && descriptor_ >= 0)
+        ::posix_fadvise(descriptor_, static_cast<off_t>(offset), static_cast<off_t>(bytes), POSIX_FADV_WILLNEED);
+#else
+    (void)offset, (void)bytes;
+#endif
 }
 
 std::size_t ReadOnlyFile::read_window(std::uint64_t offset,

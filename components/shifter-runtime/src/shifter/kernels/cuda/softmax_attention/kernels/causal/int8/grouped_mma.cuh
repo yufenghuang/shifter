@@ -9,6 +9,7 @@
 #include "shifter/kernels/cuda/softmax_attention/kernels/causal/partition.h"
 #include "shifter/kernels/cuda/softmax_attention/kernels/causal/epilogue.cuh"
 #include "shifter/kernels/cuda/softmax_attention/kernels/softmax.cuh"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 
 namespace shifter_native::ops::detail {
 
@@ -28,6 +29,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         const std::int32_t* table_rows, std::int32_t table_stride, std::int32_t full_width,
         std::int32_t logical_capacity, CausalKvPartition partition, float scale, float* partial_acc,
         float* partial_m, float* partial_l, bool protect_query) {
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
     constexpr int TokenTile            = Schedule::kTokenTile;
     constexpr int WarpsPerCta          = Schedule::kWarps;
     constexpr int KeyBlock             = Schedule::kKeyRows;
@@ -127,6 +130,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     if (pos[0] < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
     constexpr bool Indexed = requires { input.selected; input.stride; };
     constexpr bool SharedSelection = requires { input.groups; input.stride; };
+    constexpr bool Tree = requires { input.tree; };
+    static_assert(!Tree || (TokenTile == 1 && Vector));
     static_assert(!Indexed || (TokenTile == 1 && ParallelQueries && Vector));
     static_assert(!SharedSelection || (ParallelQueries && Vector));
     constexpr bool CompactSelection = [] {
@@ -145,12 +150,22 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         blocks = input.groups + (column_begin / TokenTile) * input.stride;
         window = 4 * blocks[input.stride - 1].x;
     }
+    int tree_start = 0;
+    unsigned tree_path = 0;
+    if constexpr (Tree) {
+        tree_start = input.tree->slot[0];
+        tree_path = input.tree->path[ParallelQueries ? column_begin : batch];
+    }
     const auto physical_position = [&](int key) {
         if constexpr (SharedSelection) return 4 * blocks[key / 4].x + key % 4;
         else if constexpr (Indexed) {
             constexpr int block_width = CacheInput::block_width;
-            return block_width * selection[key / block_width] + key % block_width;
+            const int at = block_width * selection[key / block_width] + key % block_width;
+            // Past the window lie the places of a block cache (kv_block_cache.h), which hold text before it.
+            if constexpr (Tree) return at > tree_start && at - tree_start < int(window_tree::kRows) ? tree_start + int(window_tree::on_path(tree_path, at - tree_start)) : at;
+            else return at;
         }
+        else if constexpr (Tree) return key > tree_start ? tree_start + int(window_tree::on_path(tree_path, key - tree_start)) : key;
         else return key;
     };
     __shared__ unsigned tile_masks[SharedSelection ? Bc : 1];
@@ -362,7 +377,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             const int key = tile_k0 + key_l;
             if (key >= split_start && key < split_end) {
                 const int physical = physical_position(key);
-                const auto record = Indexed || SharedSelection ? block_table[physical >> kv::kPageShift] : record_offset;
+                const auto record = Indexed || SharedSelection || Tree ? block_table[physical >> kv::kPageShift] : record_offset;
                 if constexpr(Vector){
                     const auto off=kv::Int8VectorLayout::scale_offset(record,kv_head,physical&kv::kPageMask);
                     const auto ks=cache_k_scale[off],vs=cache_v_scale[off];
@@ -399,7 +414,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             if (key >= split_start && key < split_end) {
                 if constexpr (!WarpKvAddressing) {
                     physical = physical_position(key);
-                    if constexpr (Indexed || SharedSelection) record = block_table[physical >> kv::kPageShift];
+                    if constexpr (Indexed || SharedSelection || Tree) record = block_table[physical >> kv::kPageShift];
                 }
                 const std::int64_t off =
                     kv::Int8G64Layout::code_offset(record, kv_head, d, physical & kv::kPageMask);

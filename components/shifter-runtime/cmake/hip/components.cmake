@@ -1,0 +1,8 @@
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/hip/native/aql" "${PROJECT_BINARY_DIR}/aql")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/hip/native/core" "${PROJECT_BINARY_DIR}/core")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/hip/native/distributed" "${PROJECT_BINARY_DIR}/deployment")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/weights/hip" "${PROJECT_BINARY_DIR}/artifact")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/kernels/hip" "${PROJECT_BINARY_DIR}/kernels")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/processing/native" "${PROJECT_BINARY_DIR}/text")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/shared/hip" "${PROJECT_BINARY_DIR}/models")
+add_subdirectory("${SHIFTER_SOURCE_ROOT}/src/shifter/recipes/types/hip/native/runtime" "${PROJECT_BINARY_DIR}/runtime")

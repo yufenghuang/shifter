@@ -26,6 +26,7 @@ enum class FusedPath : unsigned {
     GdnSplit,
     GdnRotatedSplit,
     GdnReplay,
+    GdnWindowChain,
     GdnBatch,
     GdnOutputNative,
     GdnOutputPacked,
@@ -65,6 +66,7 @@ enum class FusedPath : unsigned {
     RouterBlas,
     MoeOverlap,
     MtpCatchUp,
+    MoeCpuMiss,
     Count
 };
 static_assert(unsigned(FusedPath::Count) <= 64);
@@ -88,6 +90,7 @@ inline constexpr const char* kFusedPathNames[] = {
     "gdn/separate-input",
     "gdn/separate-shared-rotation",
     "gdn/batched-replay-record",
+    "gdn/persistent-window-chain",
     "gdn/batched-recurrence",
     "gdn/native-prefill-output",
     "gdn/fused-decode-output",
@@ -127,6 +130,7 @@ inline constexpr const char* kFusedPathNames[] = {
     "moe/router-blas",
     "moe/overlapped-route-and-projection",
     "mtp/overlapped-catch-up",
+    "moe/cpu-slot-miss",
 };
 static_assert(sizeof(kFusedPathNames) / sizeof(*kFusedPathNames) == unsigned(FusedPath::Count));
 

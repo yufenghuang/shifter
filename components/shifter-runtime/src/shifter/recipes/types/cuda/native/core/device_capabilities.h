@@ -9,4 +9,7 @@ struct DeviceCapabilities {
     int l2_bytes = 0;
 };
 
+// SMs of a device for code that has no context at hand, after the ceiling the last context on it asked for.
+int usable_multiprocessors(int device_id);
+
 } // namespace shifter_native

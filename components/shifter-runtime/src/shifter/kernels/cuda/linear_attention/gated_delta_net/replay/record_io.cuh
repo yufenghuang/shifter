@@ -3,7 +3,9 @@
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
 #include "shifter/kernels/cuda/common/cuda/memory.cuh"
 #include "shifter/kernels/cuda/linear_attention/gated_delta_net/kernels/transition.cuh"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 #include "shifter/recipes/types/cuda/native/core/platform.h"
+#include "shifter/recipes/types/cuda/native/core/window_tree_rows.h"
 
 namespace shifter_native::ops::detail::gated_delta_net {
 struct RecordEffects {
@@ -174,7 +176,10 @@ __global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
     const RecurrentCoordinates coord = access.coordinates();
     const std::int32_t valid         = access.active_columns(coord);
     __align__(16) float state[kDvPerWarp][kQkPerLane];
+    if (!threadIdx.x && !threadIdx.y) pdl::trigger_dependents();
+    // The state at the window's start: written by a commit before this pass, not by the kernel before this one.
     load_state_tile(state, access.state_read_base(coord), coord);
+    pdl::wait_for_dependencies();
     if constexpr (SharedQk || !SHIFTER_NATIVE_HAS_PROGRAMMATIC_DEPENDENT_LAUNCH) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
         constexpr unsigned max_batch = 8;
@@ -201,6 +206,42 @@ __global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
     }
     run_recurrent_sequence<true, RecordEffects>(state, access, coord, valid);
     zero_output_suffix(access, coord, valid, access.width);
+}
+
+// Windows that are draft trees: a row's state follows its parent's. The rows go in the order of window_tree::Walk with one state at hand; a row with nothing
+// behind it is computed beside it, and one more copy waits for the branches to come.
+__global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
+    recurrent_record_tree_kernel(RecordAccess<false> access, const WindowTreeRows* __restrict__ trees) {
+    const RecurrentCoordinates coord = access.coordinates();
+    __align__(16) float state[kDvPerWarp][kQkPerLane];
+    float kept[kDvPerWarp][kQkPerLane] = {}, before[kDvPerWarp][kQkPerLane];
+    if (!threadIdx.x && !threadIdx.y) pdl::trigger_dependents();
+    load_state_tile(state, access.state_read_base(coord), coord);
+    pdl::wait_for_dependencies();
+    const unsigned order = trees[coord.batch].order, save = trees[coord.batch].save, restore = trees[coord.batch].restore;
+    const auto copy = [](float (&to)[kDvPerWarp][kQkPerLane], const float (&from)[kDvPerWarp][kQkPerLane]) {
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r)
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) to[r][c] = from[r][c];
+    };
+    for (int step = 0; step < access.width; ++step) {
+        const unsigned entry = (order >> (4 * step)) & 15u;
+        const int token = int(entry & 7u);
+        const bool beside = entry & 8u;
+        if ((restore >> token) & 1u) copy(state, kept);
+        if (beside) copy(before, state);
+        RawQkLane key = load_raw_qk_lane(access.key_ptr(coord, token), coord.dqk_base);
+        RecordEffects::observe_key(access, coord, token, key);
+        normalize_qk_lane<true>(key.value, coord.lane);
+        const RawGatePair gate = access.load_gate(coord, token);
+        const RawValueLane value = load_value_lane(access.value_ptr(coord, token), coord.lane, coord.dv_base);
+        RecordEffects::observe_value_gate(access, coord, token, value, gate);
+        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+        RecordEffects::template publish_output<true>(state, access, coord, token);
+        if (beside) copy(state, before);
+        if ((save >> token) & 1u) copy(kept, state);
+    }
 }
 
 } // namespace shifter_native::ops::detail::gated_delta_net

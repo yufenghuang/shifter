@@ -4,6 +4,7 @@
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/tensor.h"
 #include "shifter/recipes/types/cuda/native/core/record_view.h"
+#include "shifter/recipes/types/cuda/native/core/window_tree_rows.h"
 
 
 #include <cstddef>
@@ -98,7 +99,7 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                                    const Tensor& g, const Tensor& beta, float scale,
                                    ConstStateFieldView initial_state, const Tensor& valid_columns,
                                    GdnRecurrenceRecords records, Tensor& out,
-                                   CudaExecutionView execution);
+                                   CudaExecutionView execution, const WindowTreeRows* trees = nullptr);    // on the card, one a window: draft trees
 
 // Publish an earlier accepted prefix in place, then record the new four-column
 // verifier window from that updated state. The two record sets must be disjoint.

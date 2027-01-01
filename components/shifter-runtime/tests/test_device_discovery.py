@@ -51,6 +51,24 @@ def test_combined_wheel_selects_cuda_backend_for_serving_devices(tmp_path, monke
         vars(shifter).pop("_cuda", None)
 
 
+def test_a_blackwell_card_on_portable_code_is_named(tmp_path, monkeypatch, caplog):
+    from shifter.installation import devices, native_components as components
+    general = tmp_path / "general.json"
+    monkeypatch.setattr(devices, "cuda_devices", lambda: [{"device": 0, "compute_capability": [8, 9]}, {"device": 1, "compute_capability": [12, 0]}])
+    monkeypatch.setattr(components, "_general_metadata", general)
+    monkeypatch.setattr(components, "_package", tmp_path)
+    for tma, ordinals, warned in ((False, [1], True), (False, [0], False), (True, [1], False)):
+        general.write_text(json.dumps({"schema": 1, "id": "x", "backend": "cuda", "cuda_architectures": ["89-real"], "features": {"tma": tma}}))
+        monkeypatch.setattr(components, "_active_metadata", None)
+        monkeypatch.setattr(components, "_warned", set())
+        caplog.clear()
+        components.activate_cuda_backend(ordinals)
+        assert ("GPU 1 runs the portable CUDA code" in caplog.text) == warned, (tma, ordinals)
+        caplog.clear()
+        components.activate_cuda_backend(ordinals)      # several models ask; one warning is enough
+        assert not caplog.text
+
+
 def test_missing_binary_remains_pending(tmp_path):
     result = component_availability(metadata=tmp_path/'absent.json', devices=[])
     assert result['status'] == 'pending'
@@ -124,7 +142,7 @@ def test_cuda_target_matching_is_independent_of_host_system(tmp_path, system):
     path.write_text(json.dumps(dict(schema=1, id='fixture', backend='cuda',
         host={'system': system, 'processor': 'x86_64'}, cuda_architectures=['86'])))
     host = {'system': system, 'processor': 'AMD64'}
-    devices = [{'device': 0, 'backend': 'vulkan'},
+    devices = [{'device': 0, 'backend': 'level_zero'},
                {'device': 0, 'backend': 'cuda', 'compute_capability': [8, 6]}]
     result = component_availability(metadata=path, devices=devices, host=host)
     assert result['status'] == 'compatible'

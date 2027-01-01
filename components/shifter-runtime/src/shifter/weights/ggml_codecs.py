@@ -26,7 +26,7 @@ class Codec:
                     or self.group & (self.group - 1) or not 0 <= self.append <= 4
                     or not 0 <= self.shift <= 3):
                 raise ValueError("unsupported SQ or SHI block geometry")
-        elif not (2 <= self.bits <= 8 and (self.group, self.append, self.shift) == (1, 0, 0)):
+        elif not (2 <= self.bits <= 9 and (self.group, self.append, self.shift) == (1, 0, 0)):
             raise ValueError("unsupported INT block geometry")
 
     @property
@@ -85,8 +85,9 @@ class Arithmetic:
         rmax = -rmin - 1 if signed else (1 << rbits) - 1
         for q in (qmin, qmax):
             values = arithmetic.apply(codec, q, np.arange(rmin, rmax + 1, dtype=np.int32))
-            if np.any((values < -128) | (values > 127)):
-                raise ValueError("Shifter reconstruction exceeds the INT8 operand range")
+            limit = 1 << max(codec.bits - 1, 7)
+            if np.any((values < -limit) | (values >= limit)):
+                raise ValueError(f"Shifter reconstruction exceeds the INT{max(codec.bits, 8)} operand range")
         return arithmetic
 
     def apply(self, codec, base, state):
@@ -109,7 +110,7 @@ def _unpack(data, count, bits):
 
 
 def decode_packed(codec, arithmetic, packed, *, columns):
-    """Reference decode for one or more complete rows, including block padding checks."""
+    """Reference decode for one or more complete rows, including block padding checks. INT8, or INT16 for 9-bit codes."""
     elements, step = codec.layout
     size = len(packed)
     if columns <= 0 or columns % elements or size == 0 or size % (columns // elements * step):
@@ -133,4 +134,14 @@ def decode_packed(codec, arithmetic, packed, *, columns):
             sign = 1 << (state_bits - 1)
             state = (state ^ sign) - sign
         state = np.repeat(state, codec.group, axis=-1)
-    return arithmetic.apply(codec, base, state).astype(np.int8).reshape(-1, columns)
+    return arithmetic.apply(codec, base, state).astype(np.int8 if codec.bits <= 8 else np.int16).reshape(-1, columns)
+
+
+def bf16_bits(values):
+    """FP32 to BF16 words, to nearest even."""
+    words = np.ascontiguousarray(values, np.float32).view(np.uint32)
+    return ((words + np.uint32(0x7FFF) + ((words >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def bf16_values(words):
+    return (np.asarray(words).astype(np.uint32) << 16).view(np.float32)

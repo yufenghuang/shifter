@@ -344,6 +344,11 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
         }
         const unsigned top_scale_bits    = __shfl_sync(kMask, lane_scale, lane & ~3);
         const unsigned bottom_scale_bits = __shfl_sync(kMask, lane_scale, (lane & ~3) + 1);
+        // A policy that reads scattered rows says where their results go; otherwise a result takes its weight row's place.
+        const auto output_row = [&](int row) {
+            if constexpr (requires { row_policy.output_row(row0, row); }) return row_policy.output_row(row0, row);
+            else return row_policy.weight_row(row0, row, operands.rows);
+        };
         const float top_scale =
             __bfloat162float(__ushort_as_bfloat16(static_cast<std::uint16_t>(top_scale_bits)));
         const float bottom_scale =
@@ -364,8 +369,8 @@ __device__ __forceinline__ void pquant_a16_sliced_body(
             }
             const int local_token = token_mma * 8 + 2 * lid;
             const int token0      = token_begin + local_token;
-            const int row_a       = row_policy.weight_row(row0, gid, operands.rows);
-            const int row_b       = row_policy.weight_row(row0, gid + 8, operands.rows);
+            const int row_a       = output_row(gid);
+            const int row_b       = output_row(gid + 8);
             if constexpr (requires { epilogue.store_parts(destination, row_a, token0, sum.x, sum.y, top_scale); }) {
                 if (local_token < live_columns) {
                     epilogue.store_parts(destination, row_a, token0, sum.x, sum.y, top_scale);

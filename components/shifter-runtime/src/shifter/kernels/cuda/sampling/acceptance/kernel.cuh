@@ -429,32 +429,14 @@ __launch_bounds__(S::kSamplerGroupBlock) __global__ void speculative_sampling_gr
                     const int n            = workspace.dist_support[i];
                     const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
                     const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
-                    if (i < extent) {
-                        const int d = row_drafts[i];
-                        float pd    = 0.0f;
-                        for (int j = 0; j < n; ++j) {
-                            if (dist_idx[j] == d) {
-                                pd = dist_prob[j];
-                                break;
-                            }
-                        }
-                        const float u           = sampling_uniform(cfg.seed, L + i + 1,
-                                                                   kSamplePurposeSpeculativeAccept, 0u);
-                        const bool accept_draft = u < pd;
-                        if (accept_draft) {
-                            a = i + 1;
-                            continue;
-                        }
-                        const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                          kSamplePurposeSpeculativeCorrection, 0u);
-
-                        tstar = sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
-
-                        break;
+                    const int token = sampling_draw_token(dist_idx, dist_prob, n, cfg.seed, L + i,
+                                                          kSamplePurposeDecode);
+                    if (i < extent && token == row_drafts[i]) {
+                        a = i + 1;
+                        continue;
                     }
-                    const float u = sampling_uniform(cfg.seed, L + extent + 1,
-                                                     kSamplePurposeSpeculativeBonus, 0u);
-                    tstar         = sampling_pick_from_support(dist_idx, dist_prob, n, -1, u);
+                    tstar = token;
+                    break;
                 }
                 speculative_store_accept_result(row_drafts, k, row, a, tstar, row_tokens,
                                                 licensed_counts);

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
-    BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator,
+    BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, ValidationError, field_validator, model_validator,
 )
 
 
@@ -64,6 +64,83 @@ class PreparedDeployment(BaseModel):
     resolved_placements: dict[str, Any] = Field(default_factory=dict)
     caches: dict[str, int] = Field(default_factory=dict)
     cache_targets: dict[str, int] = Field(default_factory=dict)
+    companions: dict[str, str] = Field(default_factory=dict)       # role -> identity of the separate file
+    companion_files: dict[str, dict[str, str]] = Field(default_factory=dict)       # role -> its name, family and quantization, to read
+
+
+class LayerStage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    backend: Literal["cuda", "hip", "sycl"]
+    device_uuid: str
+    stop_layer: int = Field(gt=0, strict=True)
+    vram_limit_gib: int = Field(gt=0, strict=True)
+    ram_limit_gib: int | None = Field(default=None, gt=0, strict=True)      # its part of memory.ram_limit_gib, on all or none
+    expert_ram_mib: int | None = Field(default=None, gt=256, strict=True)
+
+
+HeadWeight = Annotated[float, Field(ge=0, strict=True, allow_inf_nan=False)]
+LayerShare = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+
+
+class HeadRowCounts(BaseModel):
+    """Exact LM head rows per stage, in stage order."""
+    model_config = ConfigDict(extra="forbid")
+    rows: list[Annotated[int, Field(ge=0, strict=True)]]
+
+
+class SplitDevice(BaseModel):
+    """A card an automatic layer split may use."""
+    model_config = ConfigDict(extra="forbid")
+    device_uuid: str                                # or a PCI address, or api:ordinal
+    vram_limit_gib: int | None = Field(default=None, gt=0, strict=True)     # default: what is free
+    layer_seconds: float | None = Field(default=None, gt=0)     # measured time of one layer; only the ratios matter
+
+
+class LayerSplit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # "auto" chooses cards and cuts from the free memory of the cards in `devices`, or of every discrete GPU.
+    stages: Annotated[list[LayerStage], Field(min_length=2)] | Literal["auto"]
+    devices: list[SplitDevice] | None = Field(default=None, min_length=2)
+    # auto: `devices` are candidates, of which the planner takes at least two in the order it finds best. fixed: all of them, in this order.
+    device_order: Literal["auto", "fixed"] = "auto"
+    layer_ratios: list[LayerShare] | None = None        # relative numbers of layers, one for each of `devices` in their fixed order
+    head_rows: Annotated[int, Field(gt=0, strict=True)] | Literal["even", "layers"] | list[HeadWeight] | HeadRowCounts | None = None
+    head_ratios: Literal["even", "layers"] | list[HeadWeight] | None = None
+    # Rows and a split LM head always cross through the shared host-mediated bridge; both values name it.
+    transport: Literal["auto", "generic"] = "auto"
+    relay_cpu: int = Field(default=-1, ge=-1, lt=1024, strict=True)
+    prefill_stage_tokens: int | None = Field(default=None, gt=8, le=8192, strict=True)
+    prefill_stage_edge_tokens: int | None = Field(default=None, gt=8, le=8192, strict=True)
+    retain_wide_expert_staging: bool = False
+
+    @model_validator(mode="after")
+    def check_head(self):
+        if self.head_rows is not None and self.head_ratios is not None:
+            raise ValueError("specify at most one of head_rows or head_ratios")
+        setting = self.head_ratios if self.head_ratios is not None else self.head_rows
+        stages = self.stages
+        if stages == "auto":
+            if self.device_order == "fixed":
+                if self.devices is None:
+                    raise ValueError("layer_split.device_order: fixed needs layer_split.devices")
+                stages = self.devices           # one stage on each, in this order
+            elif self.layer_ratios is not None or isinstance(setting, (int, list, HeadRowCounts)):
+                raise ValueError("shares belong to stages in a known order: give layer_split.devices with device_order: fixed; "
+                                 "a split that chooses its cards takes head_ratios even or layers")
+            elif setting is None or isinstance(setting, str):
+                return self
+            if self.layer_ratios is not None and len(self.layer_ratios) != len(stages):
+                raise ValueError(f"supply one layer share per device: {len(self.layer_ratios)} for {len(stages)}")
+            if type(setting) is int:
+                raise ValueError("one number of head rows belongs to explicit stages: use head_ratios or head_rows: {rows: [...]}")
+        elif self.devices is not None or self.device_order != "auto" or self.layer_ratios is not None:
+            raise ValueError("layer_split.devices, device_order and layer_ratios belong to stages: auto")
+        if isinstance(setting, HeadRowCounts):
+            if len(setting.rows) != len(stages):
+                raise ValueError("supply one row count per stage")
+        elif isinstance(setting, list) and (len(setting) != len(stages) or not any(setting)):
+            raise ValueError("supply one weight per stage with at least one positive weight")
+        return self
 
 
 class Profile(BaseModel):
@@ -85,6 +162,8 @@ class Profile(BaseModel):
     kernel_bindings: dict[str, str] = Field(default_factory=dict)
     region_bindings: dict[str, str] = Field(default_factory=dict)
     shi_execution: Literal["artifact", "three-product-dynamic"] = "artifact"
+    layer_split: LayerSplit | None = None
+    device_uuid: str | None = None
     device: int = Field(default=0, ge=0, strict=True)
     sampling_backend: Literal["auto", "native"] = "auto"
     cuda_graphs: bool = True
@@ -99,6 +178,23 @@ class Profile(BaseModel):
     speculative: dict[str, Any] = Field(default_factory=dict)
     vision: dict[str, Any] = Field(default_factory=dict)
     server: ServerSettings = Field(default_factory=ServerSettings)
+    # The files published beside `model` (weights.companions): set by a launch from a repository, never read from a file.
+    _listing: Any = PrivateAttr(default=None)
+
+    @field_validator("vision")
+    @classmethod
+    def validate_vision(cls, value):
+        checks = {"enabled": lambda v: type(v) is bool, "projector": lambda v: isinstance(v, (str, Path)) and bool(str(v)),
+                  "quant": lambda v: isinstance(v, str) and bool(v), "device_uuid": lambda v: isinstance(v, str) and bool(v),
+                  "load": lambda v: v in ("lazy", "eager"), "residency": lambda v: v in ("resident", "elastic"),
+                  "idle_timeout": lambda v: type(v) in (int, float) and 0 <= v < float("inf"),
+                  "max_image_tokens": lambda v: type(v) is int and v > 0, "precision": lambda v: v in ("auto", "bf16", "int8")}
+        for name, setting in value.items():
+            if name not in checks or not checks[name](setting):
+                raise ValueError(f"invalid vision.{name} setting")
+        if "idle_timeout" in value and value.get("residency") != "elastic":
+            raise ValueError("vision.idle_timeout needs vision.residency: elastic")
+        return value
 
     @field_validator("served_model_name")
     @classmethod
@@ -126,7 +222,7 @@ class Profile(BaseModel):
     def validate_scheduling(cls, value):
         allowed = {
             "max_sequences", "max_batch_tokens", "prefill_chunk_size",
-            "chunked_prefill", "max_output_rows",
+            "chunked_prefill", "max_output_rows", "prompt_lookup",
         }
         unknown = set(value) - allowed
         if unknown:
@@ -145,6 +241,8 @@ class Profile(BaseModel):
         chunked = value.get("chunked_prefill", True)
         if not isinstance(chunked, bool):
             raise ValueError("scheduling.chunked_prefill must be boolean")
+        if not isinstance(value.get("prompt_lookup", False), bool):
+            raise ValueError("scheduling.prompt_lookup must be boolean")
         batch, chunk = value.get("max_batch_tokens"), value.get("prefill_chunk_size")
         if isinstance(batch, int) and isinstance(chunk, int) and chunk > batch:
             raise ValueError("prefill_chunk_size cannot exceed max_batch_tokens")
@@ -158,7 +256,7 @@ class Profile(BaseModel):
         backing_modes = {
             "experts": {"auto", "device", "ram", "file"},
             "kv": {"auto", "device", "ram"},
-            "engram": {"auto", "ram", "file"},
+            "engram": {"auto", "ram", "file", "device"},
             "mtp_experts": {"auto", "device", "ram"},
         }
         for name, mode in value.items():
@@ -175,11 +273,15 @@ class Profile(BaseModel):
                 continue
             if name in {"vram_limit_gib", "ram_limit_gib"} and type(mode) is int and 0 < mode < (1 << 34):
                 continue
-            if name == "ssd_offload" and type(mode) is bool:
+            if name in {"ssd_offload", "cpu_experts"} and type(mode) is bool:
                 continue
             if name == "prefix_cache_mib" and type(mode) is int and mode > 0:
                 continue
+            if name == "expert_ram_mib" and type(mode) is int and 256 < mode < (1 << 34):
+                continue
             if name == "expert_file_io" and mode in ("buffered", "direct"):
+                continue
+            if name == "arbitration" and mode in ("native", "shared"):   # who sizes the expert tier and the KV cache
                 continue
             if name == "expert_profile" and isinstance(mode, str) and mode:
                 continue
@@ -192,9 +294,53 @@ class Profile(BaseModel):
     @classmethod
     def validate_dev_overrides(cls, value):
         intervals = {"g4_sliced_columns": (0, 32), "narrow_moe_columns": (0, 8),
-                     "expert_adapt_rounds": (0, (1 << 31) - 1)}
+                     "expert_adapt_rounds": (0, (1 << 31) - 1),
+                     # select CUDA kernels as for a card with fewer SMs or less L2
+                     "multiprocessor_ceiling": (1, 1024), "l2_ceiling_kib": (64, 1 << 20),
+                     # the block drafter's verify-window policy (DFlash2): see recipes/proposals.py
+                     "draft_penalty_pct": (0, 400), "window_prior_pct": (10, 200), "window_decay_pm": (500, 999),
+                     "window_weight_x10": (1, 200), "window_row_cost_pm": (0, 500), "window_quad_pm": (0, 100),
+                     "window_margin_pm": (0, 500), "window_confidence": (0, 1), "window_lowest": (1, 3),
+                     "window_trust": (0, 1), "window_trust_weight": (1, 1000), "window_time_price": (0, 2000), "draft_tree_temp": (5, 50),
+                     # streamed KV: recent tokens kept on the GPU, and slots of its block cache (0 = sized automatically)
+                     "kv_resident_tokens": (0, 1 << 24), "kv_cache_slots": (0, 1 << 16),
+                     # output-head rows the block drafter scores (0 = the whole head)
+                     "dflash2_head_rows": (0, 248320),
+                     # NVIDIA: 1 converts the drafter's matrices to INT8 at load instead of running them as its file stores
+                     # them, a control for comparisons.
+                     "dflash2_runtime_q8": (0, 1),
+                     "dflash2_causal": (0, 1), "dflash2_direct": (0, 1), "dflash2_chained": (0, 1),
+                     # NVIDIA, several sequences: 0 lets a row's arithmetic depend on how many rows share its pass
+                     "row_exact": (0, 1),
+                     # greedy verification screens the output head with a 1-bit copy; 2 also runs the full head and compares
+                     "screened_head": (0, 2),
+                     # AMD through HIP: 0 replays steps as graphs, 1 launches them as a chain, 2 to 4 check and time the chain
+                     "chain_launch": (0, 4),
+                     # AMD through HIP: 1 runs narrow windows on the kernels of kernels/hip/pass as the experiment does, 2 also steps
+                     # of one row and several sequences at once (both need row_exact)
+                     "narrow_pass": (0, 2),
+                     # its families with one activation scale a row instead of one per 128 columns: 1 linear attention, 2 full
+                     # attention, 4 experts
+                     "pass_row_scales": (0, 7)}
         for name, setting in value.items():
-            if name == "memory_log" and type(setting) is bool:
+            if name in {"memory_log", "cpu_offload", "expert_team_warm", "expert_exchange", "wide_pass"} and type(setting) is bool:
+                continue
+            # the CPU expert worker's thread team: seven CPU IDs, and its spin window after a request
+            if name == "expert_team_cores" and isinstance(setting, str) and (
+                    not setting or (len(setting.split(",")) == 7 and all(c.isdigit() for c in setting.split(",")))):
+                continue
+            if name == "expert_team_active_us" and type(setting) is int and 0 <= setting <= 50000:
+                continue
+            # the expert-offloading thresholds (recipes/types/memory/offload.py)
+            if name in {"expert_seed_tokens", "expert_admission_window"} and \
+                    type(setting) is int and 1 <= setting <= 2048:
+                continue
+            if name == "expert_overlap_us" and type(setting) is int and 0 <= setting <= 100000:
+                continue
+            if name == "expert_promotion_bytes" and type(setting) is int and 0 < setting <= (1 << 30):
+                continue
+            # AMD through HIP, the experimental baseline only: a Radiance container whose drafter replaces the draft file's
+            if name in {"dflash2_path", "dflash2_container"} and isinstance(setting, str):
                 continue
             if name == "capability_ceiling" and type(setting) is int and setting in (86, 89):
                 continue
@@ -275,6 +421,13 @@ def _mapping(loader, node, deep=False):
 _UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
 
 
+def _is_relative_file(value):
+    """A path relative to the profile, not `owner/repository[:QUANT]`."""
+    from shifter.weights.hub import is_hub_model
+
+    return isinstance(value, str) and not Path(value).is_absolute() and not is_hub_model(value)
+
+
 def load_profile(path: str | Path) -> Profile:
     path = Path(path).resolve(strict=True)
     try:
@@ -300,9 +453,13 @@ def load_profile(path: str | Path) -> Profile:
             data[key] = path.parent / value
     speculative = data.get("speculative")
     if isinstance(speculative, dict):
-        vocabulary = speculative.get("mtp_draft_vocabulary")
-        if isinstance(vocabulary, str) and not Path(vocabulary).is_absolute():
-            speculative["mtp_draft_vocabulary"] = str(path.parent / vocabulary)
+        for name in ("mtp_draft_vocabulary", "draft_model"):
+            value = speculative.get(name)
+            if _is_relative_file(value):
+                speculative[name] = str(path.parent / value)
+    vision = data.get("vision")
+    if isinstance(vision, dict) and _is_relative_file(vision.get("projector")):
+        vision["projector"] = str(path.parent / vision["projector"])
     try:
         return Profile.model_validate(data)
     except ValidationError as error:

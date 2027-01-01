@@ -4,6 +4,7 @@
 #include "shifter/kernels/cuda/linear/pquant/a16.cuh"
 #include "shifter/kernels/cuda/common/numeric/hadamard.cuh"
 #include <cooperative_groups.h>
+#include "shifter/recipes/types/cuda/native/core/device_capabilities.h"
 namespace shifter_native::ops::detail {
 // Each domain owns its represented BF16 pre-scale. Rotation rounds to BF16
 // before the existing post-rotation CI and flat A8 quantization.
@@ -295,7 +296,7 @@ bool launch_balanced_h512_a8_cooperative(
     if (cached_device != device) {
         int supported, sm_count, blocks_per_sm = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrCooperativeLaunch, device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+        sm_count = usable_multiprocessors(device);
         if (supported)
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, Threads, 0));
         resident_blocks = sm_count * blocks_per_sm;

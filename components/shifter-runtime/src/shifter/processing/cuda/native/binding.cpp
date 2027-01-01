@@ -43,9 +43,11 @@ public:
 
 using HistoryWindow = ops::SamplingHistoryWindow;
 using ops::full_vocabulary::FilterPlan;
+// Rows of one verified window, the pending token's included. `NativeGenerationSampler.verify_rows` declares it to the planner.
+constexpr int kVerifyRows = 16, kMostDrafts = kVerifyRows - 1;
 struct Controls {
     ops::SamplingConfig config;
-    int position, extent, drafts[15];
+    int position, extent, drafts[kMostDrafts];
     HistoryWindow window;
 };
 class NativeSampler {
@@ -53,6 +55,7 @@ class NativeSampler {
     DeviceContext device;
     int domain;
     bool first=true;
+    bool host_accept=false;      // the last verification copied each row's argmax and the host compares them
     bool graphs;
     bool full_vocabulary;
     float repeat_penalty;
@@ -64,7 +67,7 @@ class NativeSampler {
     cudaEvent_t ready=nullptr;
     struct BatchControl {
         ops::SamplingConfig config[8];
-        int positions[8], extents[8], drafts[8*15];
+        int positions[8], extents[8], drafts[8*kMostDrafts];
         HistoryWindow windows[8];
     };
     struct BatchResources {
@@ -162,6 +165,14 @@ public:
         CUDA_CHECK(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));device.synchronize();
     }
     int route() const { return filters() ? 2 : full_vocabulary ? 1 : 0; }
+    // The state of a new sampler of the same policy, for another request. Everything allocated stays.
+    void restart(unsigned long long seed) {
+        device.bind_to_current_thread();
+        if (uses_history()) CUDA_CHECK(cudaMemsetAsync(counts.data(),0,counts.size(),device.stream()));
+        adopted.clear();
+        host()->config.seed = seed;
+        first = true;
+    }
     ~NativeSampler(){device.bind_to_current_thread_noexcept();cudaStreamSynchronize(device.stream());if(ready)cudaEventDestroy(ready);}
     int sample(std::uintptr_t scores,int physical,const std::vector<int>& incoming,int window,std::uintptr_t producer,int purpose=-1){
         AllocationBudgetScope scope(budget);
@@ -184,7 +195,7 @@ public:
     }
 private:
     void validate_verify(std::uintptr_t scores,int physical,const std::vector<int>& proposals) const {
-        if(!scores||physical<domain||proposals.empty()||proposals.size()>15)
+        if(!scores||physical<domain||proposals.empty()||proposals.size()>kMostDrafts)
             throw std::invalid_argument("invalid native verification operands");
         for(int token:proposals)if(token<0||token>=domain)
             throw std::invalid_argument("proposal token outside vocabulary");
@@ -194,16 +205,21 @@ private:
         const int k=int(proposals.size());
         host()->extent=k;std::copy(proposals.begin(),proposals.end(),host()->drafts);
         begin(producer,incoming,window,int(incoming.size()-1));
+        // A greedy window without penalties accepts while the drafts equal the rows' argmax: the host compares k
+        // integers, where the card's acceptance kernels would rank every row again.
+        host_accept=!full_vocabulary&&host()->config.temperature<=0&&!uses_history();
         const auto execute = [&] {
             Tensor logits(reinterpret_cast<void*>(scores),device.device(),DType::BF16,{physical,k+1,1});
             auto raw=tensor(output,DType::I32,{k+1,1});auto licensed=tensor(output,DType::I32,{k+1,1},16*4);auto licensed_count=tensor(output,DType::I32,{1},32*4);
-            if(!full_vocabulary&&host()->config.temperature<=0&&!uses_history()){
+            if(host_accept){
                 auto flat=logits.view({physical,k+1});auto ids=raw.view({k+1});ops::argmax(flat,ids,domain,device.execution_view());
+                CUDA_CHECK(cudaMemcpyAsync(host_output.data(),output.data(),(k+1)*4,cudaMemcpyDeviceToHost,device.stream()));
+                return;
             }
             auto drafts=tensor(control,DType::I32,{k,1},offsetof(Controls,drafts));auto extent=tensor(control,DType::I32,{1},offsetof(Controls,extent));auto positions=tensor(control,DType::I32,{1},offsetof(Controls,position));
             const auto* config = static_cast<const ops::SamplingConfig*>(control.data());
             if (full_vocabulary)
-                ops::full_vocabulary::launch(logits,domain,config,positions,0,&drafts,&extent,licensed,&licensed_count,workspace,device.execution_view(),filters());
+                ops::full_vocabulary::launch(logits,domain,config,positions,ops::kSamplePurposeDecode,&drafts,&extent,licensed,&licensed_count,workspace,device.execution_view(),filters());
             else
                 ops::speculative_accept_greedy_drafts(raw,logits,drafts,extent,positions,licensed,licensed_count,domain,config,workspace,device.execution_view());
             CUDA_CHECK(cudaMemcpyAsync(host_output.data(),static_cast<const char*>(output.data())+16*4,17*4,cudaMemcpyDeviceToHost,device.stream()));
@@ -226,7 +242,15 @@ private:
     }
     std::pair<std::vector<int>,int> collect_verify(int k) {
         device.synchronize();
-        auto* values=static_cast<int*>(host_output.data());int n=values[16];
+        auto* values=static_cast<int*>(host_output.data());
+        if(host_accept){
+            int accepted=0;while(accepted<k&&values[accepted]==host()->drafts[accepted])++accepted;
+            const int next=values[accepted];
+            if(next<0||next>=domain)throw std::runtime_error("native verification row has no valid token");
+            std::vector<int> tokens(host()->drafts,host()->drafts+accepted);tokens.push_back(next);
+            first=false;return {std::move(tokens),accepted};
+        }
+        int n=values[16];
         if(n<1||n>k+1)throw std::runtime_error("native sampler returned invalid prefix length");
         if(values[n-1]<0||values[n-1]>=domain)throw std::runtime_error("native verification row has no valid token");
         first=false;return {std::vector<int>(values,values+n),n-1};
@@ -351,7 +375,7 @@ public:
                 if(raw_greedy){auto flat=logits.view({physical,(k+1)*int(n)});auto ids=raw.view({(k+1)*int(n)});ops::argmax(flat,ids,first.domain,first.device.execution_view());}
                 const auto* config = static_cast<const ops::SamplingConfig*>(b.controls.data());
                 if (first.full_vocabulary)
-                    ops::full_vocabulary::launch(logits,first.domain,config,positions,0,&drafts,&extents,licensed,&counts,b.arena,first.device.execution_view(),first.filters());
+                    ops::full_vocabulary::launch(logits,first.domain,config,positions,ops::kSamplePurposeDecode,&drafts,&extents,licensed,&counts,b.arena,first.device.execution_view(),first.filters());
                 else
                     ops::speculative_accept_greedy_drafts(raw,logits,drafts,extents,positions,licensed,counts,first.domain,
                         config,b.arena,first.device.execution_view());
@@ -390,14 +414,14 @@ public:
 };
 }
 void register_sampling(py::module_& m){
-    py::class_<ScoreStorage>(m, "ScoreStorage")
+    py::class_<ScoreStorage>(m, "ScoreStorage", py::module_local())
       .def(py::init<int, std::size_t>(), py::call_guard<py::gil_scoped_release>())
       .def(py::init([](int ordinal, std::size_t words, std::shared_ptr<AllocationBudget> budget) {
           AllocationBudgetScope scope(std::move(budget));
           return std::make_unique<ScoreStorage>(ordinal, words);
       }), py::call_guard<py::gil_scoped_release>())
       .def_property_readonly("address", &ScoreStorage::address);
-    py::class_<NativeSampler>(m,"NativeSampler")
+    py::class_<NativeSampler>(m,"NativeSampler", py::module_local())
       .def(py::init<int,int,float,int,float,float,float,float,unsigned long long>())
       .def(py::init<int,int,float,int,float,float,float,float,unsigned long long,bool>())
       .def(py::init<int,int,float,int,float,float,float,float,unsigned long long,bool,float>())
@@ -409,6 +433,7 @@ void register_sampling(py::module_& m){
               presence, frequency, seed, graphs, repeat, std::move(budget));
       }))
       .def_property_readonly("route", &NativeSampler::route)
+      .def("restart", &NativeSampler::restart, py::call_guard<py::gil_scoped_release>())
       .def("sample",&NativeSampler::sample,py::arg("scores"),py::arg("physical"),py::arg("history"),py::arg("window"),py::arg("stream"),py::arg("purpose")=-1)
       .def("sample_packed", &NativeSampler::sample_packed)
       .def("verify",&NativeSampler::verify)

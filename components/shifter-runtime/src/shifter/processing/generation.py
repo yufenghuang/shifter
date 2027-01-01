@@ -37,6 +37,14 @@ def _finite(name, value, low=None, high=None, open_low=False):
     return float(value)
 
 
+class ContextOverflow(OverflowError):
+    """A request longer than the context. ``output`` tokens were asked for; the service adds what the prompt and the context hold."""
+
+    def __init__(self, message, output=1):
+        super().__init__(message)
+        self.output, self.requested, self.limit = output, None, None
+
+
 def resolve_generation(body: Mapping[str, Any], defaults: Mapping[str, Any], locks: set[str], remaining: int) -> GenerationPolicy:
     aliases = {"max_completion_tokens": "max_tokens"}
     if "max_tokens" in body and "max_completion_tokens" in body:
@@ -51,7 +59,7 @@ def resolve_generation(body: Mapping[str, Any], defaults: Mapping[str, Any], loc
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("max_tokens must be a positive integer")
     if limit > remaining:
-        raise OverflowError("prompt and requested output exceed the context size")
+        raise ContextOverflow("prompt and requested output exceed the context size", limit)
     temperature = _finite("temperature", values["temperature"], 0)
     top_k = values["top_k"]
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0: raise ValueError("top_k must be a nonnegative integer")

@@ -1,6 +1,10 @@
 #include "shifter/recipes/types/cuda/native/core/buffer.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -15,11 +19,13 @@ void check(cudaError_t error, const char* operation) {
     }
 }
 
-void release_device(void* data, Device device) noexcept {
+void release_device(void* data, Device device, DeviceReservation& reservation) noexcept {
     if (data == nullptr) { return; }
     try {
         CudaDeviceScope scope(device);
+        const DeviceMemoryChange change(device.index());
         check(cudaFree(data), "cudaFree");
+        reservation.shrink(reservation.bytes());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "CUDA allocation cleanup failed: %s\n", error.what());
     }
@@ -62,9 +68,24 @@ CudaHostRegistration::CudaHostRegistration(ConstMemorySpan host, Device cuda_dev
     }
     CudaDeviceScope scope(cuda_device);
     if (host.bytes) {
-        check(cudaHostRegister(const_cast<void*>(host.data), host.bytes,
-                               read_only ? cudaHostRegisterReadOnly : cudaHostRegisterDefault),
-              "cudaHostRegister");
+        int registers_read_only = 0;
+        check(cudaDeviceGetAttribute(&registers_read_only, cudaDevAttrHostRegisterReadOnlySupported, cuda_device.index()),
+              "cudaDeviceGetAttribute");
+        if (read_only && !registers_read_only) {
+            // Without read-only registration the pages have to be writable while the driver pins them. Nothing writes to them.
+            const auto page = std::uintptr_t(::sysconf(_SC_PAGESIZE));
+            const auto first = reinterpret_cast<std::uintptr_t>(host.data) / page * page;
+            const auto length = (reinterpret_cast<std::uintptr_t>(host.data) + host.bytes + page - 1) / page * page - first;
+            auto* pages = reinterpret_cast<void*>(first);
+            if (::mprotect(pages, length, PROT_READ | PROT_WRITE)) throw std::runtime_error("cannot open host pages for registration");
+            const auto status = cudaHostRegister(const_cast<void*>(host.data), host.bytes, cudaHostRegisterDefault);
+            ::mprotect(pages, length, PROT_READ);
+            check(status, "cudaHostRegister");
+        } else {
+            check(cudaHostRegister(const_cast<void*>(host.data), host.bytes,
+                                   read_only ? cudaHostRegisterReadOnly : cudaHostRegisterDefault),
+                  "cudaHostRegister");
+        }
     }
     try {
         view_ = map_host(host, cuda_device);
@@ -90,6 +111,7 @@ CudaHostRegistration& CudaHostRegistration::operator=(CudaHostRegistration&& oth
 DeviceBuffer::DeviceBuffer(Device device, std::size_t bytes) : bytes_(bytes), device_(device) {
     CudaDeviceScope scope(device);
     if (bytes != 0) {
+        const DeviceMemoryChange change(device.index());
         reservation_ = DeviceReservation(bytes);
         const auto error = cudaMalloc(&data_, bytes);
         if (error == cudaErrorMemoryAllocation) {
@@ -100,7 +122,7 @@ DeviceBuffer::DeviceBuffer(Device device, std::size_t bytes) : bytes_(bytes), de
     }
 }
 
-DeviceBuffer::~DeviceBuffer() { release_device(data_, device_); }
+DeviceBuffer::~DeviceBuffer() { release_device(data_, device_, reservation_); }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
@@ -108,7 +130,7 @@ DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
-        release_device(data_, device_);
+        release_device(data_, device_, reservation_);
         data_   = std::exchange(other.data_, nullptr);
         bytes_  = std::exchange(other.bytes_, 0);
         device_ = std::exchange(other.device_, {});

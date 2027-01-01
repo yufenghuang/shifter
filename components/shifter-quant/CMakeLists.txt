@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ShifterQuant VERSION 0.2.0 LANGUAGES C CXX)
+project(ShifterQuant VERSION 0.3.0 LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
@@ -45,15 +45,16 @@ if(SHIFTER_QUANT_ENABLE_CUDA)
         set(shifter_e0_built ON)
         find_package(Python3 COMPONENTS Interpreter REQUIRED)
         find_program(SHIFTER_QUANT_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)
+        find_program(SHIFTER_QUANT_NVDISASM NAMES nvdisasm HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)     # started by cuobjdump
         set(e0_original ${CMAKE_CURRENT_BINARY_DIR}/e0m3-original.so)
         set(e0_library ${CMAKE_CURRENT_BINARY_DIR}/libshifter_quant_e0m3.so)
         add_custom_command(OUTPUT ${e0_library}
-            COMMAND ${CMAKE_CUDA_COMPILER} -O3 -std=c++17 --no-compress -shared
+            COMMAND ${CMAKE_CUDA_COMPILER} $<$<BOOL:${CMAKE_CUDA_HOST_COMPILER}>:-ccbin=${CMAKE_CUDA_HOST_COMPILER}> -O3 -std=c++17 --no-compress -shared
                 -Xcompiler=-fPIC -gencode arch=compute_120a,code=sm_120a
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/e0m3.cu -o ${e0_original}
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/include/shifter_quant/cuda/tools/specialize_e0m3.py"
                 ${e0_original} ${e0_library} --cuobjdump "${SHIFTER_QUANT_CUOBJDUMP}"
-            DEPENDS src/e0m3.cu src/e0m3_internal.cuh include/shifter_quant/cuda/tools/specialize_e0m3.py VERBATIM)
+            DEPENDS src/e0m3.cu src/e0m3_internal.cuh include/shifter_quant/cuda/tools/specialize_e0m3.py VERBATIM COMMAND_EXPAND_LISTS)
         add_custom_target(shifter_quant_e0m3 ALL DEPENDS ${e0_library})
     endif()
 else()

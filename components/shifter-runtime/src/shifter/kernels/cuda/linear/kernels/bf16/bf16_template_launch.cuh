@@ -34,9 +34,11 @@ void launch_bf16_a16_gemv(const Bf16A16Operands& p, Output output, Epilogue epil
             throw std::invalid_argument("BF16 GEMV activation exceeds shared memory capacity");
         bytes = p.k * 2;
         if (bytes + static_bytes > 48 * 1024) {
-            static const auto status = cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dynamic);
-            CUDA_CHECK(status);
+            common::per_device([] {
+                CUDA_CHECK(cudaFuncSetAttribute(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dynamic));
+                return 0;
+            });
         }
     }
     kernel<<<p.rows / Schedule::kBlockRows, Schedule::kThreads, bytes, stream>>>(

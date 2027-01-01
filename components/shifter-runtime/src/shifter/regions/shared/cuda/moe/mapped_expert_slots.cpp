@@ -25,7 +25,7 @@ bool MappedExpertSlots::supported(const WeightBankLayout& bank) {
     default:
         return false;
     }
-    if (bank.region.count < 2 || bank.region.count > 256)
+    if (bank.region.count < 2 || bank.region.count > unsigned(cuda_slots::kMaxSlotExperts))
         return false;
     for (auto plane : {bank.codes, bank.high, bank.scales}) {
         if (plane.expert_bytes && (plane.expert_stride != plane.expert_bytes ||

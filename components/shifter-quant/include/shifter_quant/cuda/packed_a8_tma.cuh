@@ -10,10 +10,11 @@
 #include <type_traits>
 namespace shifter_native::ops::detail {
 struct alignas(128) PquantS8TmaDescriptors { CUtensorMap activation[4],weight; };
-template <class Schedule>
+// INT32 accumulators take INT8 products; FP32 accumulators take BF16 products of tiles with the same bytes a row.
+template <class Schedule, class Sum>
 __device__ __forceinline__ void
 pquant_s8_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t* weight_stage,
-                      int (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4], int warp,
+                      Sum (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4], int warp,
                       int lane) {
     constexpr int BK        = Schedule::kBlockK;
     const int warp_token    = warp / Schedule::kWarpsRows;
@@ -23,6 +24,10 @@ pquant_s8_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t
     const int a_column_byte = (a_matrix >> 1) * 16;
     const int b_row_offset  = lane & 7;
     const int b_column_byte = ((lane >> 3) & 1) * 16;
+    const auto multiply = [](auto&&... operands) {
+        if constexpr (std::is_same_v<Sum, float>) common::mma_bf16(operands...);
+        else common::mma_s8(operands...);
+    };
     auto load_fragments     = [&](int k_step, unsigned(&a_fragments)[Schedule::kMmaTokens][4],
                               unsigned(&b_fragments)[Schedule::kMmaRows][2]) {
 #pragma unroll
@@ -58,7 +63,7 @@ pquant_s8_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    common::mma_s8(
+                    multiply(
                         accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
                         accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
                         a_fragments[slot][mma_token][0], a_fragments[slot][mma_token][1],
@@ -77,7 +82,7 @@ pquant_s8_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t
             for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
 #pragma unroll
                 for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
-                    common::mma_s8(
+                    multiply(
                         accumulators[mma_token][mma_row][0], accumulators[mma_token][mma_row][1],
                         accumulators[mma_token][mma_row][2], accumulators[mma_token][mma_row][3],
                         a_fragments[mma_token][0], a_fragments[mma_token][1],

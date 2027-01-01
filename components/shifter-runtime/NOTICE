@@ -1,9 +1,15 @@
 Shifter Engine
 
-Portions of the native CUDA implementation is derived from NInfer, licensed
+Portions of the native CUDA implementation are derived from NInfer, licensed
 under Apache-2.0. Original source notices and bundled third-party licenses are
 preserved under third_party/attribution and the required dependency folders.
 
 The optional CUDA rejection sampling implementation is adapted from vLLM,
 Copyright contributors to the vLLM project, licensed under Apache-2.0.
 https://github.com/vllm-project/vllm
+
+The AMD HIP backend contains code from Radiance (https://codeberg.org/StillDeadcode/radiance), version 2.13.0,
+Copyright 2026 Deadcode and the radiance contributors, licensed under Apache-2.0. Its LICENSE and NOTICE are kept beside the code:
+  src/shifter/kernels/hip/pass                          kernels, chain and launch support (modified)
+  src/shifter/recipes/types/hip/native/aql/radiance     packet submission through HSA queues (modified)
+Changed files say so at their top or at the changed place.

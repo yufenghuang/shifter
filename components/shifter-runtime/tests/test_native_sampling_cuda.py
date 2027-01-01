@@ -1,4 +1,7 @@
 """GPU regressions for the recipe's narrow native sampling operations."""
+import importlib.util
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +12,14 @@ from shifter.processing.sampling import GenerationSampler
 torch = pytest.importorskip('torch')
 pytest.importorskip('shifter._cuda')
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA device required')
+
+
+_folder = Path(__file__).resolve().parents[3] / "tools/probes"
+sys.path.insert(0, str(_folder))
+_spec = importlib.util.spec_from_file_location("sampler_calibration_probe", _folder / "sampler_calibration_probe.py")
+probe = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(probe)
+sys.path.remove(str(_folder))
 
 
 def policy(**updates):
@@ -199,3 +210,54 @@ def test_batched_graph_reuses_scores_with_new_histories(batch):
                 [v.data_ptr() for v in scores], scores.shape[-1], proposals,
                 histories, [-1]*batch, producer.cuda_stream)
             assert actual == expected
+
+
+@pytest.mark.parametrize("options", [
+    dict(temperature=1.0), dict(temperature=0.7, top_p=0.9), dict(temperature=0.6, top_k=20, top_p=0.95),
+    dict(temperature=1.0, presence_penalty=0.5, frequency_penalty=0.01)])
+def test_window_draws_follow_their_rows(options):
+    """A row's token is a draw from its own scores, whether a proposal matched it or not."""
+    native = pytest.importorskip("shifter._cuda")
+    window, calibration = sampler(seed=29, **options), probe.Calibration()
+    # The random number of a draw depends on the seed and the position, so the history must grow as a request's does.
+    generator, history = torch.Generator("cuda").manual_seed(4), [1, 2, 3]
+    for _ in range(3000):
+        rows = (1.5 * torch.randn(4, 65, device="cuda", generator=generator)).bfloat16()
+        proposals = rows[:3].argmax(-1).tolist()
+        view = scores_on_current_stream(rows)
+        ((committed, accepted),) = native.NativeSampler.verify_many(
+            [window._native_for(view)], [rows.data_ptr()], 65, [proposals], [history], [-1], view.producer_stream)
+        assert list(committed[:accepted]) == proposals[:accepted] and len(committed) == accepted + 1
+        host = rows.float().cpu().numpy()
+        for i, token in enumerate(committed):
+            p = probe.probabilities(host[i], [*history, *committed[:i]], window.policy)
+            calibration.add("case", i, p, token, proposals[i] if i < 3 else None)
+        history.extend(committed)
+    report = calibration.report(1e-4)
+    assert calibration.outside == 0
+    assert all(row["passed"] is not False for row in report) and sum(row["passed"] is True for row in report) >= 3, report
+
+
+@pytest.mark.parametrize("options", [
+    dict(temperature=1.0), dict(temperature=0.7, top_p=0.9), dict(temperature=0.6, top_k=20, top_p=0.95),
+    dict(temperature=0.8, top_k=40, min_p=0.02), dict(temperature=1.0, presence_penalty=0.5, frequency_penalty=0.01),
+    dict(temperature=0.6, repeat_penalty=1.1)])
+def test_a_seeded_answer_does_not_depend_on_the_rounds(options):
+    """Windows of any length, right or wrong proposals, commit the tokens that single draws give."""
+    window, single = sampler(seed=31, **options), sampler(seed=31, **options)
+    generator = torch.Generator("cuda").manual_seed(5)
+    scores = (3 * torch.randn(96, 65, device="cuda", generator=generator)).bfloat16()
+    expected = [1, 2, 3]
+    for row in scores[:80]:
+        expected.append(int(single.sample(row, expected)))
+    history, round_index = [1, 2, 3, int(window.sample(scores[0], [1, 2, 3]))], 0
+    while len(history) < 70:
+        at, count = len(history) - 3, round_index % 8
+        proposals = expected[len(history):len(history) + count]
+        if round_index % 3 == 0 and count:
+            proposals[-1] = (proposals[-1] + 1) % 65
+        committed, accepted = window.verify(scores[at:at + count + 1], history, proposals)
+        assert accepted == count - (round_index % 3 == 0 and count > 0)
+        history.extend(committed)
+        round_index += 1
+    assert history == expected[:len(history)]

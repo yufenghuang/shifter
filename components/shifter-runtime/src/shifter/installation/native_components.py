@@ -18,6 +18,29 @@ _active_metadata = None
 logger = logging.getLogger(__name__)
 
 
+_BUILD_SWITCH = {"_cuda": "SHIFTER_BUILD_CUDA", "_hip": "SHIFTER_BUILD_HIP",
+                 "_sycl_intel": "SHIFTER_BUILD_SYCL", "_sycl_intel_prefill": "SHIFTER_BUILD_SYCL", "_transfer_sycl": "SHIFTER_BUILD_SYCL"}
+
+
+def compiled_module(name):
+    """`shifter.<name>`, a compiled backend of this installation. One that was not built is an error that names its build switch."""
+    package = sys.modules["shifter"]
+    if (module := getattr(package, name, None)) is not None:
+        return module
+    try:
+        return import_module(f"shifter.{name}")
+    except ModuleNotFoundError as error:
+        if error.name != f"shifter.{name}":
+            raise
+        switch = _BUILD_SWITCH[name]
+        raise RuntimeError(f"this installation has no {switch.rpartition('_')[2]} backend (shifter.{name}): "
+                           f"install a build made with {switch}=ON, see docs/install.md") from error
+    except ImportError as error:                # built, but a library of the vendor's runtime is not on this machine
+        hint = (". This Python brings an older C++ library than the backend was built with: install Shifter into an environment "
+                "of the system's Python, or update the environment's libstdc++") if "GLIBCXX_" in str(error) else ""
+        raise RuntimeError(f"the {_BUILD_SWITCH[name].rpartition('_')[2]} backend cannot be loaded: {error}{hint}") from error
+
+
 def architecture_supports(architecture, capability):
     """Match an installed CMake CUDA target, including its forward-compatible PTX.
 
@@ -106,6 +129,21 @@ def component_availability(device=0, *, metadata=None, devices=None, host=None):
                       'no compatible installed native implementation for this device'}
 
 
+_warned = set()
+
+
+def _warn_of_portable_code(ordinals):
+    """A build for several architectures leaves out what its oldest one lacks. It runs on a newer card, correct and much slower: say so."""
+    if not _general_metadata.is_file() or json.loads(_general_metadata.read_text()).get("features", {}).get("tma") is not False:
+        return
+    from .devices import cuda_devices
+    if new := [row for row in cuda_devices() if row["device"] in ordinals - _warned and row.get("backend", "cuda") == "cuda" and row["compute_capability"][0] >= 12]:
+        _warned.update(row["device"] for row in new)
+        logger.warning("GPU %s runs the portable CUDA code, which decodes about a quarter slower there than the code for its architecture. Install "
+                       "a wheel that holds the Blackwell backend, or build with CMAKE_CUDA_ARCHITECTURES=120a-real (docs/install.md).",
+                       ", ".join(str(row["device"]) for row in new))
+
+
 def activate_cuda_backend(ordinals):
     """Select one native CUDA backend for all devices used by this server."""
     global _active_metadata
@@ -119,6 +157,7 @@ def activate_cuda_backend(ordinals):
             return
         candidates = _specialized_components()
         if not candidates:
+            _warn_of_portable_code(ordinals)
             return
         from .devices import cuda_devices
 
@@ -141,6 +180,7 @@ def activate_cuda_backend(ordinals):
         if partially_compatible:
             logger.warning("Using the general CUDA backend for this process. Selecting an optimized "
                            "component requires compatibility with every serving device and a fresh CUDA import.")
+        _warn_of_portable_code(ordinals)
 
 
 def active_cuda_availability(device):

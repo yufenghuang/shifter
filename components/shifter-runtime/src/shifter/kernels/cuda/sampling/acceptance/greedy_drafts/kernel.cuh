@@ -115,31 +115,12 @@ __launch_bounds__(S::kSamplerBlock) __global__ void speculative_accept_greedy_dr
                                                 row_drafts, i);
         }
         if (tid == 0 && done_sh == 0) {
-            const int L = L_sh;
-            if (i < extent) {
-                const int d = row_drafts[i];
-                float pd    = 0.0f;
-                for (int j = 0; j < n_support; ++j) {
-                    if (cand_idx[j] == d) {
-                        pd = prob[j];
-                        break;
-                    }
-                }
-                const float u =
-                    sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
-                if (u < pd) {
-                    a_sh = i + 1; // accept drafts[i], keep verifying
-                } else {
-                    const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                      kSamplePurposeSpeculativeCorrection, 0u);
-                    tstar_sh       = sampling_pick_from_support(cand_idx, prob, n_support, d, ur);
-                    done_sh        = 1;
-                }
+            const int token = sampling_draw_token(cand_idx, prob, n_support, cfg.seed, L_sh + i,
+                                                  kSamplePurposeDecode);
+            if (i < extent && token == row_drafts[i]) {
+                a_sh = i + 1; // the draft is the draw: keep verifying
             } else {
-                // Every draft accepted: bonus token from the last verify column.
-                const float u =
-                    sampling_uniform(cfg.seed, L + extent + 1, kSamplePurposeSpeculativeBonus, 0u);
-                tstar_sh = sampling_pick_from_support(cand_idx, prob, n_support, -1, u);
+                tstar_sh = token;
                 done_sh  = 1;
             }
         }

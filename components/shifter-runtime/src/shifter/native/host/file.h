@@ -35,6 +35,8 @@ public:
 
     // Buffered exact read. A missing required byte is an error.
     void read_exact(std::uint64_t offset, std::span<std::byte> destination) const;
+    // Starts reading a range into the page cache and does not wait. Only a hint; a direct file ignores it.
+    void expect(std::uint64_t offset, std::size_t bytes) const noexcept;
     // Read an aligned window, including a possible short final block.
     [[nodiscard]] std::size_t read_window(std::uint64_t offset,
                                           std::span<std::byte> destination) const;

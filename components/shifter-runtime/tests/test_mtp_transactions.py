@@ -51,7 +51,7 @@ def test_admission_requires_exclusive_live_lease(admitted):
 
 
 class BatchProgram(Program):
-    def draft_batch(self, slots, pending, count):
+    def draft_batch(self, slots, pending, count, overlapped=False):
         self.calls.append(('draft_batch', tuple(slots), tuple(pending), count))
         return [[2, 3, 4][:count] for _ in slots]
     def commit_batch(self, slots, counts):

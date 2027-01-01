@@ -1,5 +1,6 @@
 #include "shifter/regions/shared/cuda/gdn_input/projected_conv.h"
 #include "shifter/recipes/types/cuda/native/core/device.h"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 #include "shifter/recipes/types/cuda/native/core/platform.h"
 #include "shifter/regions/shared/cuda/gdn_input/kernels/conv.cuh"
 #include <cuda_bf16.h>
@@ -24,6 +25,8 @@ __global__ void gdn_projected_conv_kernel(
         value_rows = ValueRows;
     }
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (!threadIdx.x) pdl::trigger_dependents();
+    pdl::wait_for_dependencies();
     if (row >= channels) { return; }
     const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
     if constexpr (StaticWidth != 0) { width = StaticWidth; }
@@ -68,6 +71,36 @@ __global__ void gdn_projected_conv_kernel(
     }
 }
 
+// The same for windows that are draft trees: the three inputs in front of a column are its ancestors', then the text's.
+__global__ void gdn_projected_conv_tree(const __nv_bfloat16* __restrict__ projected, const __nv_bfloat16* __restrict__ conv_weight,
+                                        const __nv_bfloat16* __restrict__ state_read, const std::int64_t* __restrict__ source_offsets,
+                                        __nv_bfloat16* __restrict__ query, __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value,
+                                        int width, int query_rows, int key_rows, int value_rows, const WindowTreeRows* __restrict__ trees) {
+    if (!threadIdx.x) pdl::trigger_dependents();
+    pdl::wait_for_dependencies();
+    const int channels = query_rows + key_rows + value_rows, row = int(blockIdx.x * blockDim.x + threadIdx.x), window = int(blockIdx.y);
+    if (row >= channels) return;
+    const auto* state = state_read + source_offsets[window] / 2;
+    const auto* rows = projected + std::int64_t(window) * width * channels;
+    float w[4], line[3 + window_tree::kRows];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = __bfloat162float(conv_weight[std::int64_t(j) * channels + row]);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) line[j] = __bfloat162float(state[std::int64_t(j) * channels + row]);
+    for (int t = 0; t < width; ++t) line[3 + t] = __bfloat162float(rows[std::int64_t(t) * channels + row]);
+    const auto& tree = trees[window];
+    for (int t = 0; t < width; ++t) {
+        const int depth = tree.position[t] - tree.slot[0];
+        const unsigned path = tree.path[t];
+        const auto at_back = [&](int back) { return line[3 + (back <= depth ? int(window_tree::on_path(path, depth - back)) : depth - back)]; };
+        const __nv_bfloat16 output = causal_conv4_silu(w[0], w[1], w[2], w[3], at_back(3), at_back(2), at_back(1), line[3 + t]);
+        const std::int64_t column = std::int64_t(window) * width + t;
+        if (row < query_rows) query[column * query_rows + row] = output;
+        else if (row < query_rows + key_rows) key[column * key_rows + row - query_rows] = output;
+        else value[column * value_rows + row - query_rows - key_rows] = output;
+    }
+}
+
 template <int Channels, int QueryRows, int KeyRows, int ValueRows, class Publish>
 void launch(const Tensor& projected, const Tensor& conv_weight,
             const ConstStateFieldView& state_read, const Tensor& valid_columns, Tensor& query,
@@ -99,8 +132,8 @@ void launch(const Tensor& projected, const Tensor& conv_weight,
     const int channels = Channels ? Channels : projected.ne[0];
     const dim3 grid((channels + kDefaultThreads - 1) / kDefaultThreads,
                     static_cast<unsigned>(batch));
-    gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0>
-        <<<grid, kDefaultThreads, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_overlapped({grid, dim3(kDefaultThreads), 0, stream},
+            gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0, Publish>,
             static_cast<const __nv_bfloat16*>(projected.data),
             static_cast<const __nv_bfloat16*>(conv_weight.data),
             reinterpret_cast<const __nv_bfloat16*>(
@@ -111,8 +144,7 @@ void launch(const Tensor& projected, const Tensor& conv_weight,
             static_cast<const std::int64_t*>(state_read.records.byte_offsets.data),
             static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
             static_cast<__nv_bfloat16*>(value.data), width, publish, channels,
-            query.ne[0], key.ne[0], value.ne[0]);
-    CUDA_CHECK(cudaGetLastError());
+            query.ne[0], key.ne[0], value.ne[0]));
 }
 
 template <class Publish>
@@ -161,7 +193,18 @@ void launch_gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& c
 void launch_gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_weight,
                                       const ConstStateFieldView& conv_states,
                                       const Tensor& valid_columns, Tensor& query, Tensor& key,
-                                      Tensor& value, cudaStream_t stream) {
+                                      Tensor& value, cudaStream_t stream, const WindowTreeRows* trees) {
+    if (trees) {
+        const int width = conv_record.ne[1], channels = conv_record.ne[0];
+        if (valid_columns.data || width > int(window_tree::kRows) || query.ne[0] + key.ne[0] + value.ne[0] != channels)
+            throw std::invalid_argument("invalid draft trees of a GDN convolution");
+        CUDA_CHECK(pdl::launch_overlapped({dim3((channels + 255) / 256, unsigned(conv_record.ne[2])), dim3(256), 0, stream}, gdn_projected_conv_tree,
+            static_cast<const __nv_bfloat16*>(conv_record.data), static_cast<const __nv_bfloat16*>(conv_weight.data),
+            reinterpret_cast<const __nv_bfloat16*>(static_cast<const std::byte*>(conv_states.records.storage.data) + conv_states.field.tensor.region.offset),
+            static_cast<const std::int64_t*>(conv_states.records.byte_offsets.data), static_cast<__nv_bfloat16*>(query.data),
+            static_cast<__nv_bfloat16*>(key.data), static_cast<__nv_bfloat16*>(value.data), width, int(query.ne[0]), int(key.ne[0]), int(value.ne[0]), trees));
+        return;
+    }
     dispatch(conv_record, conv_weight, conv_states, valid_columns, query, key, value,
              NoHistoryPublish{}, stream);
 }

@@ -1,5 +1,6 @@
 #include "shifter/native/include/shifter_native/ops/activation_policy.h"
 #include "shifter/native/include/shifter_native/ops/projection_phase.h"
+#include "shifter/kernels/cuda/linear/pquant/float_rows.h"
 #include "shifter/kernels/cuda/linear/pquant/verifier_schedule.h"
 #include "shifter/kernels/cuda/common/cuda/memory.cuh"
 #include "shifter/kernels/cuda/linear/pquant/products/products.h"
@@ -299,6 +300,10 @@ __global__ __launch_bounds__(256,2) void repeated_tail_streaming_gemv(PquantOper
 }
 
 template<class F> void rotated_projection(const Tensor& x,const Weight& w,MemoryArena& ws,cudaStream_t stream,F run) {
+    if(w.half_rotated_input) {
+        if(!takes_half_rotated_input(w,x.ne[1]))throw std::logic_error("this projection cannot finish a rotation");
+        Weight plain=w;plain.rotation_signs=nullptr;run(x,plain);CUDA_CHECK(cudaGetLastError());return;
+    }
     auto scope=ws.scope();auto input=ws.alloc(DType::BF16,{w.k,x.ne[1]},256);
     rotate_pquant_bf16_input(x,w,input,stream);
     Weight plain=w;plain.rotation_signs=nullptr;run(input,plain);CUDA_CHECK(cudaGetLastError());
@@ -326,9 +331,9 @@ void contract(const Tensor& x,const Weight& w,Output out,Epilogue ep,MemoryArena
         } else if(x.ne[1]==1)launch_pquant_a16<true,1>(p,out,ep,stream,rows);
         else launch_pquant_a16<true,4>(p,out,ep,stream,rows);
     } else {
-        const auto p=pquant_operands(x,w);
+        const auto p=pquant_operands(x,w,w.half_rotated_input);
         if(channel_bf16_gemv_supported(w,x.ne[1])) {
-            launch_channel_bf16_gemv(p,out,ep,stream,rows,w.unit_pquant_input_scales);
+            launch_channel_bf16_gemv(p,out,ep,stream,rows,w.unit_pquant_input_scales,channel_window_mma_supported(w,x.ne[1]));
         } else if(mode == ProjectionActivation::A8) {
             if(!ws)throw std::invalid_argument("pquant A8 requires caller-owned workspace");
             auto scope=ws->scope();
@@ -371,10 +376,14 @@ __global__ void embedding_kernel(const int* ids,PquantOperands p,__nv_bfloat16* 
     out[i]=__float2bfloat16_rn(float(code)*__bfloat162float(s[row%128])*__bfloat162float(s[128+col]));
 }
 }
+bool takes_half_rotated_input(const Weight& w, int tokens) {
+    return w.k == 2048 && w.rotation_signs && !w.pre_rotation_scales && tokens <= kWindowColumns && channel_window_mma_supported(w, tokens) &&
+           channel_window_stream_supported<2048>(w.qdata, w.n, tokens);
+}
 void rotate_pquant_bf16_input(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     constexpr int rot_threads=256;
     if(x.ne[1]>=17)rotate_h512_warp_bf16<<<(x.ne[1]*(w.k/512)+rot_threads/32-1)/(rot_threads/32),rot_threads,0,stream>>>(static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(out.data),w.k,x.ne[1]);
-    else rotate_h512_bf16<<<dim3(w.k/512,x.ne[1]),512,0,stream>>>(static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(out.data),w.k);
+    else CUDA_CHECK(pdl::launch_overlapped({dim3(w.k/512,x.ne[1]),512,0,stream},rotate_h512_bf16,static_cast<const __nv_bfloat16*>(x.data),static_cast<const __nv_bfloat16*>(w.rotation_signs),static_cast<__nv_bfloat16*>(out.data),w.k));
     CUDA_CHECK(cudaGetLastError());
 }
 void rotate_pquant_input(const Tensor& x,const Weight& w,float* out,cudaStream_t stream) {
@@ -1040,6 +1049,7 @@ void hc_down_a8(const Weight& w, int tokens, MemoryArena& ws, Tensor& out, cudaS
 }
 
 void pquant_linear(const Tensor& x,const Weight& w,Tensor& out,MemoryArena* ws,cudaStream_t stream,bool allow_a8,bool allow_a4) {
+    if (float_rows_weight(w)) return float_split(x, w, {&out, 1}, ws, stream);
     if (w.signed_product_count && !signed_products_use_a4(w, x.ne[1])) {
         const auto product = direct_signed_product_decode(w, x.ne[1], allow_a8);
         if (product.codes)
@@ -1248,6 +1258,7 @@ void pquant_swiglu(const Tensor& x,const Weight& w,Tensor& out,MemoryArena& ws,c
     contract(x,w,LinearBf16Output{static_cast<__nv_bfloat16*>(out.data),w.n/2},SwiGluPairEpilogue{},&ws,stream,SwiGluBranchRows<1>{},allow_a8);
 }
 void pquant_split(const Tensor& x,const Weight& w,std::span<const Tensor> outputs,MemoryArena* ws,cudaStream_t stream,bool allow_a8) {
+    if (float_rows_weight(w)) return float_split(x, w, outputs, ws, stream);
     if (w.signed_product_count && !signed_products_use_a4(w, x.ne[1]))
         return with_signed_product_int8(w, *ws, stream, [&](const Weight& plain) {
             pquant_split(x, plain, outputs, ws, stream, allow_a8);

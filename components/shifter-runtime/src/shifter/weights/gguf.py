@@ -53,6 +53,23 @@ class Directory:
         if not skip:
             return raw.decode("utf-8")
 
+    def strings(self, count, *, limit):
+        """`count` strings, as `string` reads each.  A tokenizer holds hundreds of thousands: this asks the file for its
+        position once a string too few times to matter."""
+        read, values = self.file.read, []
+        for _ in range(count):
+            length = read(8)
+            if len(length) != 8:
+                raise ValueError("truncated GGUF")
+            size = int.from_bytes(length, "little")
+            if size > limit:
+                raise ValueError("GGUF string exceeds supported length")
+            data = read(size)
+            if len(data) != size:
+                raise ValueError("truncated GGUF")
+            values.append(data.decode("utf-8"))
+        return values
+
     def array_subtype(self):
         position = self.file.tell()
         subtype, = self.unpack("I")
@@ -75,7 +92,7 @@ class Directory:
             raise ValueError("GGUF metadata array exceeds supported length")
         if subtype == _STRING:
             if not skip:
-                return [self.string(limit=32 * 1024 * 1024) for _ in range(count)]
+                return self.strings(count, limit=32 * 1024 * 1024)
             for _ in range(count):
                 self.string(skip=True)
             return None

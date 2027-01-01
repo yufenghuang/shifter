@@ -23,6 +23,11 @@ AllocationBudgetScope::~AllocationBudgetScope() { active_budget = std::move(prev
 
 const std::shared_ptr<AllocationBudget>& active_allocation_budget() { return active_budget; }
 
+RegionLedger::Id& current_region() noexcept {
+    thread_local RegionLedger::Id id = 0;
+    return id;
+}
+
 std::size_t host_available() {
     if (!active_budget) return std::numeric_limits<std::size_t>::max();
     const auto limit = active_budget->host_limit.load(), used = active_budget->host_used.load();
@@ -50,7 +55,7 @@ void charge_host(std::atomic<std::size_t>& ledger, std::size_t limit, std::size_
 }
 
 void release_host(const AllocationBudget& budget, std::size_t bytes) {
-    if (budget.shared_host) budget.shared_host->used -= bytes;
+    if (budget.shared_host) budget.shared_host->release(bytes);
 }
 }
 
@@ -58,8 +63,8 @@ HostReservation::HostReservation(std::size_t bytes) : budget_(active_budget) {
     if (!budget_ || !bytes) return;
     charge_host(budget_->host_used, budget_->host_limit.load(), bytes);
     try {
-        if (const auto& shared = budget_->shared_host)
-            charge_host(shared->used, shared->limit, bytes);
+        if (const auto& shared = budget_->shared_host; shared && !shared->try_charge(bytes))
+            throw HostAllocationError("The process host memory budget cannot fit this allocation");
     } catch (...) {
         budget_->host_used -= bytes;
         throw;
@@ -92,30 +97,37 @@ HostReservation& HostReservation::operator=(HostReservation&& other) noexcept {
 // The checks that read device memory live in device_memory.cpp.
 DeviceReservation::DeviceReservation(std::size_t bytes) : budget_(active_budget) { grow(bytes); }
 
-DeviceReservation::~DeviceReservation() {
-    if (budget_) budget_->device_used -= bytes_;
-}
+DeviceReservation::~DeviceReservation() { shrink(bytes_); }
 
 DeviceReservation::DeviceReservation(DeviceReservation&& other) noexcept
-    : budget_(std::move(other.budget_)), bytes_(std::exchange(other.bytes_, 0)) {}
+    : budget_(std::move(other.budget_)), region_(other.region_), bytes_(std::exchange(other.bytes_, 0)) {}
 
 DeviceReservation& DeviceReservation::operator=(DeviceReservation&& other) noexcept {
     if (this != &other) {
-        if (budget_) budget_->device_used -= bytes_;
+        shrink(bytes_);
         budget_ = std::move(other.budget_);
+        region_ = other.region_;
         bytes_ = std::exchange(other.bytes_, 0);
     }
     return *this;
 }
 
 void DeviceReservation::adopt(std::size_t bytes) noexcept {
-    if (budget_) budget_->device_used += bytes;
+    if (budget_) {
+        budget_->charge_device(static_cast<std::int64_t>(bytes), region_);
+        if (budget_->shared_device && budget_->shared_device->shared_account)
+            budget_->shared_device->shared_account->used += bytes;
+    }
     bytes_ += bytes;
 }
 
 void DeviceReservation::shrink(std::size_t bytes) noexcept {
     bytes = std::min(bytes, bytes_);
-    if (budget_) budget_->device_used -= bytes;
+    if (budget_) {
+        budget_->charge_device(-static_cast<std::int64_t>(bytes), region_);
+        if (budget_->shared_device && budget_->shared_device->shared_account)
+            budget_->shared_device->shared_account->release(bytes);
+    }
     bytes_ -= bytes;
 }
 

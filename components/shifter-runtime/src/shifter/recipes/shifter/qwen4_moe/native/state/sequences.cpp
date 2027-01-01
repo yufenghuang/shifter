@@ -1,4 +1,5 @@
 #include "shifter/recipes/shifter/qwen4_moe/native/program_impl.h"
+#include "shifter/native/host/staged_download.h"
 
 namespace shifter_native::models::qwen4_moe {
 
@@ -17,13 +18,16 @@ void Program::Impl::exchange(SlotState& slot) {
     swap(ple_state, slot.ple_state); swap(ple_prefixes, slot.ple_prefixes); swap(attention_sequence_row, slot.row);
     swap(history, slot.history); swap(proposal, slot.proposal); swap(verified, slot.verified);
     swap(draft_policy.bins, slot.bins); swap(pages, slot.pages);
-    swap(page_keys, slot.page_keys);
+    swap(page_keys, slot.page_keys); swap(saved_pages, slot.saved_pages);
     swap(verifier_embeddings, slot.verifier_embeddings); swap(verifier_positions, slot.verifier_positions);
     swap(verification_start, slot.verification_start); swap(index_extent, slot.index_extent);
     swap(pregathered, slot.pregathered); swap(pregather_width, slot.pregather_width);
     swap(pregather_history, slot.pregather_history);
     swap(drafting, slot.drafting); swap(failed, slot.failed); swap(state_dirty, slot.state_dirty);
 }
+
+// Past `impl_->`, which waits for a round that runs ahead: this is read before every call, with Python's lock held.
+std::uint64_t Program::work_mark() const noexcept { return impl_.value ? impl_.value->begun.load(std::memory_order_relaxed) : 0; }
 
 void Program::Impl::select(int slot) {
     if (slot < 0 || slot >= sequences) throw std::invalid_argument("invalid Qwen4 sequence slot");
@@ -67,20 +71,23 @@ bool Program::Impl::retain_index_base() const {
 }
 
 void Program::Impl::release_pages() {
-    const std::size_t keep = retain_index_base() ? 1 : 0;
+    saved_pages.clear();
+    const auto keep = [base = std::size_t(retain_index_base() ? 1 : 0), share = std::size_t(index_share_blocks)](std::size_t stride) {
+        return std::max(base, share * stride);
+    };
     bool trim_index = false;
-    if (!index_premapped) visit_index_planes(active, [&](const DemandDeviceBuffer& plane, std::size_t) {
-        trim_index |= plane.committed_bytes() > plane.mapped_bytes_for(keep);
+    if (!index_premapped) visit_index_planes(active, [&](const DemandDeviceBuffer& plane, std::size_t stride) {
+        trim_index |= plane.committed_bytes() > plane.mapped_bytes_for(keep(stride));
     });
     if (trim_index) {
         context.synchronize();
-        visit_index_planes(active, [keep](DemandDeviceBuffer& plane, std::size_t) { plane.trim(keep); });
+        visit_index_planes(active, [&](DemandDeviceBuffer& plane, std::size_t stride) { plane.trim(keep(stride)); });
     }
     if (sequences == 1) {
-        if (kv_stream) { kv_extent[0] = 0; std::fill(page_owner.begin(), page_owner.end(), -1); clear_kv_slots(0); }
+        if (kv_stream) { kv_extent[0] = 0; std::fill(page_owner.begin(), page_owner.end(), -1); kv_blocks.clear(0, context.stream()); }
         return;
     }
-    if (kv_stream) clear_kv_slots(active);
+    if (kv_stream) kv_blocks.clear(active, context.stream());
     bool changed_shared = false;
     for (std::size_t logical = 0; logical < pages.size(); ++logical) {
         const auto offset = pages[logical];
@@ -108,18 +115,46 @@ void Program::Impl::release_pages() {
     if (kv_stream) kv_extent[active] = 0;
 }
 
+void Program::Impl::fetch(std::span<const DownloadPart> parts) {
+    constexpr std::size_t ring = 8;
+    if (checkpoint_staging.size() < ring * kDownloadChunk) checkpoint_staging = PinnedHostBuffer(ring * kDownloadChunk);
+    struct Link {
+        DeviceContext& context;
+        std::array<cudaEvent_t, ring> events{};
+        explicit Link(DeviceContext& owner) : context(owner) { for (auto& event : events) CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventBlockingSync)); }
+        ~Link() { for (auto event : events) if (event) cudaEventDestroy(event); }
+        void enter() { context.bind_to_current_thread(); }
+        void start(std::byte* to, const std::byte* from, std::size_t bytes) { CUDA_CHECK(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost, context.stream())); }
+        void mark(std::size_t chunk) { CUDA_CHECK(cudaEventRecord(events[chunk], context.stream())); }
+        void wait(std::size_t chunk) { CUDA_CHECK(cudaEventSynchronize(events[chunk])); }
+    } link(context);
+    staged_download(parts, {static_cast<std::byte*>(checkpoint_staging.data()), ring * kDownloadChunk}, link);
+}
+
+std::array<std::size_t, 3> Program::Impl::saved_index_bytes() const {
+    const auto blocks = std::size_t(committed_index_blocks());
+    return {std::min<std::size_t>(history.size(), index_ring) * geometry.index_dim * 2,
+            blocks * geometry.index_dim * (protected_index ? 1 : 2), protected_index ? blocks * 2 : 0};
+}
+
+Program::Impl::CheckpointSize Program::Impl::checkpoint_size() const {
+    const auto count = (history.size() + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    const auto [raw, pooled, scales] = saved_index_bytes();
+    const auto whole = count * page_bytes + gdn_image.image_bytes + ple_state.size() + (native_draft ? std::size_t(geometry.full_width()) * 2 : 0) +
+        history.size() * sizeof(int) + kv_layers * (raw + pooled + scales);
+    const auto held = std::ranges::count_if(std::span(saved_pages).first(std::min(count, saved_pages.size())),
+                                            [](const auto& page) { return !page.expired(); });
+    return {whole, whole - std::size_t(held) * page_bytes};
+}
+
 Program::Checkpoint Program::Impl::snapshot(std::size_t max_bytes) {
     if (drafting || verification_start >= 0 || failed || history.empty())
         throw std::invalid_argument("Qwen4 checkpoint requires a committed, nonempty sequence");
     const int count = (history.size() + kPagedKVPageSize - 1) / kPagedKVPageSize;
-    const auto raw_bytes = std::min<std::size_t>(history.size(), index_ring) * geometry.index_dim * 2;
-    const auto blocks = std::size_t(committed_index_blocks());
-    const auto pooled_bytes = blocks * geometry.index_dim * (protected_index ? 1 : 2);
-    const auto scale_bytes = protected_index ? blocks * 2 : 0;
-    const auto tap_bytes = mtp_depth ? std::size_t(geometry.full_width()) * 2 : 0;
-    const auto charge = std::size_t(count) * page_bytes + gdn_image.image_bytes + ple_state.size() + tap_bytes +
-        history.size() * sizeof(int) + kv_layers * (raw_bytes + pooled_bytes + scale_bytes);
-    if (charge > max_bytes || charge > host_available()) return {};
+    const auto [raw_bytes, pooled_bytes, scale_bytes] = saved_index_bytes();
+    const auto tap_bytes = native_draft ? std::size_t(geometry.full_width()) * 2 : 0;
+    const auto [charge, fresh] = checkpoint_size();
+    if (charge > max_bytes || fresh > host_available()) return {};
     context.synchronize();
     auto state = std::make_shared<SavedSequence>();
     state->host = HostReservation(charge - std::size_t(count) * page_bytes);
@@ -128,51 +163,37 @@ Program::Checkpoint Program::Impl::snapshot(std::size_t max_bytes) {
     state->kv.reserve(count);
     std::erase_if(checkpoint_pages, [](const auto& item) { return item.second.expired(); });
     const auto address = static_cast<const std::byte*>(kv_span().data);
-    auto download = [&](std::vector<std::byte>& out, const void* from, std::size_t bytes) {
-        out.resize(bytes);
-        if (bytes) CUDA_CHECK(cudaMemcpy(out.data(), from, bytes, cudaMemcpyDefault));
+    std::vector<DownloadPart> parts;
+    const auto download = [&](HostBytes& out, const void* from, std::size_t bytes) {
+        out = checkpoint_spares.take(bytes);
+        if (bytes) parts.push_back({static_cast<const std::byte*>(from), out.data(), bytes});
     };
+    struct NewPage { std::size_t page; std::uint64_t key; std::shared_ptr<CachedPage> bytes; };
+    std::vector<NewPage> full;
     std::uint64_t key = 0xcbf29ce484222325ULL;
     for (int page = 0; page < count; ++page) {
+        const int first = page * kPagedKVPageSize;
+        const int end = std::min(first + kPagedKVPageSize, int(history.size()));
+        for (int position = first; position < end; ++position)
+            key = (key ^ std::uint32_t(history[position])) * 0x100000001b3ULL;
+        if (std::size_t(page) < saved_pages.size())
+            if (auto saved = saved_pages[page].lock()) {
+                state->kv.push_back(std::move(saved));
+                continue;
+            }
         auto candidate = std::make_shared<CachedPage>();
         candidate->host = HostReservation(page_bytes);
         const auto offset = slot_page_offset(page);
         if (kv_stream && page + 1 < count) {
             const auto* host_page = static_cast<const std::byte*>(kv_tier.host_view()) + offset;
-            candidate->bytes.assign(host_page, host_page + page_bytes);
+            candidate->bytes = HostBytes(page_bytes);
+            std::copy_n(host_page, page_bytes, candidate->bytes.data());
         } else {
             download(candidate->bytes, address + offset, page_bytes);
         }
-        const int first = page * kPagedKVPageSize;
-        const int end = std::min(first + kPagedKVPageSize, int(history.size()));
-        for (int position = first; position < end; ++position)
-            key = (key ^ std::uint32_t(history[position])) * 0x100000001b3ULL;
-        // Never share a writable partial page. Compare actual bytes before sharing because
-        // different prefill shapes can produce different rounding for the same token prefix.
-        if (end - first == kPagedKVPageSize) {
-            const auto [begin, finish] = checkpoint_pages.equal_range(key);
-            for (auto found = begin; found != finish; ++found) {
-                auto existing = found->second.lock();
-                if (existing && existing->bytes == candidate->bytes) {
-                    state->kv.push_back(std::move(existing));
-                    break;
-                }
-            }
-            if (state->kv.size() == std::size_t(page) + 1) continue;
-            checkpoint_pages.emplace(key, candidate);
-        }
+        if (end - first == kPagedKVPageSize) full.push_back({std::size_t(page), key, candidate});
         state->kv.push_back(std::move(candidate));
     }
-    // Earlier full pages cannot be written by a continuation. The last page always stays
-    // private because MTP may write at frontier - 1 on the next proposal.
-    if (sequences > 1)
-        for (int i = 0; i + 1 < count; ++i) {
-            const auto& key = state->kv[i];
-            if (page_keys[i] || page_locations.contains(key.get())) continue;
-            const auto physical = slot_page_offset(i) / page_bytes;
-            page_locations.emplace(key.get(), physical);
-            page_keys[i] = key;
-        }
     const auto* recurrent = static_cast<const std::byte*>(gdn_arena.data()) + gdn_offset(active);
     download(state->recurrent, recurrent, gdn_image.image_bytes);
     download(state->ple, ple_state.data(), ple_state.size());
@@ -183,7 +204,41 @@ Program::Checkpoint Program::Impl::snapshot(std::size_t max_bytes) {
         download(captured.data, layer.index_blocks.data(), pooled_bytes);
         download(captured.scales, layer.index_scales.data(), scale_bytes);
     });
-    return {std::move(state), int(history.size()), charge};
+    fetch(parts);
+    const std::size_t spare = 2 * gdn_image.image_bytes;
+    if (!checkpoint_spares_paid && host_available() >= spare) {
+        checkpoint_spares_host = HostReservation(spare);
+        checkpoint_spares_paid = true;
+    }
+    if (checkpoint_spares_paid) checkpoint_spares.prepare(gdn_image.image_bytes);
+    // Never share a writable partial page. Compare actual bytes before sharing because
+    // different prefill shapes can produce different rounding for the same token prefix.
+    for (auto& made : full) {
+        bool found = false;
+        const auto [begin, finish] = checkpoint_pages.equal_range(made.key);
+        for (auto item = begin; item != finish && !found; ++item)
+            if (auto existing = item->second.lock(); existing && existing->bytes == made.bytes->bytes) {
+                state->kv[made.page] = std::move(existing);
+                found = true;
+            }
+        if (!found) checkpoint_pages.emplace(made.key, made.bytes);
+    }
+    // Earlier full pages cannot be written by a continuation. The last page always stays
+    // private because MTP may write at frontier - 1 on the next proposal.
+    saved_pages.assign(state->kv.begin(), state->kv.end() - 1);
+    if (sequences > 1)
+        for (int i = 0; i + 1 < count; ++i) {
+            const auto& key = state->kv[i];
+            if (page_keys[i] || page_locations.contains(key.get())) continue;
+            const auto physical = slot_page_offset(i) / page_bytes;
+            page_locations.emplace(key.get(), physical);
+            page_keys[i] = key;
+        }
+    Program::Checkpoint made{state, int(history.size()), charge, {state, &state->tokens}, {}};
+    made.storage.reserve(state->kv.size() + 1);
+    made.storage.emplace_back(reinterpret_cast<std::uintptr_t>(state.get()), charge - std::size_t(count) * page_bytes);
+    for (const auto& page : state->kv) made.storage.emplace_back(reinterpret_cast<std::uintptr_t>(page.get()), page_bytes);
+    return made;
 }
 
 void Program::Impl::restore(const Program::Checkpoint& checkpoint) {
@@ -196,7 +251,7 @@ void Program::Impl::restore(const Program::Checkpoint& checkpoint) {
     const auto shareable = std::span<const std::shared_ptr<const CachedPage>>(saved->kv).first(saved->kv.size() - 1);
     ensure_pages(int(saved->tokens.size()), shareable);
     publish_shared_kv_pages();
-    const auto upload = [&](void* to, const std::vector<std::byte>& bytes) {
+    const auto upload = [&](void* to, const HostBytes& bytes) {
         if (!bytes.empty())
             CUDA_CHECK(cudaMemcpyAsync(to, bytes.data(), bytes.size(), cudaMemcpyDefault, context.stream()));
     };
@@ -220,6 +275,8 @@ void Program::Impl::restore(const Program::Checkpoint& checkpoint) {
     });
     context.synchronize();
     history = saved->tokens;
+    saved_pages.assign(shareable.begin(), shareable.end());
+    if (draft_head) draft_head->reset(active);
     index_extent = int(history.size());
     state_dirty = true;
 }
@@ -227,13 +284,19 @@ void Program::Impl::restore(const Program::Checkpoint& checkpoint) {
 void Program::Impl::reset() {
     context.bind_to_current_thread();
     context.synchronize();
+    if (std::any_of(stage_issued.begin(), stage_issued.end(), [](char issued) { return issued != 0; })) {
+        CUDA_CHECK(cudaStreamSynchronize(stage_stream.stream()));
+        std::fill(stage_issued.begin(), stage_issued.end(), 0);
+    }
+    embedding_upload_pending = false;
     prefill_queued = false;
     history.clear();
+    if (draft_head) draft_head->reset(active);
     if (!record_row.empty() && record_row[active] >= 0) {
         record_row[active] = -1;
         if (std::all_of(record_row.begin(), record_row.end(), [](int row) { return row < 0; })) record_rows = 0;
     }
-    verified.clear(); proposal.clear(); drafting=false; verification_start=-1;
+    verified.clear(); proposal.clear(); drafting=false; verification_start=-1; window_recorded=false;
     failed = false;
     release_pages();
     if (!state_dirty) return;
@@ -244,7 +307,7 @@ void Program::Impl::reset() {
     };
     const std::size_t extent = std::size_t(std::clamp(index_extent, 0, context_size));
     const std::size_t keys = extent * geometry.index_dim * 2;
-    if (mtp_depth) {
+    if (native_draft) {
         clear(taps);
         clear(draft_layer.index_keys);
     }
@@ -252,7 +315,7 @@ void Program::Impl::reset() {
         if (layer.compact >= 0) {
             clear(layer.conv);
             clear(layer.recurrence);
-        } else {
+        } else if (layer.indexed >= 0) {
             clear(layer.index_keys, keys);
         }
     }

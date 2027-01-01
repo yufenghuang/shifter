@@ -1,4 +1,11 @@
-Shifter third-party source notices
+Shifter third-party notices
+
+Source code
+-----------
+
+Paths beginning with kernels/, native/, recipes/ or regions/ are relative to
+components/shifter-runtime/src/shifter/. Attribution files are under
+components/shifter-runtime/third_party/attribution/.
 
 NInfer (Apache-2.0)
 https://github.com/Neroued/ninfer
@@ -12,8 +19,32 @@ with the adapted kernels where recorded.
 
 Basalt (MIT), Copyright (c) 2026 Jesús Gulfo
 https://github.com/jesdga95/basalt
-The CUDA hyperconnection up-mix in up_mix.cuh adapts prefill kernel code.
+The CUDA and HIP hyperconnection up-mix implementations in up_mix.cuh
+adapt Basalt's prefill kernel. The vision towers in regions/shared/cuda/vision
+and regions/shared/hip/vision adapt kernels and the execution order of
+src/vision (vision_kernels.cu, encoder_cuda.cu) at revision
+767b9367605dc39533866c7e80324724b5e1bcc9. The INT8 projections and the memory
+accounting are Shifter's.
 The complete notice is in components/shifter-runtime/third_party/attribution/basalt-LICENSE.
+
+Radiance (Apache-2.0), Copyright 2026 Deadcode and the radiance contributors
+https://codeberg.org/StillDeadcode/radiance
+Shifter adapts HIP kernels, kernel chaining and launch support from Radiance
+2.13.0 in kernels/hip/pass/. The modified HSA queue and AQL packet submission
+code is in recipes/types/hip/native/aql/radiance/. Both directories retain
+their upstream LICENSE and NOTICE files.
+
+The vision implementations in recipes/types/sycl/intel/kernels/vision.cpp
+and regions/shared/hip/vision also draw on Radiance 2.5.0, revision
+e96d7d3f0f510e583c915d0cf1e2752199064b24. The reference kernels were
+libr4d/r4d_vit_bf16.hip and libr4d/r4d_attn_vit_h72_bf16.hip, with scheduling
+from arch/common/rad_block_vit.h. The Intel implementation uses SYCL.
+See radiance-LICENSE and radiance-NOTICE in the attribution directory.
+
+Linux kernel interface header (MIT), Copyright 2014 Advanced Micro Devices, Inc.
+recipes/types/hip/native/aql/radiance/device/kfd_ioctl.h is Linux's
+include/uapi/linux/kfd_ioctl.h, interface 1.14. Its notice is also reproduced
+in kfd-ioctl-LICENSE in the attribution directory.
 
 Strata (MIT), Copyright (c) 2026 Niko1221 and the Strata contributors
 https://github.com/Niko1221/Strata/tree/067c61cde981
@@ -21,7 +52,62 @@ The row-granular sparse KV cache and expert tier were developed from the
 upstream offload design. The license is in
 components/shifter-runtime/third_party/attribution/strata-LICENSE.
 
+B-Line (Apache-2.0), a fork of Xenithium
+Copyright 2026 Niluthon, with changes in 2026 by nxtlvltech
+The growth of a block drafter's best-first draft tree (native/host/draft_tree.h and
+recipes/types/sycl/intel/kernels/dflash_tree.cpp) is adapted from its
+src/kernels/drafter/dflash.cpp. The complete license and notice are in
+components/shifter-runtime/third_party/attribution/b-line-LICENSE and
+b-line-NOTICE.
+
 vLLM (Apache-2.0)
 https://github.com/vllm-project/vllm
 The optional CUDA rejection sampler carries upstream attribution. See
 components/shifter-runtime/NOTICE and the source notice.
+
+NVIDIA CUTLASS (BSD-3-Clause)
+CUDA matrix operations use CUTLASS. See cutlass-LICENSE in the attribution directory.
+
+JSON for Modern C++ (MIT), Copyright (c) 2013-2025 Niels Lohmann
+See components/shifter-runtime/third_party/nlohmann/LICENSE.MIT.
+
+utf8proc (MIT) and Unicode data
+See components/shifter-runtime/third_party/utf8proc/LICENSE.md for the
+library and Unicode data notices.
+
+Bundled libraries in the Linux release wheel
+-------------------------------------------
+
+AMD ROCm 7.2.1 (MIT, BSD-3-Clause and LLVM license terms)
+Copyright Advanced Micro Devices, Inc. and other contributors
+https://github.com/ROCm
+The wheel bundles selected ROCm libraries in shifter/_rocm/lib. Shifter
+adjusts their runtime search paths and shared-library dependency names.
+Package-specific licenses and notices are in shifter/_rocm/licenses/.
+Shifter supplies its own librocsolver.so.0 stub for unused solver symbols.
+The stub reports that those operations are unimplemented.
+
+Ubuntu 22.04 system libraries
+The wheel dynamically loads the following libraries from shifter_runtime.libs/.
+They can be replaced with compatible builds. Packaging adds hashes to the
+filenames and adjusts shared-library references.
+
+  libelf (elfutils)         LGPL-3.0-or-later or GPL-2.0-or-later
+  libnuma (numactl)         LGPL-2.1
+  libdrm and libdrm_amdgpu  MIT and related permissive terms
+  libzstd                   BSD-3-Clause or GPL-2.0
+
+The wheel includes the copyright files and GNU license texts under
+shifter/_rocm/licenses/system/. The matching Ubuntu source packages for
+libelf and libnuma, including Debian packaging and patches, are provided in
+shifter-system-sources.tar.gz alongside the wheel for the same release.
+https://github.com/yufenghuang/shifter/releases
+Unpack the archive and use dpkg-source -x on each .dsc file to extract it.
+
+Model weights
+-------------
+
+Model weights and speculative drafters, including RadixArk DFlash2 and
+DBlaze-V4, are downloaded separately. Their respective licenses and
+attribution notices are available from the model repositories. Shifter’s
+software license does not change the terms for those weights.

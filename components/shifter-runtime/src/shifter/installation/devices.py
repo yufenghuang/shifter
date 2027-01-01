@@ -1,18 +1,14 @@
 """Read CUDA device capabilities through the driver without creating a context."""
 from __future__ import annotations
 import ctypes as C
-import ctypes.util
-import os
+
+from shifter.host.drivers import load_driver
 
 
 def cuda_devices():
     """Return device facts; absence of CUDA is normal for other engine backends."""
     try:
-        if os.name == 'nt':
-            driver = C.WinDLL('nvcuda.dll')
-        else:
-            driver = C.CDLL(ctypes.util.find_library('cuda') or 'libcuda.so.1')
-        return _query_cuda(driver)
+        return _query_cuda(load_driver('cuda'))
     except (OSError, AttributeError, RuntimeError):
         return ()
 

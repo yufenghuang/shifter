@@ -67,7 +67,8 @@ __device__ __forceinline__ void load_residual(const Args& a, int row_tile, int t
 }
 // The gates go to shared memory (the operand tiles are free by now), then each thread mixes eight columns of a token.
 // `prefetched` holds the thread's residual vectors when kOneItem (else null: loaded here).
-__device__ __forceinline__ void finish(const int (&acc)[S::kMmaTokens][S::kMmaRows][4], unsigned char* shared,
+template<class Sum>
+__device__ __forceinline__ void finish(const Sum (&acc)[S::kMmaTokens][S::kMmaRows][4], unsigned char* shared,
                                        const Args& a, int row_tile, int token0, const Pack* prefetched = nullptr) {
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     auto* gates = reinterpret_cast<float*>(shared);
@@ -80,18 +81,23 @@ __device__ __forceinline__ void finish(const int (&acc)[S::kMmaTokens][S::kMmaRo
     #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
         const int t = warp_token * S::kWarpTokens + mt * 16 + lane / 4;
-        const float s0 = token0 + t < a.tokens ? a.x_scales[token0 + t] : 0.f;
-        const float s1 = token0 + t + 8 < a.tokens ? a.x_scales[token0 + t + 8] : 0.f;
+        const float s0 = a.x_scales && token0 + t < a.tokens ? a.x_scales[token0 + t] : 0.f;
+        const float s1 = a.x_scales && token0 + t + 8 < a.tokens ? a.x_scales[token0 + t + 8] : 0.f;
         #pragma unroll
         for (int mr = 0; mr < S::kMmaRows; ++mr) {
             const int r = warp_row * S::kWarpRows + mr * 8 + 2 * (lane % 4);
             const int parent = r / F * N + row_tile * F + r % F;
-            const float2 ws = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.w_scales + parent));
             const auto& v = acc[mt][mr];
-            logit[mt][mr][0] = f(b(float(v[0]) * s0 * ws.x));
-            logit[mt][mr][1] = f(b(float(v[1]) * s0 * ws.y));
-            logit[mt][mr][2] = f(b(float(v[2]) * s1 * ws.x));
-            logit[mt][mr][3] = f(b(float(v[3]) * s1 * ws.y));
+            if constexpr (std::is_same_v<Sum, float>) {   // BF16 operands carry their scales
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) logit[mt][mr][j] = f(b(v[j]));
+            } else {
+                const float2 ws = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.w_scales + parent));
+                logit[mt][mr][0] = f(b(float(v[0]) * s0 * ws.x));
+                logit[mt][mr][1] = f(b(float(v[1]) * s0 * ws.y));
+                logit[mt][mr][2] = f(b(float(v[2]) * s1 * ws.x));
+                logit[mt][mr][3] = f(b(float(v[3]) * s1 * ws.y));
+            }
             #pragma unroll
             for (int j = 0; j < 4; ++j) far |= logit[mt][mr][j] < -86.f;
         }
@@ -224,6 +230,53 @@ __global__ __launch_bounds__(StagedSchedule::kThreads, 2) void up_staged(const s
     __syncthreads();
     od::pquant_s8_compute_stage<StagedSchedule>(shared + Tokens * K, weights + Rows * K, acc, warp, lane);
     __syncthreads();   // the operand tiles become the gate storage
+    finish(acc, shared, a, row_tile, token0, residual);
+#endif
+}
+
+// BF16 rows and low-rank inputs on the same tiles: K = 256 is four slices of 128 bytes through the two stages.
+__global__ __launch_bounds__(StagedSchedule::kThreads, 2) void up_bf16(const B* __restrict__ low, const B* __restrict__ weights_in, Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    constexpr int row_tiles = D / Rows, segments = K / 16, slices = LR * 2 / K, stages = StagedSchedule::kStages;
+    static_assert(stages == 2);
+    const int row_tile = blockIdx.x % row_tiles, token0 = blockIdx.x / row_tiles * Tokens;
+    extern __shared__ __align__(128) unsigned char shared[];
+    auto* weights = shared + stages * Tokens * K;
+    const auto load = [&](int slice) {
+        const int k = slice % stages;
+        #pragma unroll
+        for (int i = tid; i < Tokens * segments; i += StagedSchedule::kThreads) {
+            const int t = i / segments, segment = i % segments;
+            const bool valid = token0 + t < a.tokens;
+            const auto* source = low + (valid ? std::int64_t(token0 + t) * LR : 0) + (slice * K + segment * 16) / 2;
+            oc::cp_async_zfill<16, shifter_native::ops::Cache::cg>(
+                shared + k * Tokens * K + t * K + ((segment ^ (t & 7)) << 4), source, valid ? 16 : 0);
+        }
+        #pragma unroll
+        for (int i = tid; i < Rows * segments; i += StagedSchedule::kThreads) {
+            const int r = i / segments, segment = i % segments;
+            const std::int64_t row = std::int64_t(r / F) * N + row_tile * F + r % F;
+            oc::cp_async<16, shifter_native::ops::Cache::cg>(
+                weights + k * Rows * K + r * K + ((segment ^ (r & 7)) << 4), weights_in + row * LR + (slice * K + segment * 16) / 2);
+        }
+        oc::cp_commit();
+    };
+    load(0);
+    load(1);
+    Pack residual[HC];
+    load_residual(a, row_tile, token0, residual);
+    float acc[StagedSchedule::kMmaTokens][StagedSchedule::kMmaRows][4]{};
+    #pragma unroll
+    for (int slice = 0; slice < slices; ++slice) {
+        if (slice + 1 < slices) oc::cp_wait<1>();
+        else oc::cp_wait<0>();
+        __syncthreads();
+        const int k = slice % stages;
+        od::pquant_s8_compute_stage<StagedSchedule>(shared + k * Tokens * K, weights + k * Rows * K, acc, warp, lane);
+        __syncthreads();   // the stage takes a later slice, or the gates
+        if (slice + stages < slices) load(slice + stages);
+    }
     finish(acc, shared, a, row_tile, token0, residual);
 #endif
 }

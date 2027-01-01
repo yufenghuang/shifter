@@ -8,6 +8,7 @@ from shifter.recipes.contracts import (
     PreparedRecipe,
     StepResult,
 )
+from shifter.recipes.contracts import OperationRefused
 from shifter.recipes.prepared import SharedPreparedRecipe
 
 
@@ -99,19 +100,68 @@ def test_bound_execution_reports_preparation_memory_and_capabilities():
     assert loaded.preparation_identity == id(prepared)
 
 
-def test_validation_failure_keeps_shared_preparation_available():
-    backend = BackendExecution()
+class Marked(BackendExecution):
+    """Refuses its first ``refusals`` steps, before or after the step began."""
 
-    def reject(_batch, *, mode):
-        raise ValueError(f"invalid batch for {mode}")
+    def __init__(self, error, begins=False, refusals=1, spare=()):
+        super().__init__()
+        self.error, self.begins, self.refusals, self.spare = error, begins, refusals, list(spare)
+        self.begun = self.calls = 0
+        self.work_mark = lambda: self.begun
 
-    backend.execute_batch = reject
-    prepared = SharedPreparedRecipe(backend, {"int3": 3, "int6": 6})
-    with pytest.raises(ValueError, match="invalid batch"):
-        prepared.bind("int3").execute_batch(object())
+    def execute_batch(self, batch, *, mode):
+        self.calls += 1
+        if self.refusals:
+            self.refusals -= 1
+            self.begun += self.begins
+            raise self.error
+        self.begun += 1
+        return "ran"
 
-    assert prepared.health()["status"] == "ready"
-    assert prepared.bind("int6").health()["status"] == "ready"
+    def reclaim_memory(self):
+        return bool(self.spare and self.spare.pop())
+
+
+@pytest.mark.parametrize("error", [OperationRefused("too many rows"), ValueError("no such row"), TypeError("no number"), NotImplementedError("no kernel"),
+                                   MemoryError("no room")])
+@pytest.mark.parametrize("begins", [False, True])
+def test_the_same_refusal_is_harmless_before_a_step_began_and_not_after(error, begins):
+    prepared = SharedPreparedRecipe(Marked(type(error)(*error.args), begins), {"int3": 3, "int6": 6})
+    execution = prepared.bind("int3")
+    with pytest.raises(type(error)) as caught:
+        execution.execute_batch(object())
+    report = execution.failure_report(caught.value)
+    assert (report.submitted, report.changed, report.harmless) == (begins, begins, not begins)
+    assert report.refused == (not begins and isinstance(error, (OperationRefused, MemoryError)))        # the rest are defects: no other way hides them
+    assert prepared.health()["status"] == prepared.bind("int6").health()["status"] == ("quarantined" if begins else "ready")
+
+
+def test_a_refusal_proves_nothing_without_a_mark_and_a_defect_is_no_refusal():
+    silent = Marked(ValueError("no such row"))
+    silent.work_mark = None
+    for backend in (silent, Marked(RuntimeError("the device failed"))):
+        prepared = SharedPreparedRecipe(backend, {"int3": 3})
+        with pytest.raises((ValueError, RuntimeError)):
+            prepared.bind("int3").execute_batch(object())
+        assert prepared.health()["status"] == "quarantined"
+
+
+@pytest.mark.parametrize("refusals,spare,begins,calls,outcome", [
+    (1, [True], False, 2, "memory retry"),              # something was released: the step runs
+    (2, [True, True], False, 2, "memory retry failed"), # still no room: never a third time
+    (1, [False], False, 1, None),                       # nothing to release
+    (1, [True], True, 1, None)])                        # the step had begun
+def test_a_step_short_of_memory_runs_once_more_at_most(refusals, spare, begins, calls, outcome):
+    backend = Marked(MemoryError("no room"), begins, refusals, spare)
+    prepared = SharedPreparedRecipe(backend, {"int3": 3})
+    execution = prepared.bind("int3")
+    if outcome == "memory retry":
+        assert execution.execute_batch(object()) == "ran"
+    else:
+        with pytest.raises(MemoryError):
+            execution.execute_batch(object())
+    assert backend.calls == calls and dict(prepared.recoveries) == ({outcome: 1} if outcome else {})
+    assert prepared.health()["status"] == ("quarantined" if begins else "ready")
 
 
 def test_backend_failure_quarantines_only_its_shared_preparation():
@@ -240,3 +290,19 @@ def test_prepared_batch_preserves_native_sessions_and_optional_commit(combined):
     assert wrapped.supports_batch_commit
     wrapped.commit_batch(sessions, checks, (([2], 0, True), None))
     assert calls[-1] == ('commit', (([2], 0, True), None))
+
+
+def test_an_error_in_the_choice_of_a_token_is_not_the_execution_s():
+    from shifter.recipes.contracts import BatchFailureScope
+    from shifter.runtime.scheduler import _choosing
+
+    backend = Marked(None, refusals=0)
+    prepared = SharedPreparedRecipe(backend, {"int3": 3})
+    execution = prepared.bind("int3")
+    mark = execution.work_mark()
+    execution.execute_batch(object())
+    with pytest.raises(TypeError) as caught, _choosing:
+        raise TypeError("no such policy")
+    report = execution.failure_report(caught.value, mark)       # the step before it did run
+    assert report.scope is BatchFailureScope.REQUEST and not report.harmless and not report.refused
+    assert prepared.health()["status"] == "ready"

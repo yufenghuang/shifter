@@ -1,4 +1,5 @@
-#include "shifter/recipes/types/cuda/native/core/slot_directory.h"
+#include "shifter/recipes/shared/native/common/slot_directory.h"
+#include "shifter/recipes/shared/native/common/expert_admission.h"
 
 #include <array>
 #include <stdexcept>
@@ -12,6 +13,18 @@ void expect(bool value) {
 }
 
 int main() {
+    {
+        ExpertAdmission admission;
+        const int placement[]{1, -1, -1};
+        const uint32_t selected[]{0, 1, 1, 2};
+        bool keep[3]{};
+        admission.classify(selected, placement, 1, keep);
+        expect(keep[0] && !keep[1] && !keep[2]); // duplicate within a round stays cold
+        admission.classify(selected, placement, 2, keep);
+        expect(keep[1] && keep[2]);
+        admission.classify(selected, placement, 19, keep);
+        expect(keep[0] && !keep[1] && !keep[2]);
+    }
     // Four keys, two slots: key 1 is cached in slot 0.
     SlotDirectory directory{{1, -1}, {5, 0}};
     std::array<int, 4> forward{-1, 0, -1, -1};

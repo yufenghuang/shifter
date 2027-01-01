@@ -4,6 +4,7 @@
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/paged_kv_cache.h"
 #include "shifter/recipes/types/cuda/native/core/tensor.h"
+#include "shifter/recipes/types/cuda/native/core/window_tree_rows.h"
 
 #include <algorithm>
 
@@ -30,11 +31,18 @@ void attend_selected_int8_rows(const Tensor& q, const Tensor& selected, const Te
                                const Tensor& positions, int capacity, PagedKVBatchLayerView cache,
                                const Tensor& table_rows, MemoryArena& work, CudaExecutionView exec);
 
+// The joined Q/gate, K, V projection of up to a few tokens, split, normalized and rotated in one launch: the same bits as
+// split_attention_query, two rmsnorms and rope. `v` empty: the caller reads the values in place.
+bool supports_joined_attention(const Tensor& joined, const Tensor& positions, int dim, int heads, int kv_heads,
+                               int rotary, float theta);
+void prepare_joined_attention(const Tensor& joined, const Tensor& q_gain, const Tensor& k_gain, const Tensor& positions,
+                              float epsilon, Tensor& q, Tensor& gate, Tensor& k, Tensor& v, CudaExecutionView exec);
 void save_index_rows(const Tensor& packed, Tensor& raw_keys, Tensor& queries, const Tensor& positions,
                      int key_dim, CudaExecutionView execution);
+// `block_axes` I32 [T,3]: for prompts with images, the (t, h, w) position of the first cell of the block that row t ends.
 void commit_index_blocks(const Tensor& raw_keys, const Tensor& positions, const Tensor& gain,
                          Tensor& pooled, void* scales, int ratio, int rotary, float theta, float epsilon,
-                         CudaExecutionView execution);
+                         CudaExecutionView execution, const Tensor& block_axes = {});
 void pack_index_queries(const Tensor& queries, Tensor& packed, Tensor& meta, CudaExecutionView exec);
 void bf16_decode_index_scores(const Tensor& queries, const Tensor& keys, const void* scales,
                               Tensor& rotated, Tensor& scores, CudaExecutionView exec);
@@ -42,11 +50,18 @@ void protected_index_scores(const Tensor& queries, const Tensor& keys, const voi
                             const Tensor& meta, Tensor& scores, CudaExecutionView exec);
 void restore_index_scores(const Tensor& dots, const Tensor& keys, const void* scales,
                           const Tensor& meta, Tensor& scores, CudaExecutionView exec);
+// `axes` I32 [R,3]: (t, h, w) positions, those of the first row of `x` at `axes_offset`.
 void index_rope(Tensor& x, int first, int step, int rotary, float theta, CudaExecutionView execution,
-                const int* positions = nullptr);
+                const int* positions = nullptr,
+                const Tensor& axes = {}, int axes_offset = 0);
 void qsa_select(Tensor& scores, Tensor& selected, int first, int heads, int ratio,
                 int budget, MemoryArena& work, CudaExecutionView execution, const int* positions = nullptr,
                 bool score_ordered = true);
+// The same blocks once more, deep in a context, straight from the queries and keys: only the scores that reach a limit taken from a sample are
+// stored. For the readers that unite the lists of neighbouring queries: the blocks have no order. `packed` and `meta` are those of
+// pack_index_queries. False where it does not apply or `work` is too small; nothing is launched then.
+bool qsa_select_listed(const Tensor& packed, const Tensor& meta, const Tensor& keys, const void* scales, Tensor& selected, int first,
+                       MemoryArena& work, CudaExecutionView execution);
 // Split the verifier projection into odd row extents to preserve the
 // scalar reduction's rounding of compressed keys.
 constexpr int qsa_verifier_index_split(int rows, int width, int columns, bool packed) {
@@ -107,6 +122,7 @@ constexpr int qsa_max_partitions(int selected, int columns) {
 }
 
 inline constexpr int kCompactDecodeStride = 514;
+inline constexpr int kCompactDecodeRows = 32;     // every row selects and reads on its own, so any number gives the same rows
 bool can_use_compact_decode(int rows, int blocks, int compression, int shortlist_tokens);
 bool supports_compact_decode_batch(const DeviceCapabilities&, int count, int width, int columns,
                                    int blocks, int compression, int shortlist_tokens,
@@ -135,7 +151,7 @@ enum class QsaBinding {
 
 inline constexpr int kQsaFreshMinRows = 5;
 inline constexpr int kQsaTiledMinRows = 128;
-inline constexpr int kQsaSparseTiledMaxVisible = 8192;
+inline constexpr int kQsaSparseTiledMaxVisible = 4096;
 
 constexpr QsaBinding qsa_binding(bool sparse, bool tuned, bool protected_kv, int rows,
                                  const QsaWorkload& workload, bool selected_tiling) {
@@ -167,16 +183,21 @@ constexpr const char* qsa_binding_name(QsaBinding binding) {
 
 bool qsa_resolves_sparse_pages(const Tensor& query, const Tensor& shortlist,
                                const QsaWorkload&, ConstPagedKVLayerView);
+// `tree`: the rows are those of a draft tree, whose keys do not lie at their positions (`positions`: in the text).
 QsaBinding qsa_dense(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
                const Tensor& positions, const Tensor& row, PagedKVLayerView cache,
                PagedKVBatchLayerView batch_cache, const QsaWorkload&,
-               MemoryArena&, Tensor& out, CudaExecutionView);
+               MemoryArena&, Tensor& out, CudaExecutionView, const WindowTreeRows* tree = nullptr, const Tensor& slots = {});
 QsaBinding qsa_sparse(const Tensor& q, const Tensor& gate, const Tensor& positions, const Tensor& shortlist,
                 PagedKVLayerView cache, PagedKVLayerView staged, const QsaWorkload&,
-                MemoryArena&, Tensor& out, CudaExecutionView);
+                MemoryArena&, Tensor& out, CudaExecutionView, const WindowTreeRows* tree = nullptr);
+
+// The keys and values (INT8, a scale a vector) and raw index keys of an accepted path, `count` rows of a draft tree at `start`: from their rows in
+// the window (window_tree::on_path) to their positions.
+void move_cache_path(PagedKVLayerView cache, const Tensor& index_keys, int start, std::uint32_t path, int count, CudaExecutionView exec);
 
 void attend_selected_int8(const Tensor& q, const Tensor& selected, const Tensor& gate, Tensor& out,
-                          const Tensor& positions, int capacity, PagedKVLayerView cache, MemoryArena& work, CudaExecutionView exec, int compression);
+                          const Tensor& positions, int capacity, PagedKVLayerView cache, MemoryArena& work, CudaExecutionView exec, int compression, const WindowTreeRows* tree = nullptr);
 void attend_fresh_bf16(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
                        Tensor& out, CudaExecutionView exec);
 void attend_protected_tiled(const Tensor& q, const Tensor* selected, Tensor& out,

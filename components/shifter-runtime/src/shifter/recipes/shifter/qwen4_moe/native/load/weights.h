@@ -1,12 +1,13 @@
 #pragma once
 
-#include "shifter/recipes/shifter/qwen4_moe/native/memory/expert_residency.h"
+#include "shifter/recipes/types/cuda/native/experts/bank.h"
+#include "shifter/recipes/types/cuda/native/experts/residency.h"
 
 #include "shifter/kernels/cuda/linear/pquant/materialize.h"
 #include "shifter/native/host/file.h"
 #include "shifter/recipes/types/cuda/native/core/buffer.h"
 #include "shifter/recipes/types/cuda/native/core/dtype.h"
-#include "shifter/recipes/types/cuda/native/core/slot_directory.h"
+#include "shifter/recipes/shared/native/common/slot_directory.h"
 #include "shifter/recipes/types/cuda/native/core/tiered.h"
 #include "shifter/regions/shifter/qwen4_moe/native/rows.h"
 #include "shifter/regions/shifter/qwen4_moe/native/projection_policy.h"
@@ -25,54 +26,37 @@
 
 namespace shifter_native::models::qwen4_moe {
 
-struct BankField {
-    std::vector<int> shape;
-    DType dtype;
-    HostBuffer host;
-    DeviceBuffer gpu;
-    qwen4_artifact::Field file_source{};
-    std::size_t file_bytes = 0;
-    ChunkWindow file_device;
-    TieredBuffer tiered;  // routed-expert planes under RAM offloading: host or device chunk by chunk
-
-    [[nodiscard]] const void* data() const { return host.size() ? host.data() : tiered ? tiered.data() : file_device.slots() ? file_device.data() : gpu.data(); }
-    [[nodiscard]] std::size_t bytes() const { return host.size() + gpu.size() + tiered.size() + file_bytes; }
-};
-
-struct Bank {
-    std::vector<int> shape;
-    std::map<std::string, BankField, std::less<>> fields;
-    ops::PackedRowEncoding encoding{};
-    bool packed = false, host_resident = false, grouped = false;
-    int width = 0, rows = 0, tile_columns = 0;
-    const std::int8_t* rotation_signs = nullptr;
-    const std::uint8_t* joined_codes = nullptr;
-    const ops::PackedExpertSlots* slots = nullptr;
-    std::unique_ptr<io::ReadOnlyFile> row_file;
-
-    [[nodiscard]] const BankField& at(std::string_view name) const;
-    [[nodiscard]] ops::PackedRows packed_rows(bool use_slots = false) const;
-    void host_row(int row, std::uint16_t* output) const;
-};
+using cuda_experts::Bank;
+using cuda_experts::BankField;
+using cuda_experts::ExpertResidency;
 
 inline ProjectionOperand projection_operand(const Bank& bank) {
     return {bank.rows, bank.width, bank.packed, bank.host_resident, bank.joined_codes != nullptr,
             bank.rotation_signs, bank.encoding, bank.tile_columns, bank.grouped};
 }
 
+// The mixers' projections: grouped SQ4/5/6 rows of these are re-encoded as SQ8 at load (widen_to_sq8), so every quant
+// takes the fused GDN, attention and hyper-connection kernels.
+inline bool widened_mixer(std::string_view name) {
+    return name.starts_with("model.language_model.") && (name.find(".linear_attn.") != std::string_view::npos ||
+        name.find(".self_attn.") != std::string_view::npos || name.find("hyper_connection") != std::string_view::npos);
+}
+
 class WeightBanks {
 public:
+    static std::size_t expert_staging_floor(const nlohmann::json& artifact);
     static std::size_t file_staging_requirement(const nlohmann::json& artifact, bool direct);
     static std::size_t host_weight_requirement(const nlohmann::json& artifact, bool tiered, bool file_engram);
     [[nodiscard]] std::size_t file_weight_bytes() const;
     static std::size_t resident_weight_bytes(const nlohmann::json& artifact, bool include_mtp, bool include_proposal);
     WeightBanks(const std::filesystem::path& path, const nlohmann::json& inventory, Device device, bool include_mtp, bool include_proposal = true,
                 bool offload = false, bool file_engram = false, bool file_experts = false, int draft_tier = -1, bool direct_expert_io = false,
-                DiagnosticSink diagnostics = {});
+                DiagnosticSink diagnostics = {}, std::size_t expert_ram_bytes = 0,
+                std::shared_ptr<host::PreparedExpertView> expert_store = {});
     ~WeightBanks();
 
     void prepare_experts(cudaStream_t stream);
-    void prepare_expert_slots(int layers, int experts, bool adaptive);
+    void prepare_expert_slots(int layers, int experts, int paths, bool adaptive);
     [[nodiscard]] auto& residency() { return residency_; }
     [[nodiscard]] const auto& residency() const { return residency_; }
     void join_sq8_codes(std::span<const std::string> names, cudaStream_t stream);

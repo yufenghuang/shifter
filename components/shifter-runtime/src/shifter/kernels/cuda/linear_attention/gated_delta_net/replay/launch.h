@@ -3,6 +3,7 @@
 #include "shifter/recipes/types/cuda/native/core/gdn_replay_records.h"
 #include "shifter/recipes/types/cuda/native/core/linear_attention_state.h"
 #include "shifter/recipes/types/cuda/native/core/tensor.h"
+#include "shifter/recipes/types/cuda/native/core/window_tree_rows.h"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <stdexcept>
@@ -11,6 +12,7 @@
 
 namespace shifter_native::ops::detail::gated_delta_net {
 inline constexpr std::int32_t kMaximumReplayRows = 32;
+inline constexpr std::int32_t kMaximumReplayColumns = 32;
 
 enum class FoldGeometryId { Layers48Heads48, Layers30Heads32, Layers36Heads48, Layers36Heads24 };
 
@@ -20,7 +22,8 @@ inline std::optional<FoldGeometryId> find_fold_geometry(const GdnReplayRecordSpe
         if (spec.layers == 48) return FoldGeometryId::Layers48Heads48;
         if (spec.layers == 36) return FoldGeometryId::Layers36Heads48;
     }
-    if (spec.layers == 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
+    // A layer stage folds only its own layers, with the kernel of the whole model: the count is the depth of the launch.
+    if (spec.layers >= 1 && spec.layers <= 30 && spec.qk_heads == 16 && spec.value_heads == 32 &&
         spec.conv_channels == 8192)
         return FoldGeometryId::Layers30Heads32;
     if (spec.layers == 36 && spec.qk_heads == 8 && spec.value_heads == 24 &&
@@ -54,7 +57,8 @@ struct GdnReplayFoldDeviceRows {
 void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                              const Tensor& beta, float scale, ConstStateFieldView initial_state,
                              const Tensor& valid_columns, Tensor& key_record, Tensor& value_record,
-                             Tensor& gate_record, Tensor& out, cudaStream_t stream);
+                             Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                             const WindowTreeRows* trees = nullptr);
 
 void launch_recurrent_commit_and_record(
     const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,

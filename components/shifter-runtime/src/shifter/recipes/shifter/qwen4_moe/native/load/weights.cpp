@@ -9,7 +9,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <atomic>
 #include <cstring>
 #include <condition_variable>
 #include <deque>
@@ -30,89 +30,72 @@ bool file_expert_field(std::string_view name, std::size_t bytes) {
     return (name == "q" || name == "r" || name == "fields") && bytes >= TieredBuffer::kChunk;
 }
 
-std::uint16_t bf16(float value) {
-    auto word = std::bit_cast<std::uint32_t>(value);
-    return std::uint16_t((word + 0x7fffU + ((word >> 16) & 1U)) >> 16);
-}
+// A plane that is read once every plane has its memory: into host memory, or through pinned staging to the device.
+struct PendingPlane {
+    std::string bank;                   // named by errors
+    qwen4_artifact::Field field;        // where its bytes are in the file, and how they are arranged there
+    std::byte* host = nullptr;
+    std::byte* device = nullptr;
+};
 
-// SQ9 uses signed 9-bit disk operands and enters the existing BF16
-// projection path after one load-time expansion in native source order.
-Bank load_sq9(const io::ReadOnlyFile& input, const qwen4_artifact::BankDescriptor& view, Device device) {
-    Bank bank;
-    bank.shape = view.shape;
-    bank.width = view.width;
-    bank.rows = view.rows;
-    const auto& codes = view.fields.at("q");
-    const auto& scales = view.fields.at("co");
-    const auto row_bytes = codes.row_bytes;
-    std::vector<std::int8_t> signs;
-    if (const auto field = view.fields.find("signs"); field != view.fields.end()) {
-        signs.resize(view.width);
-        field->second.read(input, 0, std::as_writable_bytes(std::span(signs)));
-    }
-
-    BankField weight;
-    weight.shape = view.shape;
-    weight.dtype = DType::BF16;
-    weight.gpu = DeviceBuffer(device, std::size_t(view.rows) * view.width * sizeof(std::uint16_t));
-    constexpr int batch_rows = 128;
-    constexpr int rotation_width = 512;
-    const float normalize = 1.0f / std::sqrt(float(rotation_width));
-    std::vector<std::uint8_t> packed(batch_rows * row_bytes);
-    std::array<std::uint16_t, batch_rows> co{};
-    std::vector<float> values(view.width);
-    HostBuffer staging(std::size_t(batch_rows) * view.width * sizeof(std::uint16_t));
-    auto* output = static_cast<std::uint16_t*>(staging.data());
-    for (int first = 0; first < view.rows; first += batch_rows) {
-        const auto count = std::min(batch_rows, view.rows - first);
-        codes.read(input, std::size_t(first) * row_bytes,
-                   std::as_writable_bytes(std::span(packed).first(count * row_bytes)));
-        scales.read(input, std::size_t(first) * sizeof(std::uint16_t),
-                    std::as_writable_bytes(std::span(co).first(count)));
-        for (int row = 0; row < count; ++row) {
-            const auto* bytes = packed.data() + row * row_bytes;
-            const auto scale = std::bit_cast<float>(std::uint32_t(co[row]) << 16);
-            for (int column = 0; column < view.width; ++column) {
-                const auto bit = std::size_t(column) * 9;
-                const auto byte = bit / 8;
-                const unsigned word = bytes[byte] | (unsigned(bytes[byte + 1]) << 8);
-                const int code = int(((word >> (bit % 8)) & 511u) ^ 256u) - 256;
-                values[column] = float(code) * scale;
-            }
-            if (!signs.empty()) {
-                for (int base = 0; base < view.width; base += rotation_width) {
-                    for (int stride = 1; stride < rotation_width; stride *= 2) {
-                        for (int group = base; group < base + rotation_width; group += 2 * stride) {
-                            for (int lane = group; lane < group + stride; ++lane) {
-                                const auto a = values[lane], b = values[lane + stride];
-                                values[lane] = a + b;
-                                values[lane + stride] = a - b;
-                            }
-                        }
-                    }
-                }
-                for (int column = 0; column < view.width; ++column)
-                    values[column] = (values[column] * normalize) * float(signs[column]);
-            }
-            for (int column = 0; column < view.width; ++column)
-                output[std::size_t(row) * view.width + column] = bf16(values[column]);
+// Reads the planes with a few threads.  A file in the page cache is read and de-interleaved several times faster that way,
+// and the uploads run beside the reads.  One thread reading chunk after chunk was most of a model's load time.
+void read_planes(const std::filesystem::path& path, std::span<const PendingPlane> planes, Device device) {
+    constexpr std::size_t kStaging = std::size_t(4) << 20;
+    struct Chunk { std::size_t plane, offset, count; };
+    std::vector<Chunk> chunks;
+    std::size_t staging_bytes = 0;
+    for (std::size_t p = 0; p < planes.size(); ++p) {
+        const auto& field = planes[p].field;
+        // Whole rows, which Field::read copies fastest; inline values are read at once.
+        const auto step = field.values.empty() ? std::max<std::size_t>(1, kStaging / field.row_bytes) * field.row_bytes
+                                               : field.bytes;
+        for (std::size_t at = 0; at < field.bytes; at += step) {
+            chunks.push_back({p, at, std::min(step, field.bytes - at)});
+            if (planes[p].device) staging_bytes = std::max(staging_bytes, chunks.back().count);
         }
-        const auto row_output = std::size_t(view.width) * sizeof(std::uint16_t);
-        weight.gpu.copy_from_host(output, count * row_output, first * row_output);
     }
-    bank.fields.emplace("weight", std::move(weight));
-    return bank;
+    std::atomic<std::size_t> next{0};
+    std::mutex failed;
+    std::exception_ptr failure;
+    const auto work = [&] {
+        try {
+            const CudaDeviceScope scope(device);
+            const io::ReadOnlyFile input(path);
+            PinnedHostBuffer staging(staging_bytes);
+            auto* pinned = static_cast<std::byte*>(staging.data());
+            for (std::size_t i; (i = next.fetch_add(1)) < chunks.size();) {
+                const auto [p, offset, count] = chunks[i];
+                const auto& plane = planes[p];
+                try {
+                    if (plane.host) plane.field.read(input, offset, {plane.host + offset, count});
+                    else {
+                        plane.field.read(input, offset, {pinned, count});
+                        CUDA_CHECK(cudaMemcpy(plane.device + offset, pinned, count, cudaMemcpyHostToDevice));
+                    }
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(plane.bank + ": " + error.what());
+                }
+            }
+        } catch (...) {
+            const std::lock_guard lock(failed);
+            if (!failure) failure = std::current_exception();
+            next.store(chunks.size());
+        }
+    };
+    {
+        std::vector<std::jthread> team;
+        const auto threads = std::min<std::size_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u), chunks.size());
+        for (std::size_t i = 0; i < threads; ++i) team.emplace_back(work);
+    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 Bank load_bank(const std::filesystem::path& path, const Json& description, Device device,
-               std::map<std::string, DeviceBuffer, std::less<>>& transforms, bool tiered, bool file_rows, bool file_plane, bool direct_expert_io) {
+               std::map<std::string, DeviceBuffer, std::less<>>& transforms, bool tiered, bool file_rows, bool file_plane, bool direct_expert_io,
+               bool pooled, const std::string& name_in_model, std::vector<PendingPlane>& pending, const MemoryRegion& experts) {
     io::ReadOnlyFile input(path);
     const auto view = qwen4_artifact::describe_bank(description);
-    if (view.sq9) {
-        if (tiered || file_rows || file_plane)
-            throw std::invalid_argument("packed SQ9 requires a resident Qwen4 projection");
-        return load_sq9(input, view, device);
-    }
     Bank bank;
     bank.shape = view.shape;
     bank.width = view.width;
@@ -135,9 +118,8 @@ Bank load_bank(const std::filesystem::path& path, const Json& description, Devic
             if (expert_payload)
                 field.file_device = ChunkWindow(device, (bytes + TieredBuffer::kChunk - 1) / TieredBuffer::kChunk);
         } else if (bank.host_resident) {
-            field.host = HostBuffer(bytes, 256, HostBuffer::Use::Table);
-            descriptor.read(input, 0, {static_cast<std::byte*>(field.host.data()), bytes});
-            field.host.seal();
+            field.host = HostBuffer(bytes, 256, HostBuffer::Use::Table);     // read by read_planes, sealed after it
+            pending.push_back({name_in_model, descriptor, static_cast<std::byte*>(field.host.data()), nullptr});
         } else {
             if (name == "signs") {
                 if (staging.size() < bytes) staging = HostBuffer(bytes);
@@ -149,29 +131,29 @@ Bank load_bank(const std::filesystem::path& path, const Json& description, Devic
                     found->second.copy_from_host(staging.data(), bytes);
                 }
                 bank.rotation_signs = static_cast<const std::int8_t*>(found->second.data());
+            } else if (tiered && bytes >= TieredBuffer::kChunk && pooled) {
+                // The RAM-limited store: no pinned copy. The pool of ExpertResidency holds what RAM can, the file the rest.
+                field.tiered = in_region(experts, [&] { return TieredBuffer(device, bytes, false); });
+                field.file_source = descriptor;
             } else if (tiered && bytes >= TieredBuffer::kChunk) {
-                field.tiered = TieredBuffer(device, bytes);
+                field.tiered = in_region(experts, [&] { return TieredBuffer(device, bytes); });
                 descriptor.read(input, 0, {static_cast<std::byte*>(field.tiered.host_view()), bytes});
             } else {
                 field.gpu = DeviceBuffer(device, bytes);
-            }
-            if (field.gpu.size()) {
-                const auto chunk = std::min(bytes, TieredBuffer::kChunk);
-                if (staging.size() < chunk) staging = HostBuffer(chunk);
-                for (std::size_t pos = 0; pos < bytes; pos += chunk) {
-                    const auto count = std::min(chunk, bytes - pos);
-                    descriptor.read(input, pos, {static_cast<std::byte*>(staging.data()), count});
-                    field.gpu.copy_from_host(staging.data(), count, pos);
-                }
+                if (bytes) pending.push_back({name_in_model, descriptor, nullptr, static_cast<std::byte*>(field.gpu.data())});
             }
         }
         bank.fields.emplace(name, std::move(field));
     }
 
+    // Plain BF16 rows run through the same kernels as the packed codecs.
+    if (const auto weight = bank.fields.find("weight");
+        weight != bank.fields.end() && bank.shape.size() == 2 && weight->second.dtype == DType::BF16)
+        bank.encoding = ops::PackedRowEncoding::BF16;
     if (!bank.packed) return bank;
     if (file_rows && bank.host_resident) {
         if (ops::codebook_encoding(bank.encoding) || !bank.at("q").file_bytes || !bank.at("co").file_bytes ||
-            (bank.encoding != ops::PackedRowEncoding::SQ8 && !bank.at("r").file_bytes))
+            (ops::grouped_encoding(bank.encoding) && !bank.at("r").file_bytes))
             throw std::invalid_argument("invalid Qwen4 file-backed Engram rows");
         bank.row_file = std::make_unique<io::ReadOnlyFile>(std::move(input));
     }
@@ -185,100 +167,12 @@ Bank load_bank(const std::filesystem::path& path, const Json& description, Devic
     return bank;
 }
 
-template<int bits>
-void unpack_host_groups(const std::uint8_t* base, const std::uint8_t* group, int width,
-                        float scale, std::uint16_t* output) {
-    // Read each aligned eight-weight field once. The packed G4 state
-    // byte is shared by four groups, so two octets reuse the same load.
-    constexpr unsigned mask = (1u << bits) - 1;
-    constexpr int sign = 1 << (bits - 1);
-    for (int col = 0; col < width; col += 16) {
-        const unsigned states = group[col / 16];
-        for (int octet = 0; octet < 2; ++octet) {
-            const auto* field = base + (col / 8 + octet) * bits;
-            std::uint64_t packed = 0;
-            for (int i = 0; i < bits; ++i) packed |= std::uint64_t(field[i]) << (8 * i);
-            for (int g = 0; g < 2; ++g) {
-                const unsigned state = (states >> (4 * octet + 2 * g)) & 3;
-                const int shift = 1 << (state >> 1);
-                const int append = state & 1;
-                for (int i = 0; i < 4; ++i) {
-                    const int offset = 4 * g + i;
-                    const int value = ((packed >> (bits * offset) & mask) ^ sign) - sign;
-                    output[col + 8 * octet + offset] = bf16(float((2 * value + append) * shift) * scale);
-                }
-            }
-        }
-    }
-}
-
 } // namespace
 
 nlohmann::json read_json(const std::filesystem::path& path) {
     std::ifstream file(path);
     if (!file) throw std::runtime_error("cannot open " + path.string());
     return Json::parse(file);
-}
-
-const BankField& Bank::at(std::string_view name) const {
-    const auto found = fields.find(name);
-    if (found == fields.end()) throw std::invalid_argument("missing bank field " + std::string(name));
-    return found->second;
-}
-
-ops::PackedRows Bank::packed_rows(bool use_slots) const {
-    const auto field = [&](std::string_view name) -> const void* {
-        const auto it = fields.find(name);
-        return it == fields.end() ? nullptr : it->second.data();
-    };
-    const auto* codes = joined_codes ? joined_codes
-        : static_cast<const std::uint8_t*>(field(ops::codebook_encoding(encoding) ? "fields" : "q"));
-    return {codes,
-            static_cast<const std::uint8_t*>(field("r")), field("co"),
-            rotation_signs, static_cast<const std::int8_t*>(field("book")),
-            static_cast<const std::int8_t*>(field("book1")), tile_columns, use_slots ? slots : nullptr};
-}
-
-void Bank::host_row(int row, std::uint16_t* output) const {
-    if (!host_resident || !packed || fields.contains("signs") || row < 0 || row >= rows ||
-        ops::codebook_encoding(encoding))
-        throw std::invalid_argument("unsupported host embedding row");
-    const auto planes = packed_rows();
-    const auto bits = static_cast<int>(encoding);
-    const int bytes = width * bits / 8;
-    thread_local std::vector<std::uint8_t> row_storage;
-    const auto group_bytes = encoding != ops::PackedRowEncoding::SQ8 ? width / 16 : 0;
-    const std::uint8_t* base;
-    const std::uint8_t* group;
-    std::uint16_t scale_bits;
-    if (row_file) {
-        row_storage.resize(std::size_t(bytes) + group_bytes);
-        const auto read = [&](std::string_view plane, std::span<std::byte> output) {
-            at(plane).file_source.read(*row_file, std::size_t(row) * output.size(), output);
-        };
-        auto storage = std::as_writable_bytes(std::span(row_storage));
-        read("q", storage.first(bytes));
-        if (group_bytes) read("r", storage.subspan(bytes, group_bytes));
-        read("co", std::as_writable_bytes(std::span(&scale_bits, 1)));
-        base = row_storage.data();
-        group = group_bytes ? base + bytes : nullptr;
-    } else {
-        base = planes.codes + std::size_t(row) * bytes;
-        group = planes.groups ? planes.groups + std::size_t(row) * group_bytes : nullptr;
-        scale_bits = static_cast<const std::uint16_t*>(planes.scales)[row];
-    }
-    const auto scale = std::bit_cast<float>(std::uint32_t(scale_bits) << 16);
-    if (!group) {
-        for (int col = 0; col < width; ++col)
-            output[col] = bf16(float(reinterpret_cast<const std::int8_t*>(base)[col]) * scale);
-        return;
-    }
-    switch (encoding) {
-    case ops::PackedRowEncoding::SQ4: unpack_host_groups<4>(base, group, width, scale, output); break;
-    case ops::PackedRowEncoding::SQ5: unpack_host_groups<5>(base, group, width, scale, output); break;
-    case ops::PackedRowEncoding::SQ6: unpack_host_groups<6>(base, group, width, scale, output); break;
-    default: throw std::invalid_argument("unsupported grouped host row");
-    }
 }
 
 static bool include_bank(std::string_view name, bool include_mtp, bool include_proposal) {
@@ -321,6 +215,22 @@ std::size_t WeightBanks::file_staging_requirement(const Json& artifact, bool dir
     return bytes + (bytes && direct ? TieredBuffer::kChunk + 4096 : 0);
 }
 
+std::size_t WeightBanks::expert_staging_floor(const Json& artifact) {
+    constexpr std::string_view prefix = "model.language_model.layers.";
+    std::map<int, std::size_t> layers;
+    for (const auto& [name, bank] : artifact.at("banks").items()) {
+        if (!trunk_expert(name) || bank.at("residency") != "device") continue;
+        auto& bytes = layers[std::stoi(name.substr(prefix.size()))];
+        for (const auto& [field, value] : bank.at("fields").items()) {
+            const auto length = value.at("bytes").get<std::size_t>();
+            if (field != "signs" && length >= TieredBuffer::kChunk) bytes += (length + TieredBuffer::kChunk - 1) / TieredBuffer::kChunk * TieredBuffer::kChunk;
+        }
+    }
+    std::array<std::size_t, 2> pools{};
+    for (const auto& [layer, bytes] : layers) pools[layer % 2] = std::max(pools[layer % 2], bytes);
+    return pools[0] + pools[1];
+}
+
 std::size_t WeightBanks::host_weight_requirement(const Json& artifact, bool tiered, bool file_engram) {
     std::size_t bytes = 0;
     for (const auto& [name, bank] : artifact.at("banks").items())
@@ -340,20 +250,25 @@ std::size_t WeightBanks::resident_weight_bytes(const Json& artifact, bool includ
     std::size_t bytes = 0;
     for (const auto& [name, bank] : artifact.at("banks").items())
         if (include_bank(name, include_mtp, include_proposal) && bank.at("residency") == "device") {
-            if (bank.value("codec", "") == "SQ9") {
-                const auto shape = bank.at("shape").get<std::array<std::size_t, 2>>();
-                bytes += shape[0] * shape[1] * sizeof(std::uint16_t);
-            } else {
-                bytes += operand_bytes(bank);
-            }
+            bytes += operand_bytes(bank);
+            if (!widened_mixer(name)) continue;
+            // The SQ8 codes of a widened mixer replace its packed codes and group states.
+            const auto view = qwen4_artifact::describe_bank(bank);
+            const int bits = static_cast<int>(view.encoding);
+            if (view.packed && view.grouped && view.shape.size() == 2 && bits >= 4 && bits <= 6 && view.fields.contains("r"))
+                bytes += std::size_t(view.rows) * view.width - view.fields.at("q").bytes - view.fields.at("r").bytes;
         }
     return bytes;
 }
 
 WeightBanks::WeightBanks(const std::filesystem::path& path, const Json& manifest, Device device, bool include_mtp, bool include_proposal,
                          bool offload, bool file_engram, bool file_experts, int draft_tier, bool direct_expert_io,
-                         DiagnosticSink diagnostics)
+                         DiagnosticSink diagnostics, std::size_t expert_ram_bytes,
+                         std::shared_ptr<host::PreparedExpertView> expert_store)
     : device_(device), residency_(device, draft_tier, std::move(diagnostics)) {
+    if (expert_store) residency_.bind_prepared_experts(expert_store);
+    if (expert_ram_bytes && offload) residency_.enable_pool(path, expert_ram_bytes);
+    std::vector<PendingPlane> pending;
     for (const auto& [name, record] : manifest.at("banks").items()) {
         if (!include_bank(name, include_mtp, include_proposal)) continue;
         if (!name.starts_with("mtp.") && name != "lm_head.weight" && !name.starts_with("model.language_model."))
@@ -366,11 +281,21 @@ WeightBanks::WeightBanks(const std::filesystem::path& path, const Json& manifest
         const bool file = file_experts && trunk;
         try {
             const bool file_rows = file_engram && engram_row(name);
-            auto bank = load_bank(path, record, device, transforms_, tier, file_rows, file, direct_expert_io);
+            auto bank = load_bank(path, record, device, transforms_, tier, file_rows, file, direct_expert_io,
+                                  expert_ram_bytes && offload && trunk, name, pending, residency_.region());
             for (const auto& [field, storage] : bank.fields) {
                 host_bytes_ += storage.host.size();
                 device_bytes_ += storage.gpu.size();
             }
+            if (expert_store && expert_store->inclusive() && trunk)
+                for (auto& [field, storage] : bank.fields)
+                    if (storage.tiered && storage.tiered.host_backed()) {
+                        const int layer = std::stoi(name.substr(name.find("layers.") + 7));
+                        expert_store->retain_bank(layer, name + "." + field, storage.tiered.host_view(),
+                                                  storage.tiered.size() / bank.shape[0],
+                                                  storage.tiered.chunks() * TieredBuffer::kChunk, bank.shape[0],
+                                                  storage.tiered.take_host_backing());
+                    }
             auto& placed = banks_.emplace(name, std::move(bank)).first->second;
             if (tier || file) {
                 const auto at = name.find("layers.") + 7;
@@ -385,28 +310,41 @@ WeightBanks::WeightBanks(const std::filesystem::path& path, const Json& manifest
             throw std::runtime_error(name + ": " + error.what());
         }
     }
+    read_planes(path, pending, device);
+    for (auto& [name, bank] : banks_)
+        for (auto& [field, storage] : bank.fields) storage.host.seal();
     for (const auto& [key, storage] : transforms_) device_bytes_ += storage.size();
     residency_.prepare_file_storage(direct_expert_io);
 }
 
 WeightBanks::~WeightBanks() = default;
 
-void WeightBanks::prepare_expert_slots(int layers, int experts, bool adaptive) {
+void WeightBanks::prepare_expert_slots(int layers, int experts, int paths, bool adaptive) {
     if ((!residency_.experts_tiered() && !residency_.experts_file_backed()) ||
-        residency_.draft_experts_tiered() || experts < 1 || experts > slots::kMaxFileSlotExperts)
+        residency_.draft_experts_tiered() || experts < 1 || experts > cuda_slots::kMaxSlotExperts)
         return;
     std::vector<std::array<Bank*, 2>> planes;
     planes.reserve(layers);
     for (int layer = 0; layer < layers; ++layer) {
         const auto base = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
-        planes.push_back({&banks_.at(base + "gate_up_proj"), &banks_.at(base + "down_proj")});
+        // A layer-split stage holds the banks of its own layers only: the others take no slots.
+        const auto gate = banks_.find(base + "gate_up_proj"), down = banks_.find(base + "down_proj");
+        planes.push_back({gate == banks_.end() ? nullptr : &gate->second, down == banks_.end() ? nullptr : &down->second});
     }
-    residency_.prepare_expert_slots(planes, experts, adaptive);
+    residency_.prepare_expert_slots(planes, experts, adaptive, paths);
 }
 
 void WeightBanks::prepare_experts(cudaStream_t stream) {
     for (auto& [name, bank] : banks_) {
         if (bank.host_resident || bank.row_file || !bank.packed || bank.shape.size() != 3) continue;
+        bool pooled = false;
+        for (const auto& [field, storage] : bank.fields) pooled |= storage.tiered && !storage.tiered.host_backed();
+        if (pooled) {
+            // The RAM-limited store has no resident copy to repack: the same condition as prepare_packed_expert_layout
+            // sets the tiling, and the store's loader tiles every expert it reads (ExpertResidency::finish_pool).
+            if (bank.rows % 16 == 0 && bank.width % 128 == 0 && bank.width <= 2048 && !bank.tile_columns) bank.tile_columns = 128;
+            continue;
+        }
         auto rows = bank.packed_rows();
         if (ops::prepare_packed_expert_layout(rows, bank.encoding, bank.rows, bank.width, stream))
             bank.tile_columns = rows.tile_columns;
@@ -471,24 +409,25 @@ void WeightBanks::widen_to_sq8(std::span<const std::string> names) {
 void WeightBanks::join_sq8_codes(std::span<const std::string> names, cudaStream_t stream) {
     if (names.size() < 2) throw std::invalid_argument("SQ8 concatenation needs at least two banks");
     std::vector<Bank*> banks;
+    const auto plane = [](Bank& bank) -> DeviceBuffer& { return bank.fields.at(bank.packed ? "q" : "weight").gpu; };
     std::size_t bytes = 0;
     for (const auto& name : names) {
         auto entry = banks_.find(name);
         if (entry == banks_.end()) throw std::invalid_argument("missing SQ8 code bank to concatenate");
         auto& bank = entry->second;
-        auto& codes = bank.fields.at("q").gpu;
-        if (!codes.size() || bank.encoding != ops::PackedRowEncoding::SQ8 ||
-            (!banks.empty() && bank.width != banks.front()->width))
+        auto& codes = plane(bank);
+        if (!codes.size() || !projection_operand(bank).device_channel() ||
+            (!banks.empty() && (bank.width != banks.front()->width || bank.encoding != banks.front()->encoding)))
             throw std::invalid_argument("SQ8 code concatenation requires compatible device banks");
         bytes += codes.size();
         banks.push_back(&bank);
     }
 
-    DeviceBuffer joined(banks.front()->fields.at("q").gpu.device(), bytes);
+    DeviceBuffer joined(plane(*banks.front()).device(), bytes);
     auto* data = static_cast<std::uint8_t*>(joined.data());
     std::size_t offset = 0;
     for (auto* bank : banks) {
-        const auto& codes = bank->fields.at("q").gpu;
+        const auto& codes = plane(*bank);
         CUDA_CHECK(cudaMemcpyAsync(data + offset, codes.data(), codes.size(),
                                    cudaMemcpyDeviceToDevice, stream));
         offset += codes.size();
@@ -497,7 +436,7 @@ void WeightBanks::join_sq8_codes(std::span<const std::string> names, cudaStream_
     joined_codes_.push_back(std::move(joined));
     offset = 0;
     for (auto* bank : banks) {
-        auto& codes = bank->fields.at("q").gpu;
+        auto& codes = plane(*bank);
         bank->joined_codes = data + offset;
         offset += codes.size();
         codes = {};

@@ -5,6 +5,7 @@
 #include "shifter/recipes/types/cuda/native/core/platform.h"
 #include "shifter/kernels/cuda/linear/pquant/blas.h"
 #include "shifter_quant/cuda/packed_blas.cuh"
+#include <map>
 #include <memory>
 namespace shifter_native::ops::detail {
 namespace {
@@ -63,15 +64,22 @@ struct PquantBlasContext::Impl {
 };
 namespace {
 thread_local PquantBlasContext::Impl *active_blas = nullptr;
+int current_device() {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    return device;
+}
 BlasHandle &prepared_blas() {
     if (active_blas) return *active_blas->blas;
-    // Direct operator calls lazily prepare thread-local handles outside capture.
-    thread_local BlasHandle fallback;
-    return fallback;
+    // Direct operator calls lazily prepare thread-local handles outside capture, one for each GPU the thread
+    // uses: a library handle stays bound to the device that was current when it was created.
+    thread_local std::map<int, BlasHandle> fallback;
+    return fallback[current_device()];
 }
 packed_blas::LtResources prepared_lt() {
     if (active_blas) return {active_blas->lt->handle, active_blas->lt->plans};
-    thread_local LtContext fallback;
+    thread_local std::map<int, LtContext> fallbacks;
+    auto& fallback = fallbacks[current_device()];
     return {fallback.handle, fallback.plans};
 }
 }
@@ -114,6 +122,10 @@ PquantBlasScope::PquantBlasScope(PquantBlasContext &context) : previous_(active_
 PquantBlasScope::~PquantBlasScope() { active_blas = previous_; }
 
 void pquant_bf16_blas(const __nv_bfloat16* weight,const __nv_bfloat16* input,float* output,
+                     int n,int k,int t,int ld,void* workspace,cudaStream_t stream) {
+    packed_blas::bf16_product(prepared_blas().value,weight,input,output,n,k,t,ld,workspace,stream);
+}
+void pquant_bf16_blas(const __nv_bfloat16* weight,const __nv_bfloat16* input,__nv_bfloat16* output,
                      int n,int k,int t,int ld,void* workspace,cudaStream_t stream) {
     packed_blas::bf16_product(prepared_blas().value,weight,input,output,n,k,t,ld,workspace,stream);
 }

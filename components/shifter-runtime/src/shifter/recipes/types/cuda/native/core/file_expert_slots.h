@@ -2,17 +2,16 @@
 
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/file_read_cache.h"
-#include "shifter/recipes/types/cuda/native/core/slot_directory.h"
+#include "shifter/recipes/shared/native/common/expert_flags.h"
+#include "shifter/recipes/shared/native/common/slot_directory.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
+#include <functional>
 #include <span>
 #include <vector>
 
 namespace shifter_native::slots {
-
-inline constexpr int kMaxFileSlotExperts = 256;
 
 // Wide file calls coalesce reads across the whole layer. RAM slots use the
 // routed resolver up to its launch capacity.
@@ -51,23 +50,22 @@ void stage_file_expert_slots(int layer, const std::int32_t* routes, int count, i
     // This also releases the pinned space used by the previous upload.
     CUDA_CHECK(cudaStreamSynchronize(stream));
     if (ram) ram->release();
-    std::array<bool, kMaxFileSlotExperts> needed{}, misses{};
-    if (experts > int(needed.size())) throw std::runtime_error("file-backed expert slots support at most 256 experts");
+    const auto keys = std::size_t(experts);
+    ExpertFlags needed(keys), misses(keys);
     try {
-        mark_needed(std::span<const int>(ids, count), std::span(needed).first(experts));
+        mark_needed(std::span<const int>(ids, count), needed);
     } catch (const std::runtime_error&) {
         throw std::runtime_error("invalid file-backed expert route");
     }
 
     auto& cache = layers[layer];
     auto* forward = static_cast<int*>(staging.host_map.data()) + layer * experts;
-    std::array<int, kMaxFileSlotExperts> next_forward, owners;
+    std::vector<int> next_forward(keys), owners(keys);
     std::copy_n(forward, experts, next_forward.begin());
     std::copy_n(cache.owners.begin(), experts, owners.begin());
     // Misses without a slot read through the layer's file staging view.
     const auto assigned = assign_slots(cache, std::span<const int>(forward, experts),
-        std::span(next_forward).first(experts), std::span(owners), std::span(needed).first(experts),
-        std::span(misses).first(experts), quota, ++clock);
+        next_forward, owners, needed, misses, quota, ++clock);
     stats.gpu_hits += assigned.hits;
     stats.gpu_misses += assigned.misses;
     if (ram) {
@@ -75,16 +73,16 @@ void stage_file_expert_slots(int layer, const std::int32_t* routes, int count, i
         for (int key = 0; key < experts; ++key) if (needed[key]) cache.recent.push_back(key);
         const int next = (layer + 1) % int(layers.size());
         const auto* next_map = static_cast<int*>(staging.host_map.data()) + next * experts;
-        std::array<int, kMaxFileSlotExperts> candidates;
+        std::vector<int> candidates(keys);
         std::size_t count = 0;
         const auto& recent = layers[next].recent;
         for (auto it = recent.rbegin(); it != recent.rend(); ++it)
             if (next_map[*it] < 0) candidates[count++] = next * experts + *it;
         ram->suggest(std::span(candidates).first(count));
     }
-    if (std::none_of(misses.begin(), misses.begin() + experts, [](bool missing) { return missing; })) return;
+    if (std::ranges::none_of(std::span<const bool>(misses), std::identity{})) return;
 
-    std::array<const std::byte*, kMaxFileSlotExperts> cached{};
+    std::vector<const std::byte*> cached(keys);
     for (int key = 0; key < experts && ram; ++key) {
         if (!misses[key]) continue;
         const auto start = std::chrono::steady_clock::now();

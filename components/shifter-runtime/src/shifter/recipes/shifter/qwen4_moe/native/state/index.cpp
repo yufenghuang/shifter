@@ -10,12 +10,7 @@ void Program::Impl::ensure_index(std::span<const int> index_slots, int blocks) {
         growth += plane.growth(std::size_t(blocks) * stride);
     });
     if (!growth) return;
-    auto free = device_available();
-    if (free < growth + runtime_headroom() && (weights.residency().experts_tiered() || weights.residency().file_expert_slots()) && !warming) {
-        rebudget(false, growth, true, false);
-        free = device_available();
-    }
-    if (free < growth) throw LowMemory("Qwen4 index pages", growth - free);
+    claim(regions.index, growth, "Qwen4 index pages");
     for (int slot : index_slots) visit_index_planes(slot, [&](DemandDeviceBuffer& plane, std::size_t stride) {
         plane.ensure(std::size_t(blocks) * stride, context.stream());
     });

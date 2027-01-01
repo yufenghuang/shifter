@@ -43,6 +43,18 @@ launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...), Call
     return cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...);
 }
 
+// The same where the current device supports it, an ordinary launch elsewhere: for kernels that every card runs.
+template <class... KernelArgs, class... CallArgs>
+[[nodiscard]] inline cudaError_t launch_overlapped(const LaunchConfig& launch, void (*kernel)(KernelArgs...), CallArgs&&... args) {
+    int device = 0, major = 0;
+    auto status = cudaGetDevice(&device);
+    if (status == cudaSuccess) status = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (status != cudaSuccess) return status;
+    if (supported(major * 10)) return launch_dependent(launch, kernel, std::forward<CallArgs>(args)...);
+    kernel<<<launch.grid, launch.block, launch.dynamic_smem_bytes, launch.stream>>>(std::forward<CallArgs>(args)...);
+    return cudaGetLastError();
+}
+
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but
 // does not make producer writes visible to the consumer.
 __device__ __forceinline__ void trigger_dependents() {
@@ -56,6 +68,14 @@ __device__ __forceinline__ void wait_for_dependencies() {
 #if SHIFTER_NATIVE_HAS_PROGRAMMATIC_DEPENDENT_LAUNCH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
 #endif
+}
+
+// The compiler moves a grid-dependency wait above plain loads that come before it (a load may sink below an acquire),
+// which leaves loads meant to run ahead of the producer behind it.  This wait is reached only through a branch on
+// `loaded`, the words those loads returned in any combination, so they have returned before it.  `positive` is a
+// run-time count of at least one (tokens, columns) that the compiler cannot know: the branch is always taken.
+__device__ __forceinline__ void wait_for_dependencies_after(unsigned loaded, int positive) {
+    if (loaded | unsigned(positive)) wait_for_dependencies();
 }
 
 } // namespace shifter_native::pdl

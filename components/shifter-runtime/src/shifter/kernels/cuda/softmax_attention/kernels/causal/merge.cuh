@@ -5,6 +5,7 @@
 #include "shifter/kernels/cuda/softmax_attention/kernels/causal/epilogue.cuh"
 #include "shifter/kernels/cuda/softmax_attention/kernels/causal/partition.h"
 #include "shifter/kernels/cuda/softmax_attention/kernels/softmax.cuh"
+#include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 
 namespace shifter_native::ops::detail {
 
@@ -45,6 +46,8 @@ __launch_bounds__(256) __global__
                                      std::int32_t batch_size, CausalKvPartition partition,
                                      __nv_bfloat16* out) {
     static_assert(Geometry::kHeadDim == kCausalHeadDim);
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
     static_assert(DChunk > 0 && DChunk <= kCausalHeadDim);
     static_assert(!InverseRotation || DChunk == kCausalHeadDim);
     const int q_head      = static_cast<int>(blockIdx.x);
@@ -114,10 +117,9 @@ void launch_causal_natural_merge(const CausalAttentionOperands& p,
                                  CausalPartialView partial, cudaStream_t stream) {
     static_assert(S::kThreads == 256);
     const dim3 grid(G::QHeads, common::div_up(G::kHeadDim, S::kDChunk), p.width * p.batch);
-    causal_natural_merge_kernel<G, S::kDChunk, MultiBatch, Masked, InverseRotation>
-        <<<grid, S::kThreads, 0, stream>>>(partial.acc, partial.maximum, partial.sum, p.positions,
-                                           valid_columns, p.width, p.batch, partition, p.out);
-    CUDA_CHECK(cudaGetLastError());
+    constexpr auto kernel = causal_natural_merge_kernel<G, S::kDChunk, MultiBatch, Masked, InverseRotation>;
+    CUDA_CHECK(pdl::launch_overlapped({grid, S::kThreads, 0, stream}, kernel, partial.acc, partial.maximum, partial.sum,
+                                      p.positions, valid_columns, p.width, p.batch, partition, p.out));
 }
 
 } // namespace shifter_native::ops::detail

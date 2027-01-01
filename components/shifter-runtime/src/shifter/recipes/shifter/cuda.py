@@ -12,7 +12,7 @@ from shifter.configuration.verifier import a4_verification_enabled
 from shifter.recipes.types.cuda.configuration import native_speculation_settings
 from shifter.recipes.contracts import RecipePlan
 from shifter.recipes.prepared import SharedPreparedRecipe
-from shifter.startup import startup_detail, startup_progress
+from shifter.startup import startup_detail, startup_progress, startup_reused
 
 logger = logging.getLogger(__name__)
 
@@ -189,9 +189,9 @@ class ShifterCudaRecipe:
         reader = reader_for(Path(c['artifact']))
         try:
             tensors = reader.tensors
-            weights = [info for name, info in tensors.items() if not name.startswith('resources.')]
-            expert_bytes = sum(info['bytes'] for info in weights if '.experts.' in info['name'])
-            weight_bytes = sum(info['bytes'] for info in weights)
+            weights = {name: info['bytes'] for name, info in tensors.items() if not name.startswith(('resources.', 'text/resources/'))}
+            expert_bytes = sum(size for name, size in weights.items() if '.experts.' in name)
+            weight_bytes = sum(weights.values())
         finally:
             reader.close()
         placement = c.get('expert_placement', 'auto')
@@ -227,7 +227,7 @@ class ShifterCudaRecipe:
             return self._prepare_with_cache(configured)
 
         prepared, placed = prepare_first_fitting(self.declare_resources(plan), budget_limits(budget), attempt,
-                                                 errors=(_cuda.CapacityError,))
+                                                 errors=(_cuda.CapacityError,), budget=budget)
         prepared.placement = placed
         return prepared
 
@@ -256,7 +256,7 @@ class ShifterCudaRecipe:
         if not capabilities['compatible']:
             raise RuntimeError('native recipe build '+capabilities['compiled_architecture']+' is incompatible with '+capabilities['architecture'])
         if not persistent:
-            startup_detail("Tip: use --prepared-cache to reuse weights and speed up future launches.")
+            logger.info("Add --prepared-cache to keep the prepared weights and start faster next time.")
         from shifter.weights.inspection import reader_for
         p=Path(plan.configuration['artifact']);r=reader_for(p)
         try:
@@ -279,8 +279,8 @@ class ShifterCudaRecipe:
             raise ValueError(f'unsupported serving artifact version: {schema}')
         def cache_status(hit):
             if persistent:
-                name = "Load prepared cache" if hit else "Build prepared cache"
-                startup_progress("Validating cache" if hit else "Preparing weights", name=name)
+                startup_progress("Validating cache" if hit else "Preparing weights")
+                startup_reused("Prepared weights reused" if hit else "")
 
         prepare_options = dict(on_cache=cache_status)
         if sq_schema:

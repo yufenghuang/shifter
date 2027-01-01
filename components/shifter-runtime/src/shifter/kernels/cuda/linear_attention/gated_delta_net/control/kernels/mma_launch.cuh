@@ -12,7 +12,7 @@ namespace shifter_native::ops::detail::gdn_control {
 template <class Geometry, int Split, int Warps, bool Normalize = false, int Capacity = 0>
 int residency() {
     constexpr int shared      = Geometry::shared_bytes;
-    static const int resident = [] {
+    return common::per_device([] {
         int tail = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &tail, mma_kernel<Geometry, Split, false, Warps, Normalize, Capacity>, Warps * 32,
@@ -25,8 +25,7 @@ int residency() {
             return std::min(full, tail);
         } else
             return tail;
-    }();
-    return resident;
+    });
 }
 
 template <class Geometry, int Split, int Warps = 8, bool Normalize = false, int Capacity = 0>

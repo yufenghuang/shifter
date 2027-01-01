@@ -395,6 +395,20 @@ sampling_build_truncated_block_fast(const __nv_bfloat16* logits, std::int64_t ba
     sampling_normalize_support(cfg, cand_val, cand_idx, prob, n_support, fast_cap);
 }
 
+// thread-0 helper: the draw of ordinary decoding at `position` (the history before its newest token). A verified row takes it
+// too, and accepts a draft that equals it: a draft of one token is then accepted with its target probability, and the answer
+// depends on the seed and the scores only, never on where a round's window ended.
+__device__ __forceinline__ int sampling_draw_token(const int* cand_idx, const float* prob, int n,
+                                                   unsigned long long seed, int position, int purpose) {
+    const float u = sampling_uniform(seed, position, purpose, 0u);
+    float acc     = 0.0f;
+    for (int j = 0; j < n; ++j) {
+        acc += prob[j]; // prob is normalized: goal == u
+        if (u < acc) { return cand_idx[j]; }
+    }
+    return cand_idx[n - 1];
+}
+
 // thread-0 helper: inverse-CDF pick over a normalized `prob[0..n-1]` support,
 // optionally excluding `exclude` (a rejected draft token) and renormalizing over
 // the remainder. `u` is a uniform in [0,1). Returns the chosen vocab id.

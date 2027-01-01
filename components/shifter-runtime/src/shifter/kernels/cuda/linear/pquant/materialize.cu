@@ -1,3 +1,11 @@
+// Compiled as four translation units because the expert kernels alone take minutes each: this file (everything else)
+// and materialize_moe_*.cu, which include it with SHIFTER_MATERIALIZE_PART set.  An edit to the HC code then rebuilds
+// only this file, and a clean build compiles the four side by side.
+#ifndef SHIFTER_MATERIALIZE_PART
+#define SHIFTER_MATERIALIZE_PART 0   // 1: A16 experts, 2: narrow-A8 experts, 3: narrow-A8 gate/up kernels
+#endif
+#include <cstdlib>
+#include <cstdio>
 #include "shifter_quant/cuda/packed_a16_sliced.cuh"
 #include "shifter_quant/cuda/packed_a8_tma.cuh"
 #include "shifter/kernels/cuda/common/host/launch.h"
@@ -5,17 +13,23 @@
 #include "shifter/kernels/cuda/linear/pquant/packed_moe_decode.h"
 
 #include "shifter/kernels/cuda/linear/pquant/packed_codes.cuh"
+#include "shifter/kernels/cuda/linear/pquant/float_rows.cuh"
 #include "shifter/kernels/cuda/common/numeric/hadamard.cuh"
 #include "shifter/kernels/cuda/linear/pquant/channel_quant.cuh"
+#include "shifter/kernels/cuda/linear/pquant/moe_gate_input.cuh"
 #include "shifter/recipes/types/cuda/native/core/device.h"
 #include "shifter/recipes/types/cuda/native/core/pdl.cuh"
 
+#if SHIFTER_MATERIALIZE_PART == 0
 #include "shifter/kernels/cuda/linear/pquant/packed_hyperconnection.h"
+#endif
 #include "shifter/kernels/cuda/common/cuda/reduce.cuh"
 #include "shifter/kernels/cuda/common/cuda/mma.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda/atomic>
 #include <algorithm>
+#include <bit>
 
 namespace shifter_native::ops {
 namespace {
@@ -364,29 +378,19 @@ void launch(PackedRows bank, int width, int first, int count, void* output, cuda
     }
 }
 
-template<PackedA16Preparation Mode, bool Batched = false>
-__global__ void prepare_a16(const __nv_bfloat16* input, const std::int8_t* signs, float* output,
-                            int width, int columns, const std::int8_t* tail_signs,
-                            int tail_start, bool broadcast) {
-    if constexpr (Mode != PackedA16Preparation::Serial) {
-        if (!threadIdx.x) pdl::trigger_dependents();
-    }
-    if constexpr (Mode == PackedA16Preparation::Dependent) pdl::wait_for_dependencies();
-    if constexpr (Batched) {
-        input += blockIdx.z * (broadcast ? 1 : columns) * width;
-        output += blockIdx.z * columns * width;
-    }
-    const int row = blockIdx.y;
-    if (row >= tail_start) signs = tail_signs;
-    const auto input_offset = broadcast ? 0 : std::int64_t(row) * width;
+__device__ __forceinline__ int worker_route(unsigned routes, unsigned index) {
+    for (; index; --index) routes &= routes - 1;
+    return __ffs(routes) - 1;
+}
+
+__device__ __forceinline__ void prepare_a16_tile(const __nv_bfloat16* input, const std::int8_t* signs,
+                                                 float* output, int width, int start) {
     const int lane = threadIdx.x & 31;
-    const int start = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 512;
-    if (row >= columns || start >= width) return;
     float v[16];
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int col = start + lane + 32 * i;
-        v[i] = col < width ? __bfloat162float(input[input_offset + col]) : 0.f;
+        v[i] = col < width ? __bfloat162float(input[col]) : 0.f;
         if (signs) v[i] *= float(signs[col]);
     }
     if (signs) {
@@ -413,8 +417,28 @@ __global__ void prepare_a16(const __nv_bfloat16* input, const std::int8_t* signs
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int col = start + lane + 32 * i;
-        if (col < width) output[std::int64_t(row) * width + col] = signs ? v[i] * 0.04419417382415922f : v[i];
+        if (col < width) output[col] = signs ? v[i] * 0.04419417382415922f : v[i];
     }
+}
+
+template<PackedA16Preparation Mode, bool Batched = false, bool Compact = false>
+__global__ void prepare_a16(const __nv_bfloat16* input, const std::int8_t* signs, float* output,
+                            int width, int columns, const std::int8_t* tail_signs,
+                            int tail_start, bool broadcast, unsigned worker_routes) {
+    if constexpr (Mode != PackedA16Preparation::Serial) {
+        if (!threadIdx.x) pdl::trigger_dependents();
+    }
+    if constexpr (Mode == PackedA16Preparation::Dependent) pdl::wait_for_dependencies();
+    if constexpr (Batched) {
+        input += blockIdx.z * (broadcast ? 1 : columns) * width;
+        output += blockIdx.z * columns * width;
+    }
+    const int row = Compact ? worker_route(worker_routes, blockIdx.y) : int(blockIdx.y);
+    const auto input_offset = broadcast ? 0 : std::int64_t(row) * width;
+    const int start = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 512;
+    if (row >= columns || start >= width) return;
+    prepare_a16_tile(input + input_offset, row >= tail_start ? tail_signs : signs,
+                     output + std::int64_t(row) * width, width, start);
     // The dot also reads router outputs. Finish after the router publishes them.
     if constexpr (Mode == PackedA16Preparation::Independent) pdl::wait_for_dependencies();
 }
@@ -502,6 +526,7 @@ __device__ float round_bf16(float value) {
     return __bfloat162float(__float2bfloat16_rn(value));
 }
 
+#if SHIFTER_MATERIALIZE_PART == 0   // hyperconnections
 constexpr int kHcWidth = 2048, kHcStreams = 4, kHcRank = 256, kHcThreads = 256;
 
 __device__ float hc_weighted_value(float gate, __nv_bfloat16 normalized) {
@@ -653,8 +678,10 @@ static_assert((kHcRows + 7) / 8 <= kHcDownBlocks / kHcStreams);
 // The FP32 rotation workspace holds four partial vectors followed by a staged BF16 residual.
 static_assert(kHcRows * kHcStreams * sizeof(float) + kHcWidth * kHcStreams * sizeof(__nv_bfloat16)
               <= kHcWidth * kHcStreams * sizeof(float));
-// All warps participate. Input contains one signed, normalized BF16 stream.
-__device__ __forceinline__ void hc_rotate_signed_stream(const __nv_bfloat16* z, float* rotated) {
+// All warps participate. Input contains one signed, normalized BF16 stream. `emit(j, a, b)` takes the rotated values j and
+// j + 1 (j even); every thread has eight.
+template<class Emit>
+__device__ __forceinline__ void hc_rotate_signed_stream(const __nv_bfloat16* z, Emit&& emit) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int segment = warp / 2, tile = warp % 2;
     const int r = lane / 4, k = 2 * (lane % 4);
@@ -693,15 +720,22 @@ __device__ __forceinline__ void hc_rotate_signed_stream(const __nv_bfloat16* z, 
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int j = segment * 512 + half * 256 + (r + 8 * (i / 2)) * 16 + tile * 8 + k + i % 2;
-            const float v = half ? h[0][i] - h[1][i] : h[0][i] + h[1][i];
-            rotated[j ^ (((j >> 5) & 3) << 2)] = v * 0.04419417382415922f;
+        for (int i = 0; i < 4; i += 2) {
+            const auto value = [&](int c) { return (half ? h[0][c] - h[1][c] : h[0][c] + h[1][c]) * 0.04419417382415922f; };
+            emit(segment * 512 + half * 256 + (r + 4 * i) * 16 + tile * 8 + k, value(i), value(i + 1));
         }
     }
 }
+// Into shared memory, in an order without bank conflicts.
+__device__ __forceinline__ void hc_rotate_signed_stream(const __nv_bfloat16* z, float* rotated) {
+    hc_rotate_signed_stream(z, [&](int j, float a, float b) {
+        const int at = j ^ (((j >> 5) & 3) << 2);
+        rotated[at] = a;
+        rotated[at + 1] = b;
+    });
+}
 
-template <int RowsPerWarp = 1>
+template <int RowsPerWarp = 1, bool Early = false, PackedRowEncoding E = PackedRowEncoding::SQ8>
 __global__ void hc_stream_down(const PackedHcRead args) {
     using B = __nv_bfloat16;
     // Column offsets are applied to local pointers: reassigning the by-value kernel argument
@@ -721,10 +755,24 @@ __global__ void hc_stream_down(const PackedHcRead args) {
 #if SHIFTER_NATIVE_HAS_PROGRAMMATIC_DEPENDENT_LAUNCH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr bool early_weights = true;
 #else
-    constexpr bool early_weights = false;
+    constexpr bool early_weights = Early;
 #endif
+    // SQ9: a warp takes one half of two rows, cut into eight chunks of 128 columns (float_rows::diagonal_sums).
+    constexpr bool Sq9 = E == PackedRowEncoding::SQ9;
+    constexpr int Pair = 2, HalfWidth = kHcWidth / 2;
+    const int pair = first + warp % 4 * Pair, half_row = warp / 4, chunk = half_row * HalfWidth + lane / 4 * 128 + lane % 4 * 32;
+    float_rows::Codes<PackedRowEncoding::SQ9> codes_of[Sq9 ? Pair : 1];
     uint4 weights_of[RowsPerWarp][4];
     const auto load_weights = [&] {
+        if constexpr (Sq9) {
+            const auto sq9 = [](int columns) { return float_rows::bytes<PackedRowEncoding::SQ9>(columns); };
+            #pragma unroll
+            for (int w = 0; w < Pair; ++w) {
+                const int row = min(pair + w, end - 1);     // past the last row nothing reads the sum
+                const auto* bank = row < kHcRank ? args.down.codes : args.inject.codes;
+                codes_of[w].load(bank + (row < kHcRank ? row : row - kHcRank) * sq9(kHcWidth * kHcStreams) + sq9(base + chunk));
+            }
+        } else {
         #pragma unroll
         for (int w = 0; w < RowsPerWarp; ++w) {
             const int row = first + warp + w * 8;
@@ -739,6 +787,7 @@ __global__ void hc_stream_down(const PackedHcRead args) {
                         "=r"(weights_of[w][it].w) : "l"(at));
                 }
             }
+        }
         }
     };
     if constexpr (early_weights) load_weights();
@@ -792,6 +841,29 @@ __global__ void hc_stream_down(const PackedHcRead args) {
     hc_rotate_signed_stream(z, rotated);
     __syncthreads();
     if constexpr (!early_weights) load_weights();
+    if constexpr (Sq9) {
+        // The codes multiply the FP32 rotation as the sum of two BF16 values, about 16 bits.
+        float_rows::Values high, low;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int index = chunk + 2 * i;
+            const float2 v = *reinterpret_cast<const float2*>(rotated + (index ^ (((index >> 5) & 3) << 2)));
+            const auto h = __floats2bfloat162_rn(v.x, v.y);
+            const auto l = __floats2bfloat162_rn(v.x - __bfloat162float(h.x), v.y - __bfloat162float(h.y));
+            high.w[i] = *reinterpret_cast<const unsigned*>(&h);
+            low.w[i] = *reinterpret_cast<const unsigned*>(&l);
+        }
+        float acc[4]{};
+        float_rows::multiply(acc, codes_of[0], codes_of[1], high);
+        float_rows::multiply(acc, codes_of[0], codes_of[1], low);
+        const float2 dot = float_rows::diagonal_sums(acc);
+        // The rotation is no longer read; its first values hold the sums of the half rows.
+        __syncthreads();
+        if (lane < Pair) rotated[warp * Pair + lane] = lane ? dot.y : dot.x;
+        __syncthreads();
+        if (tid < 8 && first + tid < end) rotated_out[stream * kHcRows + first + tid] = rotated[tid] + rotated[8 + tid];
+        return;
+    }
     #pragma unroll
     for (int w = 0; w < RowsPerWarp; ++w) {
     const int row = first + warp + w * 8;
@@ -837,6 +909,26 @@ static void bound_hc_read_ahead(ProjectionReadAhead& read_ahead) {
     }
 }
 
+// One thread of up-mix block `tile` asks for its chunk of the weights that the next projections read.
+__device__ __forceinline__ void hc_read_ahead(const ProjectionReadAhead& ahead, unsigned tile) {
+#if __CUDA_ARCH__ >= 900
+    if (!ahead.codes[0]) return;
+    constexpr unsigned chunk = kHcReadAheadChunk;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const auto tiles = ahead.bytes[i] / chunk;
+        if (tile < tiles) {
+            const auto* ptr = ahead.codes[i] + std::size_t(tile) * chunk;
+            if (!(reinterpret_cast<std::uintptr_t>(ptr) & 15u))
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ptr), "r"(chunk));
+            return;
+        }
+        tile -= tiles;
+    }
+#endif
+}
+
+template<PackedRowEncoding E = PackedRowEncoding::SQ8>
 __global__ __launch_bounds__(256) void hc_up_mix_mma(const PackedHcRead args) {
     // Column offsets go into local pointers; reassigning the by-value argument spills it to local memory.
     const int column = blockIdx.y;
@@ -853,7 +945,16 @@ __global__ __launch_bounds__(256) void hc_up_mix_mma(const PackedHcRead args) {
     const int row = load_row / Features * kHcWidth + feature + load_row % Features;
     __shared__ __align__(16) __nv_bfloat16 staged[8][16][Slice + 8];
     __shared__ float partial[4][32];
-    // Convert the independent SQ8 weights before the down projection completes.
+    // Convert the independent weights before the down projection completes.
+    if constexpr (E == PackedRowEncoding::SQ9) {
+        const int k = (lane % 2) * 32;
+        float_rows::Codes<E> codes;
+        codes.load(weights.codes + row * float_rows::bytes<E>(kHcRank) + float_rows::bytes<E>(part * Slice + k));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            reinterpret_cast<uint4*>(&staged[warp][lane / 2][k])[i] =
+                make_uint4(codes.pair(8 * i), codes.pair(8 * i + 2), codes.pair(8 * i + 4), codes.pair(8 * i + 6));
+    } else
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int k = half * 32 + (lane % 2) * 16;
@@ -867,23 +968,7 @@ __global__ __launch_bounds__(256) void hc_up_mix_mma(const PackedHcRead args) {
             reinterpret_cast<__nv_bfloat162*>(&staged[warp][lane / 2][k])[pair] = bf;
         }
     }
-#if __CUDA_ARCH__ >= 900
-    if (!tid && args.read_ahead.codes[0]) {
-        constexpr unsigned chunk = kHcReadAheadChunk;
-        unsigned tile = blockIdx.x;
-        #pragma unroll
-        for (int i = 0; i < 3; ++i) {
-            const auto tiles = args.read_ahead.bytes[i] / chunk;
-            if (tile < tiles) {
-                const auto* ptr = args.read_ahead.codes[i] + std::size_t(tile) * chunk;
-                if (!(reinterpret_cast<std::uintptr_t>(ptr) & 15u))
-                    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ptr), "r"(chunk));
-                break;
-            }
-            tile -= tiles;
-        }
-    }
-#endif
+    if (!tid) hc_read_ahead(args.read_ahead, blockIdx.x);
     __syncwarp();
     pdl::wait_for_dependencies();
     __shared__ __align__(4) __nv_bfloat16 low_rank[kHcRank];
@@ -1017,6 +1102,9 @@ __global__ __launch_bounds__(256) void hc_up_mix_mma_cols(const PackedHcRead arg
 // ---------------------------------------------------------------------------------------------
 // One block per (stream, column): pending-injection update, RMS norm and signed H512 rotation.
 // The rotated vector is exported as BF16 hi/lo halves in natural order for the MMA down kernel.
+// SQ9 rows take BF16 halves of the rotated vector in place of INT8 slices. BF16 rows are not rotated: they take the
+// normalized vector itself.
+template<PackedRowEncoding E = PackedRowEncoding::SQ8>
 __global__ void hc_norm_rotate_cols(const PackedHcRead args) {
     using B = __nv_bfloat16;
     const int column = blockIdx.y, stream = blockIdx.x;
@@ -1025,28 +1113,36 @@ __global__ void hc_norm_rotate_cols(const PackedHcRead args) {
     if (!tid) pdl::trigger_dependents();
     __shared__ __align__(16) B z[kHcWidth];
     __shared__ __align__(16) float rotated[kHcWidth];
-    __shared__ float sums[8], inv;
+    __shared__ float sums[8];
     const int base = stream * kHcWidth;
     // Weights first: they do not depend on the producer of the residual stream.
-    const uint2 signs = reinterpret_cast<const uint2*>(args.down.signs + base)[tid];
+    uint2 signs{};
+    if constexpr (E != PackedRowEncoding::BF16) signs = reinterpret_cast<const uint2*>(args.down.signs + base)[tid];
     struct alignas(16) Pack { B v[8]; };
     const int offset = tid * 8, index = base + offset;
     const float4 gain0 = *reinterpret_cast<const float4*>(args.norm + index);
     const float4 gain1 = *reinterpret_cast<const float4*>(args.norm + index + 4);
     pdl::wait_for_dependencies();
     auto* residual = static_cast<B*>(args.residual) + column * hidden;
-    Pack values = reinterpret_cast<const Pack*>(residual + base)[tid], normalized_block{};
+    // One round trip: residual, previous output and gate are requested together, without a branch between them (the residual
+    // stands in for a missing previous output), and unpacked only after the last request.
+    const auto* previous = args.previous ? static_cast<const B*>(args.previous) + column * kHcWidth : residual + base;
+    const auto* gates = args.previous ? static_cast<const B*>(args.previous_gates) + column * kHcStreams + stream : residual + base;
+    const uint4 residual_words = reinterpret_cast<const uint4*>(residual + base)[tid];
+    const uint4 previous_words = reinterpret_cast<const uint4*>(previous)[tid];
+    const B previous_gate = *gates;
+    Pack values, normalized_block{};
+    reinterpret_cast<uint4&>(values) = residual_words;
     const float norms[] = {gain0.x,gain0.y,gain0.z,gain0.w,gain1.x,gain1.y,gain1.z,gain1.w};
     float sum = 0.f;
     if (args.previous) {
-        const auto block = reinterpret_cast<const Pack*>(
-            static_cast<const B*>(args.previous) + column * kHcWidth)[tid];
-        const float gate = round_bf16(
-            float(static_cast<const B*>(args.previous_gates)[column * kHcStreams + stream]) / kHcStreams);
+        Pack added;
+        reinterpret_cast<uint4&>(added) = previous_words;
+        const float gate = round_bf16(float(previous_gate) / kHcStreams);
         const float factor = 2.f * round_bf16(1.f / (1.f + expf(-gate)));
         #pragma unroll
         for (int i = 0; i < 8; ++i)
-            values.v[i] = __float2bfloat16_rn(float(values.v[i]) + round_bf16(factor * float(block.v[i])));
+            values.v[i] = __float2bfloat16_rn(float(values.v[i]) + round_bf16(factor * float(added.v[i])));
         // This block is the only reader of its stream slice: update the residual in place.
         *reinterpret_cast<Pack*>(residual + index) = values;
     }
@@ -1055,12 +1151,16 @@ __global__ void hc_norm_rotate_cols(const PackedHcRead args) {
         float a = float(values.v[i]), b = float(values.v[i+1]);
         sum += a*a + b*b;
     }
-    sum = common::block_reduce_sum<256>(sum, sums);
-    if (!tid) inv = rsqrtf(sum / kHcWidth + args.epsilon);
+    sum = common::warp_reduce_sum(sum);
+    if (!(tid & 31)) sums[tid >> 5] = sum;
     __syncthreads();
+    // Every warp repeats the last fold, as in Basalt's combine_stream_encode (hc_fp8_mix_encoded.cuh, MIT): nobody waits for the result.
+    sum = __shfl_sync(0xffffffffu, common::warp_reduce_sum<8>(sums[tid & 7]), 0);
+    const float inv = rsqrtf(sum / kHcWidth + args.epsilon);
     #pragma unroll
     for (int i = 0; i < 8; ++i) normalized_block.v[i] = __float2bfloat16_rn(float(values.v[i]) * inv * (1.f + norms[i]));
     *reinterpret_cast<Pack*>(static_cast<B*>(args.normalized) + column * hidden + index) = normalized_block;
+    if constexpr (E == PackedRowEncoding::BF16) return;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const unsigned bits = i < 4 ? signs.x : signs.y;
@@ -1069,6 +1169,17 @@ __global__ void hc_norm_rotate_cols(const PackedHcRead args) {
     }
     *reinterpret_cast<Pack*>(z + offset) = normalized_block;
     __syncthreads();
+    if constexpr (E == PackedRowEncoding::SQ9) {
+        // The thread that has a value writes its two BF16 halves: no second pass through shared memory.
+        auto* halves = reinterpret_cast<B*>(args.rotation) + std::size_t(column) * 2 * hidden + base;
+        hc_rotate_signed_stream(z, [&](int j, float a, float b) {
+            const auto high = __floats2bfloat162_rn(a, b);
+            const auto low = __floats2bfloat162_rn(a - __bfloat162float(high.x), b - __bfloat162float(high.y));
+            *reinterpret_cast<__nv_bfloat162*>(halves + j) = high;
+            *reinterpret_cast<__nv_bfloat162*>(halves + hidden + j) = low;
+        });
+        return;
+    }
     hc_rotate_signed_stream(z, rotated);
     __syncthreads();
     // Natural K order. Two INT8 slices with one scale per stream vector reproduce the FP32 value to
@@ -1226,8 +1337,8 @@ __global__ void hc_finish_down(const PackedHcRead args) {
     const int column = blockIdx.x, tid = threadIdx.x;
     constexpr int hidden = kHcWidth * kHcStreams;
     if (!tid) pdl::trigger_dependents();
-    const float scale = float(static_cast<const __nv_bfloat16*>(args.down.scales)[tid]);
-    const float inject_scale = tid < kHcStreams ? float(static_cast<const __nv_bfloat16*>(args.inject.scales)[tid]) : 0.f;
+    const float scale = float_rows::scale(args.down.scales, tid);
+    const float inject_scale = tid < kHcStreams ? float_rows::scale(args.inject.scales, tid) : 0.f;
     pdl::wait_for_dependencies();
     const float* partial = args.rotated + column * hidden;
     const auto reduce = [&](int r) {
@@ -1250,9 +1361,10 @@ __global__ void hc_finish_down(const PackedHcRead args) {
 }
 
 // Eight output features across four streams for 8 * NT columns. Each warp contracts 16 rows over a
-// quarter of K; the low-rank activations of up to 8 columns form the MMA N dimension per tile. The SQ8
-// codes stay INT8 in shared memory (exact in BF16) and are converted when the fragments are loaded.
-template<int NT>
+// quarter of K; the low-rank activations of up to 8 columns form the MMA N dimension per tile. SQ8
+// codes stay INT8 in shared memory (exact in BF16) and are converted when the fragments are loaded, or,
+// with RegisterCodes, each thread holds the codes of its own fragments in registers as BF16 before the wait.
+template<int NT, PackedRowEncoding E = PackedRowEncoding::SQ8, bool RegisterCodes = false>
 __global__ __launch_bounds__(256) void hc_up_mix_cols(const PackedHcRead args, int columns) {
     constexpr int Features = 8, Slice = kHcRank / 4, Cols = 8 * NT, hidden = kHcWidth * kHcStreams;
     const auto weights = args.up;
@@ -1264,22 +1376,51 @@ __global__ __launch_bounds__(256) void hc_up_mix_cols(const PackedHcRead args, i
     const int c0 = blockIdx.y * Cols;
     const int load_row = tile * 16 + lane / 2;
     const int row = load_row / Features * kHcWidth + feature + load_row % Features;
-    constexpr int StagedStride = Slice + 16;   // 80 bytes: conflict-free fragment reads
-    __shared__ __align__(16) std::int8_t staged[8][16][StagedStride];
+    static_assert(!RegisterCodes || E == PackedRowEncoding::SQ8);
+    constexpr bool Float = float_encoding(E);
+    using Staged = std::conditional_t<Float, __nv_bfloat16, std::int8_t>;
+    constexpr int StagedStride = Slice + (Float ? 8 : 16);   // 144 or 80 bytes: conflict-free fragment reads
+    __shared__ __align__(16) Staged staged[RegisterCodes ? 1 : 8][RegisterCodes ? 1 : 16][StagedStride];
     // Low-rank activations [Cols][kHcRank + 8]; afterwards the same storage holds the partial dots.
     constexpr int LatentBytes = Cols * (kHcRank + 8) * 2, DotBytes = 4 * 32 * (Cols + 1) * 4;
     __shared__ __align__(16) unsigned char shared_latent[LatentBytes > DotBytes ? LatentBytes : DotBytes];
     auto* latent = reinterpret_cast<__nv_bfloat16*>(shared_latent);
     const auto latent_at = [&](int c, int k) -> __nv_bfloat16& { return latent[c * (kHcRank + 8) + k]; };
+    unsigned fragment[Slice / 16][4];   // RegisterCodes: the thread's A fragment of each 16-code step of K
+    if constexpr (RegisterCodes) {
+        const int g = lane / 4, t = lane % 4;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int at_row = tile * 16 + g + 8 * h;
+            const auto* from = weights.codes + (at_row / Features * kHcWidth + feature + at_row % Features) * std::int64_t(kHcRank)
+                             + part * Slice;
+            #pragma unroll
+            for (int k = 0; k < Slice / 16; ++k) {
+                const uint4 v = reinterpret_cast<const uint4*>(from)[k];
+                const unsigned four = __byte_perm(t < 2 ? v.x : v.y, t < 2 ? v.z : v.w, t & 1 ? 0x7632 : 0x5410);
+                float_rows::s8x4_to_bf16(four, fragment[k][h], fragment[k][2 + h]);
+            }
+        }
+    } else if constexpr (Float) {
+        // A lane decodes 32 codes: half of the row's slice.
+        const int k = (lane % 2) * 32;
+        float_rows::Codes<E> codes;
+        codes.load(weights.codes + row * float_rows::bytes<E>(kHcRank) + float_rows::bytes<E>(part * Slice + k));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            reinterpret_cast<uint4*>(&staged[warp][lane / 2][k])[i] =
+                make_uint4(codes.pair(8 * i), codes.pair(8 * i + 2), codes.pair(8 * i + 4), codes.pair(8 * i + 6));
+    } else
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const int k = half * 32 + (lane % 2) * 16;
         *reinterpret_cast<uint4*>(&staged[warp][lane / 2][k]) =
             *reinterpret_cast<const uint4*>(weights.codes + row * kHcRank + part * Slice + k);
     }
+    if (!tid && !blockIdx.y) hc_read_ahead(args.read_ahead, blockIdx.x);
     // Per-lane output scale (the epilogue maps lane -> stream/feature), independent of the producers.
     const int out_index = lane / Features * kHcWidth + feature + lane % Features;
-    const float out_scale = __bfloat162float(static_cast<const __nv_bfloat16*>(weights.scales)[out_index]);
+    const float out_scale = float_rows::scale(weights.scales, out_index);
     if (!tid) pdl::trigger_dependents();
     pdl::wait_for_dependencies();
     #pragma unroll
@@ -1300,9 +1441,15 @@ __global__ __launch_bounds__(256) void hc_up_mix_cols(const PackedHcRead args, i
     for (int k = 0; k < Slice; k += 16) {
         const auto load = [](const __nv_bfloat16* v) { return *reinterpret_cast<const unsigned*>(v); };
         const auto code2 = [&](int rr, int kk) {
-            return s8x2_to_bf16x2(*reinterpret_cast<const unsigned short*>(&staged[warp][rr][kk]), 0);
+            if constexpr (Float) return *reinterpret_cast<const unsigned*>(&staged[warp][rr][kk]);
+            else return s8x2_to_bf16x2(*reinterpret_cast<const unsigned short*>(&staged[warp][rr][kk]), 0);
         };
-        const unsigned a0 = code2(r, k + j), a1 = code2(r + 8, k + j), a2 = code2(r, k + j + 8), a3 = code2(r + 8, k + j + 8);
+        unsigned a0, a1, a2, a3;
+        if constexpr (RegisterCodes) {
+            a0 = fragment[k / 16][0]; a1 = fragment[k / 16][1]; a2 = fragment[k / 16][2]; a3 = fragment[k / 16][3];
+        } else {
+            a0 = code2(r, k + j); a1 = code2(r + 8, k + j); a2 = code2(r, k + j + 8); a3 = code2(r + 8, k + j + 8);
+        }
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const auto* b = &latent_at(t * 8 + r, part * Slice + k + j);
@@ -1344,13 +1491,58 @@ constexpr int kHcNarrowSplitColumns = 32, kHcNarrowSplit = 4, kHcWideSplit = 2;
 #include "shifter/kernels/cuda/linear/pquant/hc_small.cuh"
 #endif
 
+#include "shifter/kernels/cuda/linear/pquant/hc_float.cuh"
+#include "shifter/kernels/cuda/linear/pquant/hc_down_direct.cuh"
+#include "shifter/kernels/cuda/linear/pquant/hc_persistent.cuh"
+
+template<PackedRowEncoding E>
+static cudaError_t hc_float_chain(PackedHcRead args, cudaStream_t stream, int columns) {
+    // SQ8 rows take the activations of the SQ9 ones: the rotation as two BF16 values. Their down projection takes three
+    // 16-row tiles a block and SQ9 rows' takes two, which leaves less of it on the chain's critical path; SQ8 rows' up
+    // projection holds its codes in registers.
+    constexpr bool Sq8 = E == PackedRowEncoding::SQ8;
+    constexpr auto Norm = Sq8 ? PackedRowEncoding::SQ9 : E;
+    constexpr int Tiles = Sq8 ? 3 : E == PackedRowEncoding::SQ9 ? 2 : 1, Blocks = kHcStreams * ((kHcFloatRowBlocks + Tiles - 1) / Tiles) * kHcFloatSplit;
+    auto status = pdl::launch_dependent({dim3(kHcStreams, columns), 256, 0, stream}, hc_norm_rotate_cols<Norm>, args);
+    if (status != cudaSuccess) return status;
+    const auto down = [&](auto kernel, int tile) {
+        return pdl::launch_dependent({dim3(Blocks, (columns + tile - 1) / tile), 256, 0, stream}, kernel, args, columns);
+    };
+    status = columns <= 8 ? down(hc_down_float<1, E, Tiles>, 8) : columns <= 16 ? down(hc_down_float<2, E, Tiles>, 16)
+                                                                             : down(hc_down_float<4, E, Tiles>, 32);
+    if (status != cudaSuccess) return status;
+    status = pdl::launch_dependent({dim3(columns), 256, 0, stream}, hc_finish_down<kHcFloatSplit>, args);
+    if (status != cudaSuccess) return status;
+    if constexpr (Sq8)
+        return pdl::launch_dependent({dim3(kHcWidth / kHcUpFeatures, (columns + 7) / 8), 256, 0, stream}, hc_up_rows, args, columns);
+    const auto up = [&](auto kernel, int tile) {
+        return pdl::launch_dependent({dim3(kHcWidth / 8, (columns + tile - 1) / tile), 256, 0, stream}, kernel, args, columns);
+    };
+    if (columns <= 8) return up(hc_up_mix_cols<1, E, Sq8>, 8);
+    if (columns <= 16) return up(hc_up_mix_cols<2, E, Sq8>, 16);
+    return up(hc_up_mix_cols<4, E, Sq8>, 32);
+}
+
+// Up to so many columns the INT8 down projection reduces its own partial sums: one launch less for the same bits. With more columns
+// each block reads too much of the activations again; the TMA chain is ahead from two columns on.
+constexpr int kHcDirectColumns = SHIFTER_NATIVE_HAS_TMA ? 1 : 4;
+
 static cudaError_t hc_columns_chain(PackedHcRead args, cudaStream_t stream, int columns) {
 #if SHIFTER_NATIVE_HAS_TMA
+    if (columns <= kHcDirectColumns) {
+        auto status = pdl::launch_dependent({dim3(kHcStreams, columns), 256, 0, stream}, hc_small::norm_rotate_encode, args, columns);
+        if (status == cudaSuccess) status = hc_direct::launch<hc_direct::SegmentScales>(args, columns, stream);
+        return status == cudaSuccess ? hc_small::launch_up<16, true>(args, columns, stream) : status;
+    }
     // The INT8 small-window chain uses TMA for its down projection.
     return hc_small::chain(args, columns, stream);
 #else
-    auto status = pdl::launch_dependent({dim3(kHcStreams, columns), 256, 0, stream}, hc_norm_rotate_cols, args);
+    auto status = pdl::launch_dependent({dim3(kHcStreams, columns), 256, 0, stream}, hc_norm_rotate_cols<>, args);
     if (status != cudaSuccess) return status;
+    if (columns <= kHcDirectColumns) {
+        status = hc_direct::launch<hc_direct::TwoSlices>(args, columns, stream);
+        return status == cudaSuccess ? pdl::launch_dependent({dim3(kHcWidth / 8), 256, 0, stream}, hc_up_mix_cols<1>, args, columns) : status;
+    }
     constexpr int tile = 16;   // two 8-column MMA tiles per block
     const bool narrow = columns <= kHcNarrowSplitColumns;
     const int split = narrow ? kHcNarrowSplit : kHcWideSplit;
@@ -1386,6 +1578,8 @@ __global__ __launch_bounds__(256) void router_logits_kernel(const __nv_bfloat16*
     const int row0 = blockIdx.x * 16, c0 = blockIdx.y * Cols;
     const int k0 = warp * 256 + kq * 4;
     const int row_a = row0 + r, row_b = row0 + r + 8;
+    if (!tid) pdl::trigger_dependents();
+    pdl::wait_for_dependencies();
     const __nv_bfloat16* a_lo = row_a < rows ? weights + std::size_t(row_a) * K + k0 : nullptr;
     const __nv_bfloat16* a_hi = row_b < rows ? weights + std::size_t(row_b) * K + k0 : nullptr;
     const __nv_bfloat16* b[NT];
@@ -1677,6 +1871,8 @@ __global__ void hc_normalize_rotate_a16(PackedHcRead args) {
     hc_normalize_rotate<Dependent && !Batched>(args);
 }
 
+#endif  // hyperconnections
+
 template<bool Dependent>
 __device__ void start_moe_projection() {
     if constexpr (Dependent) {
@@ -1735,10 +1931,11 @@ __device__ __forceinline__ float2 moe_gate_up_dot(
     return make_float2(gate, up);
 }
 
-template<PackedRowEncoding Routed, bool Dependent, bool Batched, PackedRowEncoding Shared>
+template<PackedRowEncoding Routed, bool Dependent, bool Batched, PackedRowEncoding Shared, bool FuseRotation = false>
 __global__ void moe_gate_up_a16(PackedMoeDecodeWeights weights, const float* input,
                                 const int* experts, int width, int intermediate,
-                                __nv_bfloat16* activated) {
+                                __nv_bfloat16* activated, const unsigned* cpu_route_mask, unsigned worker_routes,
+                                float* down_input, unsigned* gate_done) {
     // The down projection may fetch expert weights as soon as routing is published.
     if constexpr (Dependent) {
         pdl::wait_for_dependencies();
@@ -1748,9 +1945,15 @@ __global__ void moe_gate_up_a16(PackedMoeDecodeWeights weights, const float* inp
         input += blockIdx.x * 2 * width;
         experts += blockIdx.x * 8;
         activated += blockIdx.x * 9 * intermediate;
+        if (cpu_route_mask) cpu_route_mask += blockIdx.x;
     }
-    const int path = blockIdx.y;
+    const int path = worker_routes ? worker_route(worker_routes, blockIdx.y) : int(blockIdx.y);
     const int row = (Batched ? blockIdx.z : blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    const unsigned cpu_routes = cpu_route_mask ? *cpu_route_mask : 0;
+    if (cpu_routes & (1u << path)) {
+        if (threadIdx.x % 32 == 0) activated[path * intermediate + row] = __float2bfloat16_rn(0.f);
+        return;
+    }
     float2 products;
     if (path < 8) {
         auto bank = weights.routed_gate_up;
@@ -1766,6 +1969,21 @@ __global__ void moe_gate_up_a16(PackedMoeDecodeWeights weights, const float* inp
         const float sigmoid = 1.f / (1.f + expf(-a));
         const float silu = round_bf16(a * sigmoid);
         activated[path * intermediate + row] = __float2bfloat16_rn(silu * round_bf16(products.y));
+    }
+    if constexpr (FuseRotation) {
+        // Publish each block's rows before the final producer rotates this expert.
+        __shared__ bool last;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> completed(gate_done[path]);
+            last = completed.fetch_add(1, cuda::memory_order_acq_rel) == gridDim.x - 1;
+        }
+        __syncthreads();
+        if (last && threadIdx.x < 32) {
+            const auto* signs = path < 8 ? weights.routed_down.signs : weights.shared_down.signs;
+            prepare_a16_tile(activated + path * intermediate, signs, down_input + path * intermediate,
+                             intermediate, 0);
+        }
     }
 }
 
@@ -1821,7 +2039,8 @@ __device__ __forceinline__ void moe_down_rows(PackedRows bank, const float* acti
 template<bool Dependent, int Rows, bool Batched, PackedRowEncoding Shared, PackedRowEncoding Down>
 __global__ void moe_down_a16(PackedMoeDecodeWeights weights, const float* input,
                              const int* experts, const float* coefficients, const float* shared_coefficient,
-                             int width, int intermediate, __nv_bfloat16* output) {
+                             int width, int intermediate, __nv_bfloat16* output,
+                             const unsigned* cpu_route_mask, float* gpu_routes) {
     constexpr bool Preload = Dependent;   // as for one token: fetch expert rows before the activations are ready
     if constexpr (Preload) {
         if (!threadIdx.x) pdl::trigger_dependents();
@@ -1832,18 +2051,31 @@ __global__ void moe_down_a16(PackedMoeDecodeWeights weights, const float* input,
         coefficients += blockIdx.x * 8;
         shared_coefficient += blockIdx.x;
         output += blockIdx.x * width;
+        if (cpu_route_mask) {
+            cpu_route_mask += blockIdx.x;
+            gpu_routes += blockIdx.x * 9 * width;
+        }
     }
     const int path = threadIdx.x / 32;
     const int row = (Batched ? blockIdx.z : blockIdx.x) * Rows;
     const auto* activation = input + path * intermediate;
     const float coefficient = round_bf16(path < 8 ? coefficients[path] : *shared_coefficient);
     float values[Rows];
+    const unsigned cpu_routes = cpu_route_mask ? *cpu_route_mask : 0;
+    if (cpu_routes & (1u << path)) return;
     if (path < 8) {
         auto bank = weights.routed_down;
         const std::int64_t first = std::int64_t(resolve_packed_expert(bank, experts[path])) * width + row;
         moe_down_rows<Down, Rows, Preload>(bank, activation, first, values);
     } else {
         moe_down_rows<Shared, Rows, Preload>(weights.shared_down, activation, row, values);
+    }
+
+    if (Batched ? cpu_route_mask != nullptr : cpu_routes != 0) {
+        if (threadIdx.x % 32 == 0)
+            for (int i = 0; i < Rows; ++i)
+                gpu_routes[path * width + row + i] = round_bf16(round_bf16(values[i]) * coefficient);
+        return;
     }
 
     __shared__ float partial[9][Rows];
@@ -1859,6 +2091,85 @@ __global__ void moe_down_a16(PackedMoeDecodeWeights weights, const float* input,
         for (int i = 0; i < 8; ++i) sum = round_bf16(sum + partial[i][threadIdx.x]);
         output[row + threadIdx.x] = __float2bfloat16_rn(sum + partial[8][threadIdx.x]);
     }
+}
+
+// A resident helper usually owns only a few routes. Give those routes all
+// the warps in each block instead of launching a warp for every skipped path.
+template<bool FusedPreparation>
+__global__ void moe_worker_down_a16(PackedMoeDecodeWeights weights, const void* input,
+                                   const int* experts, unsigned owned, float* routes) {
+    constexpr int width = 2048, intermediate = 512, rows = 4;
+    const int path = worker_route(owned, blockIdx.y);
+    const int row = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * rows;
+    const float* activation;
+    if constexpr (FusedPreparation) {
+        __shared__ __align__(16) float prepared[intermediate];
+        const auto* signs = path < 8 ? weights.routed_down.signs : weights.shared_down.signs;
+        if (threadIdx.x < 32)
+            prepare_a16_tile(static_cast<const __nv_bfloat16*>(input) + path * intermediate,
+                             signs, prepared, intermediate, 0);
+        __syncthreads();
+        activation = prepared;
+    } else {
+        activation = static_cast<const float*>(input) + path * intermediate;
+    }
+    float values[rows];
+    if (path < 8) {
+        auto bank = weights.routed_down;
+        const auto first = std::int64_t(resolve_packed_expert(bank, experts[path])) * width + row;
+        moe_down_rows<PackedRowEncoding::SQ4, rows, false>(bank, activation, first, values);
+    } else {
+        moe_down_rows<PackedRowEncoding::SQ8, rows, false>(weights.shared_down, activation, row, values);
+    }
+    if (threadIdx.x % 32 == 0) {
+        // Registered host rows and device scratch are both 16-byte aligned.
+        // Write the warp's four contiguous results in one PCIe store.
+        auto* destination = reinterpret_cast<float4*>(routes + path * width + row);
+        *destination = make_float4(round_bf16(values[0]), round_bf16(values[1]),
+                                   round_bf16(values[2]), round_bf16(values[3]));
+    }
+}
+
+__global__ void moe_join_cpu_routes(const float* gpu_routes, const float* cpu_output, const unsigned* cpu_mask,
+                                    const float* coefficients, int width, __nv_bfloat16* output, bool window,
+                                    bool worker_sum, const unsigned* ready, const unsigned* done) {
+    const unsigned cpu_routes = cpu_mask[blockIdx.y];
+    if (!cpu_routes && !window) return;
+    if (ready && cpu_routes) {
+        // All rows in the block share one completed mailbox generation.
+        if (threadIdx.x == 0) {
+            const unsigned generation = *reinterpret_cast<const volatile unsigned*>(ready);
+            const auto began = clock64();
+            while (*reinterpret_cast<const volatile unsigned*>(done) != generation) {
+                if (clock64() - began > 5000000000ull) { asm volatile("trap;"); return; }
+                __nanosleep(128);
+            }
+            __threadfence_system();
+        }
+        __syncthreads();
+    }
+    gpu_routes += blockIdx.y * 9 * width;
+    cpu_output += blockIdx.y * (worker_sum ? 1 : 8) * width;
+    coefficients += blockIdx.y * 8;
+    output += blockIdx.y * width;
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= width) return;
+    const int worker_paths = worker_sum ? __popc(cpu_routes) : 0;
+    float sum = 0.f;
+    #pragma unroll
+    for (int path = 0; path < 8; ++path) {
+        const int index = path * width + row;
+        float partial;
+        if (cpu_routes & (1u << path)) {
+            partial = worker_sum ? (worker_paths == 1 ? cpu_output[row] : 0.f)
+                                 : round_bf16(round_bf16(cpu_output[index]) * round_bf16(coefficients[path]));
+        } else {
+            partial = gpu_routes[index];
+        }
+        sum = round_bf16(sum + partial);
+    }
+    if (worker_paths > 1) sum = round_bf16(sum + cpu_output[row]);
+    output[row] = __float2bfloat16_rn(sum + gpu_routes[8 * width + row]);
 }
 
 template<PackedRowEncoding Encoding, bool AlignedSq6 = false, bool Dependent = false>
@@ -2080,9 +2391,15 @@ __global__ void channel_metadata(const __nv_bfloat16* row_scales, const std::int
 
 } // namespace
 
+#if SHIFTER_MATERIALIZE_PART == 0
 static cudaError_t materialize(PackedRows rows, PackedRowEncoding encoding, int width,
                                     int first, int count, void* output, cudaStream_t stream,
                                const int* experts, int rows_per_expert) {
+    if (encoding == PackedRowEncoding::BF16) {
+        if (width <= 0 || first < 0 || count <= 0 || !rows.codes || !output || experts) return cudaErrorInvalidValue;
+        const auto row_bytes = std::size_t(width) * sizeof(__nv_bfloat16);
+        return cudaMemcpyAsync(output, rows.codes + first * row_bytes, count * row_bytes, cudaMemcpyDeviceToDevice, stream);
+    }
     if (width <= 0 || first < 0 || count <= 0 || !rows.codes || !rows.scales || !output ||
         (rows.signs && width % 512)) return cudaErrorInvalidValue;
     switch (encoding) {
@@ -2096,6 +2413,10 @@ static cudaError_t materialize(PackedRows rows, PackedRowEncoding encoding, int 
         break;
     case PackedRowEncoding::SQ8:
         launch<PackedRowEncoding::SQ8>(rows, width, first, count, output, stream, experts, rows_per_expert);
+        break;
+    case PackedRowEncoding::SQ9:
+        if (width % 32) return cudaErrorInvalidValue;
+        launch<PackedRowEncoding::SQ9>(rows, width, first, count, output, stream, experts, rows_per_expert);
         break;
     case PackedRowEncoding::SIQ425:
         if (width % 32 || !rows.first_book || !rows.second_book) return cudaErrorInvalidValue;
@@ -2217,11 +2538,11 @@ cudaError_t prepare_packed_a16(const void* input, const std::int8_t* signs, floa
     const auto* values = static_cast<const __nv_bfloat16*>(input);
     if (preparation == PackedA16Preparation::Independent)
         return pdl::launch_dependent({grid, 128, 0, stream}, prepare_a16<PackedA16Preparation::Independent>,
-                                     values, signs, output, width, columns, nullptr, columns, false);
+                                     values, signs, output, width, columns, nullptr, columns, false, 0u);
     if (preparation == PackedA16Preparation::Dependent)
         return pdl::launch_dependent({grid, 128, 0, stream}, prepare_a16<PackedA16Preparation::Dependent>,
-                                     values, signs, output, width, columns, nullptr, columns, false);
-    prepare_a16<PackedA16Preparation::Serial><<<grid, 128, 0, stream>>>(values, signs, output, width, columns, nullptr, columns, false);
+                                     values, signs, output, width, columns, nullptr, columns, false, 0u);
+    prepare_a16<PackedA16Preparation::Serial><<<grid, 128, 0, stream>>>(values, signs, output, width, columns, nullptr, columns, false, 0u);
     return cudaGetLastError();
 }
 
@@ -2322,9 +2643,10 @@ struct HeadSchedule : HeadBase {
     static constexpr int kPackedStride = kBlockK * 6 / 8 + ((kBlockK / 16 + 15) / 16) * 16;
     static constexpr int kSharedBytes = HeadBase::kSharedBytes + kStages * kBlockRows * kPackedStride;
 };
-// Several sequences: one CTA covers every column's two parts, so each head row is read once.
+// Wider windows: one CTA covers every column's two parts, so each head row is read once. Eight warps split K at
+// every width: a column sums in the same order however many share the launch.
 template<int Tokens>
-using WideHeadBase = detail::A16SlicedKMmaSchedule<(Tokens <= 16 ? 8 : 4), Tokens, 1, Cache::ca, Cache::cg,
+using WideHeadBase = detail::A16SlicedKMmaSchedule<8, Tokens, 1, Cache::ca, Cache::cg,
     detail::SlicedActivationStage::ActiveOnly, 1>;
 template<int Bits, int Tokens>
 struct WideHeadSchedule : WideHeadBase<Tokens> {
@@ -2341,11 +2663,13 @@ __global__ void round_head_input(const float* input, __nv_bfloat16* rounded, int
     const std::int64_t at = std::int64_t(blockIdx.y) * width + k;
     rounded[at] = __float2bfloat16_rn(input[at]);
 }
+// Eight warps split K at every width: a column sums in the same order however many share the launch.
+template<int Tokens>
+using RoundedHeadBase = detail::A16SlicedKMmaSchedule<8, Tokens, (Tokens <= 8 ? 2 : 1),
+    Cache::ca, Cache::cg, detail::SlicedActivationStage::ActiveOnly, (Tokens <= 8 ? 2 : 1)>;
 template<int Bits, int Tokens>
-struct RoundedHeadSchedule : detail::A16SlicedKMmaSchedule<(Tokens <= 16 ? 8 : 4), Tokens, (Tokens <= 8 ? 2 : 1),
-        Cache::ca, Cache::cg, detail::SlicedActivationStage::ActiveOnly, (Tokens <= 8 ? 2 : 1)> {
-    using Base = detail::A16SlicedKMmaSchedule<(Tokens <= 16 ? 8 : 4), Tokens, (Tokens <= 8 ? 2 : 1),
-        Cache::ca, Cache::cg, detail::SlicedActivationStage::ActiveOnly, (Tokens <= 8 ? 2 : 1)>;
+struct RoundedHeadSchedule : RoundedHeadBase<Tokens> {
+    using Base = RoundedHeadBase<Tokens>;
     static constexpr int kPackedStride = Base::kBlockK * Bits / 8 + ((Base::kBlockK / 16 + 15) / 16) * 16;
     static constexpr int kSharedBytes = Base::kSharedBytes + Base::kStages * Base::kBlockRows * kPackedStride;
 };
@@ -2439,10 +2763,91 @@ cudaError_t project_g4_rounded(PackedRows bank, int bits, const void* rounded, i
                      : project_g4_rounded_bits<6>(bank, x, width, rows, columns, output, stream);
 }
 
+namespace {
+struct MappedRows {
+    static constexpr bool kPaired = false;
+    const std::int32_t* map;
+    __device__ __forceinline__ int weight_row(int begin, int row, int) const { return max(map[begin + row], 0); }
+    __device__ __forceinline__ int output_row(int begin, int row) const { return begin + row; }
+};
+}
+
+namespace {
+struct ListedRows {
+    static constexpr bool kPaired = false;
+    const std::int32_t* list;
+    int count;
+    // The last tile repeats the last row, which then writes the same value more than once.
+    __device__ __forceinline__ int weight_row(int begin, int row, int) const { return list[min(begin + row, count - 1)]; }
+};
+// Bits 0: SQ8, whose rows need no decoding.
+template<int Bits, class Schedule>
+__global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm)
+void listed_rows(detail::PquantOperands p, detail::LinearBf16Output output, const std::int32_t* list, const std::int32_t* count) {
+    using namespace detail;
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
+    const int n = *count;
+    for (int tile = blockIdx.x; tile * 16 < n; tile += gridDim.x) {
+        pquant_a16_sliced_body<false, Schedule, LinearBf16Output, LinearIdentityEpilogue, ListedRows, Bits, Bits != 0, Bits != 0, false, false, false, true>(
+            p, output, {}, {list, n}, 0, tile);
+        __syncthreads();
+    }
+}
+}
+
+cudaError_t project_listed_rows(PackedRows bank, int bits, const std::int32_t* list, const std::int32_t* count, const void* rounded, int width,
+                                int rows, int columns, void* output, cudaStream_t stream) {
+    using namespace detail;
+    if (!bank.codes || (!bank.groups && bits != 8) || !bank.scales || bank.tile_columns || !list || !count || !rounded || !output ||
+        width % HeadSchedule::kBlockK || rows % 16 || columns < 1 || columns > 8 || ((bits < 4 || bits > 6) && bits != 8))
+        return cudaErrorInvalidValue;
+    PquantOperands p{static_cast<const __nv_bfloat16*>(rounded), nullptr, bank.codes, bank.groups,
+                     static_cast<const __nv_bfloat16*>(bank.scales), rows, width, columns};
+    p.compact_output_scales = true;
+    const auto launch = [&]<int Bits, class S = RoundedHeadSchedule<Bits, 8>>() {
+        constexpr auto kernel = listed_rows<Bits, S>;
+        const int shared = common::prepare_shared<S::kSharedBytes, kernel>();
+        return pdl::launch_overlapped({512, S::kThreads, std::size_t(shared), stream}, kernel, p,
+                                      LinearBf16Output{static_cast<__nv_bfloat16*>(output), rows}, list, count);
+    };
+    return bits == 4 ? launch.template operator()<4>() : bits == 5 ? launch.template operator()<5>() : bits == 6 ? launch.template operator()<6>()
+         : launch.template operator()<0, RoundedHeadBase<8>>();       // the schedule of the full SQ8 head
+}
+
+cudaError_t project_mapped_rows(PackedRows bank, PackedRowEncoding encoding, const std::int32_t* row_map, const void* rounded,
+                                int width, int rows, int columns, void* output, cudaStream_t stream) {
+    using namespace detail;
+    if (!projects_mapped_rows(encoding) || !bank.codes || (!bank.groups && encoding != PackedRowEncoding::SQ8) || !bank.scales ||
+        bank.tile_columns || !row_map || !rounded || !output || width % HeadSchedule::kBlockK || rows % 16 || columns < 1 || columns > 32)
+        return cudaErrorInvalidValue;
+    PquantOperands p{static_cast<const __nv_bfloat16*>(rounded), nullptr, bank.codes, bank.groups,
+                     static_cast<const __nv_bfloat16*>(bank.scales), rows, width, columns};
+    p.compact_output_scales = true;
+    const auto launch = [&]<int Bits, class Schedule>() {
+        constexpr auto kernel = pquant_a16_sliced_kernel<false, Schedule, LinearBf16Output, LinearIdentityEpilogue, MappedRows,
+                                                         Bits, Bits != 0, Bits != 0, false, false, true>;
+        const int shared = common::prepare_shared<Schedule::kSharedBytes, kernel>();
+        kernel<<<rows / 16, Schedule::kThreads, shared, stream>>>(p, {static_cast<__nv_bfloat16*>(output), rows}, {}, {row_map}, 0);
+        return cudaGetLastError();
+    };
+    const auto tokens = [&]<int Tokens>() {
+        switch (encoding) {
+        case PackedRowEncoding::SQ4: return launch.template operator()<4, RoundedHeadSchedule<4, Tokens>>();
+        case PackedRowEncoding::SQ5: return launch.template operator()<5, RoundedHeadSchedule<5, Tokens>>();
+        case PackedRowEncoding::SQ6: return launch.template operator()<6, RoundedHeadSchedule<6, Tokens>>();
+        default: return launch.template operator()<0, typename RoundedHeadSchedule<6, Tokens>::Base>();
+        }
+    };
+    if (columns <= 8) return tokens.template operator()<8>();
+    if (columns <= 16) return tokens.template operator()<16>();
+    return tokens.template operator()<32>();
+}
+
 cudaError_t project_g4_rounded_set(const PackedProjectionSet& set, int bits, const void* rounded,
                                    int width, int columns, cudaStream_t stream) {
     if (set.count < 2 || set.count > 4 || !rounded || width <= 0 || width % HeadSchedule::kBlockK ||
-        columns < 2 || columns > 32 || bits < 4 || bits > 6)
+        columns < 1 || columns > 32 || bits < 4 || bits > 6)
         return cudaErrorInvalidValue;
     int blocks = 0;
     for (int i = 0; i < set.count; ++i) {
@@ -2485,11 +2890,18 @@ cudaError_t project_sq4_g4_head(PackedRows bank, const float* input, void* scrat
     return project_g4_head_wide<4>(p, rows, columns, output, stream);
 }
 
+namespace {
+struct HeadFloatOutput {
+    float* data;
+    __device__ void store(int row, int, float value) const { data[row] = value; }
+};
+}
+
 cudaError_t project_sq6_g4_head(PackedRows bank, const float* input, void* scratch,
-                                int width, int rows, int columns, void* output, cudaStream_t stream) {
+                                int width, int rows, int columns, void* output, cudaStream_t stream, bool fp32) {
     using namespace detail;
     if (!bank.codes || !bank.groups || !bank.scales || bank.tile_columns || !input || !scratch || !output ||
-        width % HeadSchedule::kBlockK || rows % 16 || columns < 1 || columns > 32)
+        width % HeadSchedule::kBlockK || rows % 16 || columns < 1 || columns > 32 || (fp32 && columns != 1))
         return cudaErrorInvalidValue;
     auto* parts = static_cast<__nv_bfloat16*>(scratch);
     split_head_input<<<dim3((width+255)/256,columns),256,0,stream>>>(input,parts,width);
@@ -2497,16 +2909,16 @@ cudaError_t project_sq6_g4_head(PackedRows bank, const float* input, void* scrat
                      rows,width,2*columns};
     p.compact_output_scales = true;
     if (columns > 4) return project_g4_head_wide<6>(p, rows, columns, output, stream);
+    if (fp32) {
+        constexpr auto kernel = pquant_a16_sliced_kernel<false,HeadSchedule,HeadFloatOutput,
+            CombineHeadParts,PquantIdentityRows,6,true,true,false,false,true>;
+        kernel<<<rows/16,HeadSchedule::kThreads,0,stream>>>(p,{static_cast<float*>(output)},{},{},0);
+        return cudaGetLastError();
+    }
     constexpr auto kernel = pquant_a16_sliced_kernel<false,HeadSchedule,LinearBf16Output,
         CombineHeadParts,PquantIdentityRows,6,true,true,false,false,true>;
     kernel<<<rows/16,HeadSchedule::kThreads,0,stream>>>(p,{static_cast<__nv_bfloat16*>(output),rows},{},{},0);
     return cudaGetLastError();
-}
-
-namespace {
-template<int Tokens>
-using RoundedHeadBase = detail::A16SlicedKMmaSchedule<(Tokens <= 16 ? 8 : 4), Tokens, (Tokens <= 8 ? 2 : 1),
-    Cache::ca, Cache::cg, detail::SlicedActivationStage::ActiveOnly, (Tokens <= 8 ? 2 : 1)>;
 }
 
 cudaError_t project_sq8_head(PackedRows bank, const void* channel_scales, const float* input, void* scratch,
@@ -2584,6 +2996,7 @@ cudaError_t project_packed_a16_four(PackedRows bank, PackedRowEncoding encoding,
             return launch.template operator()<PackedRowEncoding::SQ6, true>();
         return launch.template operator()<PackedRowEncoding::SQ6>();
     case PackedRowEncoding::SQ8: return launch.template operator()<PackedRowEncoding::SQ8>();
+    case PackedRowEncoding::SQ9: return launch.template operator()<PackedRowEncoding::SQ9>();
     case PackedRowEncoding::SIQ425: return launch.template operator()<PackedRowEncoding::SIQ425>();
     case PackedRowEncoding::SIQ300: return launch.template operator()<PackedRowEncoding::SIQ300>();
     case PackedRowEncoding::SIQ350: return launch.template operator()<PackedRowEncoding::SIQ350>();
@@ -2616,6 +3029,7 @@ cudaError_t project_packed_a16(PackedRows bank, PackedRowEncoding encoding, cons
             return launch_dot.template operator()<PackedRowEncoding::SQ6, true>();
         return launch_dot.template operator()<PackedRowEncoding::SQ6>();
     case PackedRowEncoding::SQ8: return launch_dot.template operator()<PackedRowEncoding::SQ8>();
+    case PackedRowEncoding::SQ9: return launch_dot.template operator()<PackedRowEncoding::SQ9>();
     case PackedRowEncoding::SIQ425: return launch_dot.template operator()<PackedRowEncoding::SIQ425>();
     case PackedRowEncoding::SIQ300: return launch_dot.template operator()<PackedRowEncoding::SIQ300>();
     case PackedRowEncoding::SIQ350: return launch_dot.template operator()<PackedRowEncoding::SIQ350>();
@@ -2663,13 +3077,13 @@ __global__ __launch_bounds__(256) void router_logits_vector(const __nv_bfloat16*
 }
 
 cudaError_t router_logits_mma(const void* weights, const void* input, void* output, int rows,
-                              int width, int columns, cudaStream_t stream) {
+                              int width, int columns, cudaStream_t stream, bool uniform) {
     if (width != 2048 || rows <= 0 || columns <= 0) return cudaErrorInvalidValue;
     const auto* w = static_cast<const __nv_bfloat16*>(weights);
     const auto* x = static_cast<const __nv_bfloat16*>(input);
     auto* y = static_cast<__nv_bfloat16*>(output);
     const int row_tiles = (rows + 15) / 16;
-    if (columns >= 2 && columns <= 4) {
+    if (!uniform && columns >= 2 && columns <= 4) {
         const int blocks = (rows + 7) / 8;
         if (columns == 2) router_logits_vector<2><<<blocks, 256, 0, stream>>>(w, x, y, rows);
         else if (columns == 3) router_logits_vector<3><<<blocks, 256, 0, stream>>>(w, x, y, rows);
@@ -2677,11 +3091,9 @@ cudaError_t router_logits_mma(const void* weights, const void* input, void* outp
         return cudaGetLastError();
     }
     if (columns <= 16) {
-        router_logits_kernel<2><<<dim3(row_tiles, (columns + 15) / 16), 256, 0, stream>>>(w, x, y, rows, columns);
-    } else {
-        router_logits_kernel<4><<<dim3(row_tiles, (columns + 31) / 32), 256, 0, stream>>>(w, x, y, rows, columns);
+        return pdl::launch_overlapped({dim3(row_tiles, (columns + 15) / 16), 256, 0, stream}, router_logits_kernel<2>, w, x, y, rows, columns);
     }
-    return cudaGetLastError();
+    return pdl::launch_overlapped({dim3(row_tiles, (columns + 31) / 32), 256, 0, stream}, router_logits_kernel<4>, w, x, y, rows, columns);
 }
 
 // The pipeline kernels need BF16 MMA. Programmatic dependent launch overlaps their stages where the
@@ -2693,21 +3105,49 @@ bool supports_packed_hc_pipeline(const DeviceCapabilities& device) {
     return device.capability >= 80;
 }
 
-cudaError_t packed_hc_pipelined(PackedHcRead args, cudaStream_t stream, int columns) {
-    if (columns > kHcFusedColumns && args.rotation) return hc_columns_chain(args, stream, columns);
-    if (columns <= kHcFusedColumns) {
+cudaError_t packed_hc_a16_chain(PackedHcRead args, cudaStream_t stream, int columns) {
+    bound_hc_read_ahead(args.read_ahead);
+    if (args.encoding != PackedRowEncoding::SQ8 || !args.rotation || columns < 1 || columns > 32) return cudaErrorInvalidValue;
+    if (args.flags && !args.half_rotated && hc_persistent::supported(columns)) return hc_persistent::launch(args, columns, stream);
+    return hc_float_chain<PackedRowEncoding::SQ8>(args, stream, columns);
+}
+
+cudaError_t packed_hc_pipelined(PackedHcRead args, cudaStream_t stream, int columns, bool fused_wide, bool chain) {
+    bound_hc_read_ahead(args.read_ahead);
+    if (args.encoding == PackedRowEncoding::BF16) return hc_float_chain<PackedRowEncoding::BF16>(args, stream, columns);
+    if (args.encoding == PackedRowEncoding::SQ9 && columns == 1 && !chain) {
+        const auto status = pdl::launch_dependent({dim3(kHcDownBlocks), 256, 0, stream},
+                                                  hc_stream_down<1, false, PackedRowEncoding::SQ9>, args);
+        return status != cudaSuccess ? status : pdl::launch_dependent({dim3(kHcReadAheadTiles), 256, 0, stream},
+                                                                      hc_up_mix_mma<PackedRowEncoding::SQ9>, args);
+    }
+    if (args.encoding == PackedRowEncoding::SQ9)
+        return args.rotation ? hc_float_chain<PackedRowEncoding::SQ9>(args, stream, columns) : cudaErrorInvalidValue;
+    // Consistent execution mixes every width through the INT8 column chain, one column included: its integer
+    // down projection and fixed-order finish do not depend on how many columns share a launch.
+    if (chain) return hc_columns_chain(args, stream, columns);
+    if (columns > kHcFusedColumns && args.rotation && !(fused_wide && columns <= 8))
+        return hc_columns_chain(args, stream, columns);
+    if (columns <= kHcFusedColumns || (fused_wide && columns <= 8)) {
         // The decode kernels already fuse residual update, norm, rotation and the per-stream
         // down/inject partials; one grid row per column keeps their weight rows L2-resident.
         // For multiple columns, each warp processes two rows to reduce the number of CTAs.
         // A programmatic dependent: each CTA loads its SQ8 rows while the producer finishes.
-        const auto status = columns > 1
+        // Width one can use the minimum number of groups, or load weights
+        // before the stream rotation to hide the first memory dependency.
+        const auto* option = columns == 1 ? std::getenv("SHIFTER_HC_TILE") : nullptr;
+        const int mode = option ? std::atoi(option) : 0;
+        const bool two = columns > 1 || (mode & 1);
+        const int blocks = mode & 2 ? kHcStreams*((kHcRows+7)/8) : kHcDownBlocks;
+        const auto status = two
             ? pdl::launch_dependent({dim3(kHcDownBlocks / 2, columns), 256, 0, stream}, hc_stream_down<2>, args)
-            : pdl::launch_dependent({dim3(kHcDownBlocks, columns), 256, 0, stream}, hc_stream_down<1>, args);
+            : mode & 4
+            ? pdl::launch_dependent({dim3(blocks, columns), 256, 0, stream}, hc_stream_down<1,true>, args)
+            : pdl::launch_dependent({dim3(blocks, columns), 256, 0, stream}, hc_stream_down<1>, args);
         if (status != cudaSuccess) return status;
         if (columns > 1)
             return pdl::launch_dependent({dim3(kHcWidth / 8), 256, 0, stream}, hc_up_mix_mma_cols, args, columns);
-        bound_hc_read_ahead(args.read_ahead);
-        return pdl::launch_dependent({dim3(kHcReadAheadTiles, columns), 256, 0, stream}, hc_up_mix_mma, args);
+        return pdl::launch_dependent({dim3(kHcReadAheadTiles, columns), 256, 0, stream}, hc_up_mix_mma<>, args);
     }
     hc_normalize_rotate_a16<true, true><<<dim3(kHcStreams, columns), kHcThreads, 0, stream>>>(args);
     auto status = cudaGetLastError();
@@ -2742,13 +3182,16 @@ cudaError_t packed_hc_up_mix(PackedRows weights, const void* low_rank, const voi
     return cudaGetLastError();
 }
 
-// Kernel selection for the fused narrow MoE: every routed codec, shared experts in SQ4-SQ8.
+#endif  // part 0
+
+#if SHIFTER_MATERIALIZE_PART == 1
+// Kernel selection for the fused narrow MoE: every routed codec, shared experts in SQ4-SQ9.
 #define SHIFTER_MOE_ROUTED_CODECS(X) X(SQ4) X(SQ5) X(SQ6) X(SQ8) X(SIQ425) X(SIQ300) X(SIQ350)
-template<bool Dependent, bool Batched, PackedRowEncoding Shared>
+template<bool Dependent, bool Batched, PackedRowEncoding Shared, bool FuseRotation = false>
 auto moe_gate_kernel_for(PackedRowEncoding routed) {
-    using Kernel = decltype(&moe_gate_up_a16<PackedRowEncoding::SQ4, Dependent, Batched, Shared>);
+    using Kernel = decltype(&moe_gate_up_a16<PackedRowEncoding::SQ4, Dependent, Batched, Shared, FuseRotation>);
     switch (routed) {
-#define SHIFTER_MOE_CASE(E) case PackedRowEncoding::E: return Kernel(&moe_gate_up_a16<PackedRowEncoding::E, Dependent, Batched, Shared>);
+#define SHIFTER_MOE_CASE(E) case PackedRowEncoding::E: return Kernel(&moe_gate_up_a16<PackedRowEncoding::E, Dependent, Batched, Shared, FuseRotation>);
         SHIFTER_MOE_ROUTED_CODECS(SHIFTER_MOE_CASE)
 #undef SHIFTER_MOE_CASE
         default: return Kernel(nullptr);
@@ -2773,6 +3216,7 @@ auto moe_down_kernel_for(PackedRowEncoding routed) {
         case PackedRowEncoding::SQ5: return SELECT<Dependent, Batched, PackedRowEncoding::SQ5>(routed); \
         case PackedRowEncoding::SQ6: return SELECT<Dependent, Batched, PackedRowEncoding::SQ6>(routed); \
         case PackedRowEncoding::SQ8: return SELECT<Dependent, Batched, PackedRowEncoding::SQ8>(routed); \
+        case PackedRowEncoding::SQ9: return SELECT<Dependent, Batched, PackedRowEncoding::SQ9>(routed); \
         default: return decltype(SELECT<Dependent, Batched, PackedRowEncoding::SQ8>(routed))(nullptr); \
     }
 template<bool Dependent, bool Batched>
@@ -2785,24 +3229,39 @@ auto moe_down_kernel(PackedRowEncoding routed, PackedRowEncoding shared) { SHIFT
 cudaError_t project_packed_moe_a16(const PackedMoeDecodeWeights& weights, const void* input,
                                   const int* experts, const float* coefficients, const float* shared_coefficient,
                                   int width, int intermediate, float* gate_input, void* activated,
-                                  float* down_input, void* output, cudaStream_t stream, bool dependent, int columns) {
+                                  float* down_input, void* output, cudaStream_t stream, bool dependent, int columns,
+                                  const unsigned* cpu_route_mask, float* gpu_routes) {
+    return project_packed_moe_a16(weights, input, experts, coefficients, shared_coefficient, width, intermediate,
+                                  gate_input, activated, down_input, output, stream, dependent, columns,
+                                  cpu_route_mask, gpu_routes, 0);
+}
+
+cudaError_t project_packed_moe_a16(const PackedMoeDecodeWeights& weights, const void* input,
+                                  const int* experts, const float* coefficients, const float* shared_coefficient,
+                                  int width, int intermediate, float* gate_input, void* activated,
+                                  float* down_input, void* output, cudaStream_t stream, bool dependent, int columns,
+                                  const unsigned* cpu_route_mask, float* gpu_routes, unsigned unweighted_worker_routes,
+                                  unsigned* worker_gate_done) {
     using Mode = PackedA16Preparation;
     if (!input || !experts || !coefficients || !shared_coefficient ||
         !gate_input || !activated || !down_input || !output ||
-        columns < 1 || columns > 8 || width != 2048 || intermediate != 512)
+        columns < 1 || columns > 8 || (cpu_route_mask && (!gpu_routes || dependent)) ||
+        (unweighted_worker_routes && (!cpu_route_mask || columns != 1 || unweighted_worker_routes > 0x1ffu)) ||
+        width != 2048 || intermediate != 512)
         return cudaErrorInvalidValue;
-    using GateKernel = void (*)(PackedMoeDecodeWeights, const float*, const int*, int, int, __nv_bfloat16*);
-    using DownKernel = void (*)(PackedMoeDecodeWeights, const float*, const int*, const float*, const float*,
-                                int, int, __nv_bfloat16*);
     // Gate/up and down are chosen independently: any routed codec for each, any shared codec.
     const auto launch = [&]<bool Dependent, bool Batched>() -> cudaError_t {
         const auto gate = moe_gate_kernel<Dependent, Batched>(weights.gate_encoding, weights.shared_encoding);
         const auto down = moe_down_kernel<Dependent, Batched>(weights.down_encoding, weights.shared_encoding);
         if (!gate || !down) return cudaErrorInvalidValue;
         const dim3 gu_prep((width + 2047) / 2048, 2, columns), dn_prep((intermediate + 2047) / 2048, 9, columns);
-        const int gate_threads = columns == 1 ? 256 : 128;
+        const bool compact = !Batched && !Dependent && unweighted_worker_routes &&
+            weights.down_encoding == PackedRowEncoding::SQ4 && weights.shared_encoding == PackedRowEncoding::SQ8 &&
+            reinterpret_cast<std::uintptr_t>(gpu_routes) % alignof(float4) == 0;
+        const auto paths = compact ? unsigned(std::popcount(unweighted_worker_routes)) : 9u;
+        const int gate_threads = columns == 1 && !(compact && paths == 1) ? 256 : 128;
         const int gate_tiles = intermediate / (gate_threads / 32);
-        const dim3 gu_grid = Batched ? dim3(columns, 9, gate_tiles) : dim3(gate_tiles, 9);
+        const dim3 gu_grid = Batched ? dim3(columns, paths, gate_tiles) : dim3(gate_tiles, paths);
         constexpr int down_rows = moe_down_rows_per_cta(Dependent, Batched);
         const dim3 dn_grid = Batched ? dim3(columns, 1, width / down_rows) : dim3(width / down_rows);
         const auto* x = static_cast<const __nv_bfloat16*>(input);
@@ -2814,24 +3273,49 @@ cudaError_t project_packed_moe_a16(const PackedMoeDecodeWeights& weights, const 
         const auto* shared_down_signs = weights.shared_down.signs;
         if constexpr (Dependent) {
             auto status = pdl::launch_dependent({gu_prep, 128, 0, stream}, prepare_a16<Mode::Independent,Batched>,
-                x, gate_signs, gate_input, width, 2, shared_gate_signs, 1, true);
+                x, gate_signs, gate_input, width, 2, shared_gate_signs, 1, true, 0u);
             if (status != cudaSuccess) return status;
             status = pdl::launch_dependent({gu_grid, gate_threads, 0, stream}, gate,
-                weights, static_cast<const float*>(gate_input), experts, width, intermediate, a);
+                weights, static_cast<const float*>(gate_input), experts, width, intermediate, a, cpu_route_mask, 0u,
+                static_cast<float*>(nullptr), static_cast<unsigned*>(nullptr));
             if (status != cudaSuccess) return status;
-            status = pdl::launch_dependent({dn_prep, 128, 0, stream}, prepare_a16<Mode::Dependent,Batched>,
-                a, down_signs, down_input, intermediate, 9, shared_down_signs, 8, false);
+            status = pdl::launch_dependent({dn_prep, 64, 0, stream}, prepare_a16<Mode::Dependent,Batched>,
+                a, down_signs, down_input, intermediate, 9, shared_down_signs, 8, false, 0u);
             if (status != cudaSuccess) return status;
             return pdl::launch_dependent({dn_grid, 288, 0, stream}, down,
-                weights, static_cast<const float*>(down_input), experts, coefficients, shared_coefficient, width, intermediate, out);
+                weights, static_cast<const float*>(down_input), experts, coefficients, shared_coefficient, width, intermediate, out, cpu_route_mask, gpu_routes);
         } else {
-            prepare_a16<Mode::Serial,Batched><<<gu_prep, 128, 0, stream>>>(
-                x, gate_signs, gate_input, width, 2, shared_gate_signs, 1, true);
-            gate<<<gu_grid, gate_threads, 0, stream>>>(weights, gate_input, experts, width, intermediate, a);
-            prepare_a16<Mode::Serial,Batched><<<dn_prep, 128, 0, stream>>>(
-                a, down_signs, down_input, intermediate, 9, shared_down_signs, 8, false);
-            down<<<dn_grid, 288, 0, stream>>>(
-                weights, down_input, experts, coefficients, shared_coefficient, width, intermediate, out);
+            auto gate_prep = gu_prep;
+            if (compact && !(unweighted_worker_routes & (1u << 8))) gate_prep.y = 1;
+            prepare_a16<Mode::Serial,Batched><<<gate_prep, 128, 0, stream>>>(
+                x, gate_signs, gate_input, width, 2, shared_gate_signs, 1, true, 0u);
+            const bool rotate_in_gate = compact && paths > 1 && worker_gate_done;
+            const auto selected_gate = rotate_in_gate ?
+                moe_gate_kernel_for<false, false, PackedRowEncoding::SQ8, true>(weights.gate_encoding) : gate;
+            selected_gate<<<gu_grid, gate_threads, 0, stream>>>(weights, gate_input, experts, width, intermediate, a,
+                cpu_route_mask, compact ? unweighted_worker_routes : 0u, down_input, worker_gate_done);
+            if (compact) {
+                const dim3 compact_grid(width / 16, paths);
+                if (paths == 1) {
+                    // A small split can trade one launch for a block-local activation transform.
+                    moe_worker_down_a16<true><<<compact_grid, 128, 0, stream>>>(
+                        weights, a, experts, unweighted_worker_routes, gpu_routes);
+                } else {
+                    if (!rotate_in_gate) {
+                        const dim3 compact_prep(dn_prep.x, paths, 1);
+                        prepare_a16<Mode::Serial, false, true><<<compact_prep, 128, 0, stream>>>(
+                            a, down_signs, down_input, intermediate, 9, shared_down_signs, 8, false,
+                            unweighted_worker_routes);
+                    }
+                    moe_worker_down_a16<false><<<compact_grid, 128, 0, stream>>>(
+                        weights, down_input, experts, unweighted_worker_routes, gpu_routes);
+                }
+            } else {
+                prepare_a16<Mode::Serial,Batched><<<dn_prep, 128, 0, stream>>>(
+                    a, down_signs, down_input, intermediate, 9, shared_down_signs, 8, false, 0u);
+                down<<<dn_grid, 288, 0, stream>>>(
+                    weights, down_input, experts, coefficients, shared_coefficient, width, intermediate, out, cpu_route_mask, gpu_routes);
+            }
             return cudaGetLastError();
         }
     };
@@ -2839,35 +3323,68 @@ cudaError_t project_packed_moe_a16(const PackedMoeDecodeWeights& weights, const 
     return dependent ? launch.template operator()<true, false>() : launch.template operator()<false, false>();
 }
 
-// Kernel selection for the INT8 narrow MoE: every routed codec, shared experts in SQ4-SQ8.
+cudaError_t join_packed_moe_a16(const float* gpu_routes, const float* cpu_output, const unsigned* cpu_mask,
+                               const float* coefficients, int width, void* output, cudaStream_t stream, int columns,
+                               bool worker_sum, const unsigned* ready, const unsigned* done) {
+    if (columns < 1 || columns > 8 || (ready == nullptr) != (done == nullptr) || (ready && columns != 1))
+        return cudaErrorInvalidValue;
+    const dim3 grid((width + 127) / 128, columns);
+    moe_join_cpu_routes<<<grid, 128, 0, stream>>>(
+        gpu_routes, cpu_output, cpu_mask, coefficients, width, static_cast<__nv_bfloat16*>(output), columns != 1,
+        worker_sum, ready, done);
+    return cudaGetLastError();
+}
+
+#endif  // part 1
+
+#if SHIFTER_MATERIALIZE_PART >= 2
+// Kernel selection for the INT8 narrow MoE: every routed codec, shared experts in SQ4-SQ9 and BF16.
 #define SHIFTER_MOE_A8N_ROUTED(X) X(SQ4) X(SQ5) X(SQ6) X(SQ8) X(SIQ425) X(SIQ300) X(SIQ350)
-#define SHIFTER_MOE_A8N_SELECT(NAME, KERNEL)                                                        \
-    template<PackedRowEncoding Shared, bool Dependent>                                              \
+#define SHIFTER_MOE_A8N_SELECT(NAME, KERNEL, COLUMNS)                                                      \
+    template<PackedRowEncoding Shared, bool Dependent, int W>                                            \
     auto NAME##_for(PackedRowEncoding routed) {                                                     \
-        using Kernel = decltype(&KERNEL<PackedRowEncoding::SQ4, Shared, Dependent>);                \
+        using Kernel = decltype(&KERNEL<PackedRowEncoding::SQ4, Shared, Dependent COLUMNS>);                \
         switch (routed) {                                                                           \
             SHIFTER_MOE_A8N_ROUTED(SHIFTER_MOE_A8N_CASE_##NAME)                                     \
             default: return Kernel(nullptr);                                                        \
         }                                                                                           \
     }                                                                                               \
-    template<bool Dependent>                                                                        \
+    template<bool Dependent, int W>                                                                 \
     auto NAME(PackedRowEncoding routed, PackedRowEncoding shared) {                                 \
         switch (shared) {                                                                           \
-            case PackedRowEncoding::SQ4: return NAME##_for<PackedRowEncoding::SQ4, Dependent>(routed); \
-            case PackedRowEncoding::SQ5: return NAME##_for<PackedRowEncoding::SQ5, Dependent>(routed); \
-            case PackedRowEncoding::SQ6: return NAME##_for<PackedRowEncoding::SQ6, Dependent>(routed); \
-            case PackedRowEncoding::SQ8: return NAME##_for<PackedRowEncoding::SQ8, Dependent>(routed); \
-            default: return decltype(NAME##_for<PackedRowEncoding::SQ8, Dependent>(routed))(nullptr); \
+            case PackedRowEncoding::SQ4: return NAME##_for<PackedRowEncoding::SQ4, Dependent, W>(routed); \
+            case PackedRowEncoding::SQ5: return NAME##_for<PackedRowEncoding::SQ5, Dependent, W>(routed); \
+            case PackedRowEncoding::SQ6: return NAME##_for<PackedRowEncoding::SQ6, Dependent, W>(routed); \
+            case PackedRowEncoding::SQ8: return NAME##_for<PackedRowEncoding::SQ8, Dependent, W>(routed); \
+            case PackedRowEncoding::SQ9: return NAME##_for<PackedRowEncoding::SQ9, Dependent, W>(routed); \
+            case PackedRowEncoding::BF16: return NAME##_for<PackedRowEncoding::BF16, Dependent, W>(routed); \
+            default: return decltype(NAME##_for<PackedRowEncoding::SQ8, Dependent, W>(routed))(nullptr); \
         }                                                                                           \
     }
-#define SHIFTER_MOE_A8N_CASE_moe_a8n_gate(E) \
-    case PackedRowEncoding::E: return Kernel(&moe_a8n::gate_up<PackedRowEncoding::E, Shared, Dependent>);
-#define SHIFTER_MOE_A8N_CASE_moe_a8n_down(E) \
-    case PackedRowEncoding::E: return Kernel(&moe_a8n::down<PackedRowEncoding::E, Shared, Dependent>);
-SHIFTER_MOE_A8N_SELECT(moe_a8n_gate, moe_a8n::gate_up)
-SHIFTER_MOE_A8N_SELECT(moe_a8n_down, moe_a8n::down)
-#undef SHIFTER_MOE_A8N_CASE_moe_a8n_gate
-#undef SHIFTER_MOE_A8N_CASE_moe_a8n_down
+#define SHIFTER_MOE_A8N_CASE_moe_a8n_gate_select(E) \
+    case PackedRowEncoding::E: return Kernel(&moe_a8n::gate_up<PackedRowEncoding::E, Shared, Dependent, W>);
+#define SHIFTER_MOE_A8N_CASE_moe_a8n_down_routes(E) \
+    case PackedRowEncoding::E: return Kernel(&moe_a8n::down_routes<PackedRowEncoding::E, Shared, Dependent, W>);
+#define SHIFTER_MOE_A8N_WORDS , W
+// The gate/up kernels are instantiated in part 3; the launches (part 2) get them from moe_a8n_gate_kernel.
+using MoeA8nGateKernel = decltype(&moe_a8n::gate_up<PackedRowEncoding::SQ4, PackedRowEncoding::SQ4, false, 1>);
+MoeA8nGateKernel moe_a8n_gate_kernel(bool dependent, int words, PackedRowEncoding routed, PackedRowEncoding shared);
+#if SHIFTER_MATERIALIZE_PART == 3
+SHIFTER_MOE_A8N_SELECT(moe_a8n_gate_select, moe_a8n::gate_up, SHIFTER_MOE_A8N_WORDS)
+MoeA8nGateKernel moe_a8n_gate_kernel(bool dependent, int words, PackedRowEncoding routed, PackedRowEncoding shared) {
+    if (words == 1) return dependent ? moe_a8n_gate_select<true, 1>(routed, shared) : moe_a8n_gate_select<false, 1>(routed, shared);
+    return dependent ? moe_a8n_gate_select<true, 4>(routed, shared) : moe_a8n_gate_select<false, 4>(routed, shared);
+}
+#else
+template<bool Dependent, int W>
+auto moe_a8n_gate(PackedRowEncoding routed, PackedRowEncoding shared) {
+    static_assert(W == 1 || W == 4, "part 3 instantiates one or four route words");
+    return moe_a8n_gate_kernel(Dependent, W, routed, shared);
+}
+SHIFTER_MOE_A8N_SELECT(moe_a8n_down_routes, moe_a8n::down_routes, SHIFTER_MOE_A8N_WORDS)
+#undef SHIFTER_MOE_A8N_WORDS
+#undef SHIFTER_MOE_A8N_CASE_moe_a8n_down_routes
+#undef SHIFTER_MOE_A8N_CASE_moe_a8n_gate_select
 #undef SHIFTER_MOE_A8N_SELECT
 #undef SHIFTER_MOE_A8N_ROUTED
 
@@ -2875,10 +3392,11 @@ cudaError_t project_packed_moe_a8n(const PackedMoeDecodeWeights& weights, const 
                                    const int* experts, const float* coefficients, const float* shared_coefficient,
                                    int width, int intermediate, void* gate_input, void* activated,
                                    void* down_input, void* output, cudaStream_t stream, bool dependent, int columns,
-                                   bool prepared) {
+                                   bool prepared, const unsigned* worker_routes, float* local_routes, void* handover) {
     using Mode = PackedA16Preparation;
     if (!input || !experts || !coefficients || !shared_coefficient || !gate_input || !activated || !down_input ||
-        !output || columns < 1 || columns > 8 || width != moe_a8n::kWidth || intermediate != moe_a8n::kIntermediate)
+        !output || columns < 1 || columns > moe_a8n::kWideTokens || !local_routes ||
+        width != moe_a8n::kWidth || intermediate != moe_a8n::kIntermediate)
         return cudaErrorInvalidValue;
     const auto gate_x = group::channel_quant_storage(gate_input, 2 * columns, width);
     const auto down_x = group::channel_quant_storage(down_input, 9 * columns, intermediate);
@@ -2890,44 +3408,68 @@ cudaError_t project_packed_moe_a8n(const PackedMoeDecodeWeights& weights, const 
     const auto* down_signs = weights.routed_down.signs;
     const auto* shared_down_signs = weights.shared_down.signs;
     const int slots = 9 * columns;
-    const dim3 gu_prep(columns, 2), gu_grid(8 * columns + 1, intermediate / 8), dn_prep((slots + 3) / 4), dn_grid(width / 8);
-    const auto launch = [&]<bool Dependent>() -> cudaError_t {
-        const auto gate = moe_a8n_gate<Dependent>(weights.gate_encoding, weights.shared_encoding);
-        const auto down = moe_a8n_down<Dependent>(weights.down_encoding, weights.shared_encoding);
+    const bool shared_float = float_encoding(weights.shared_encoding);
+    const dim3 gu_prep(columns, 2), gu_grid(8 * columns + 1, intermediate / 8), dn_prep((slots + 1) / 2),
+        routes_grid(moe_a8n::kDownRun, 8 * columns + 1, width / 32 / moe_a8n::kDownRun), sum_grid(width / 128, columns);
+    const auto launch = [&]<bool Dependent, int W>() -> cudaError_t {
+        const auto gate = moe_a8n_gate<Dependent, W>(weights.gate_encoding, weights.shared_encoding);
+        const auto down = moe_a8n_down_routes<Dependent, W>(weights.down_encoding, weights.shared_encoding);
         if (!gate || !down) return cudaErrorInvalidValue;
         if constexpr (Dependent) {
             auto status = prepared ? cudaSuccess : pdl::launch_dependent({gu_prep, 256, 0, stream},
-                moe_a8n::prepare_gate<Mode::Independent>, x, gate_signs, shared_gate_signs, gate_x, columns);
+                moe_a8n::prepare_gate<Mode::Independent>, x, gate_signs, shared_gate_signs, gate_x, columns, shared_float);
             if (status != cudaSuccess) return status;
-            status = pdl::launch_dependent({gu_grid, 128, 0, stream}, gate, weights, gate_x, experts, columns, a);
+            const bool hand = handover && W == 1 && !worker_routes;
+            auto* const values = hand ? static_cast<__nv_bfloat16*>(handover) : a;
+            // The kernel does not use this shared memory. On an RTX 5090 the request makes a pass of SQ4_K_S about 0.5% faster (4 to 32 KiB
+            // tried), probably because fewer blocks of the kernels behind it join the projection's last ones on an SM. A pass of
+            // SQ3_K_XL takes about 0.3% longer with it; every format takes the same launch.
+            constexpr int kReserved = 8 * 1024;
+            status = pdl::launch_dependent({gu_grid, 128, kReserved, stream}, gate, weights, gate_x, experts, columns, values, worker_routes, hand);
             if (status != cudaSuccess) return status;
-            status = pdl::launch_dependent({dn_prep, 128, 0, stream}, moe_a8n::prepare_down<true>,
-                static_cast<const __nv_bfloat16*>(a), down_signs, shared_down_signs, down_x, slots);
+            status = pdl::launch_dependent({dn_prep, 64, 0, stream}, moe_a8n::prepare_down<true>,
+                static_cast<const __nv_bfloat16*>(values), down_signs, shared_down_signs, down_x, slots, shared_float, hand);
             if (status != cudaSuccess) return status;
-            return pdl::launch_dependent({dn_grid, 288, 0, stream}, down,
-                weights, down_x, experts, coefficients, shared_coefficient, columns, out);
+            status = pdl::launch_dependent({routes_grid, 128, 0, stream}, down,
+                weights, down_x, experts, coefficients, shared_coefficient, columns, worker_routes, local_routes);
+            if (status != cudaSuccess || worker_routes) return status;
+            return pdl::launch_dependent({sum_grid, 128, 0, stream}, moe_a8n::sum_routes, static_cast<const float*>(local_routes), out,
+                                         hand ? static_cast<unsigned long long*>(handover) : nullptr);
         } else {
             if (!prepared)
                 moe_a8n::prepare_gate<Mode::Serial><<<gu_prep, 256, 0, stream>>>(
-                    x, gate_signs, shared_gate_signs, gate_x, columns);
-            gate<<<gu_grid, 128, 0, stream>>>(weights, gate_x, experts, columns, a);
-            moe_a8n::prepare_down<false><<<dn_prep, 128, 0, stream>>>(a, down_signs, shared_down_signs, down_x, slots);
-            down<<<dn_grid, 288, 0, stream>>>(weights, down_x, experts, coefficients, shared_coefficient, columns, out);
+                    x, gate_signs, shared_gate_signs, gate_x, columns, shared_float);
+            gate<<<gu_grid, 128, 0, stream>>>(weights, gate_x, experts, columns, a, worker_routes, false);
+            moe_a8n::prepare_down<false><<<dn_prep, 64, 0, stream>>>(a, down_signs, shared_down_signs, down_x, slots, shared_float, false);
+            down<<<routes_grid, 128, 0, stream>>>(weights, down_x, experts, coefficients, shared_coefficient, columns,
+                                                 worker_routes, local_routes);
+            if (!worker_routes) moe_a8n::sum_routes<<<sum_grid, 128, 0, stream>>>(local_routes, out, nullptr);
             return cudaGetLastError();
         }
     };
-    return dependent ? launch.template operator()<true>() : launch.template operator()<false>();
+    if (columns <= 8) return dependent ? launch.template operator()<true, 1>() : launch.template operator()<false, 1>();
+    return dependent ? launch.template operator()<true, 4>() : launch.template operator()<false, 4>();
+}
+
+PackedMoeGateInput packed_moe_gate_input(const PackedMoeDecodeWeights& weights, void* gate_input, int width, int columns) {
+    return {weights.routed_gate_up.signs, weights.shared_gate.signs, group::channel_quant_storage(gate_input, 2 * columns, width),
+            columns, float_encoding(weights.shared_encoding)};
 }
 
 cudaError_t prepare_packed_moe_a8n(const PackedMoeDecodeWeights& weights, const void* input, void* gate_input,
                                    int width, int columns, cudaStream_t stream) {
-    if (!input || !gate_input || columns < 1 || columns > 8 || width != moe_a8n::kWidth) return cudaErrorInvalidValue;
+    if (!input || !gate_input || columns < 1 || columns > moe_a8n::kWideTokens || width != moe_a8n::kWidth) return cudaErrorInvalidValue;
     moe_a8n::prepare_gate<PackedA16Preparation::Serial><<<dim3(columns, 2), 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(input), weights.routed_gate_up.signs, weights.shared_gate.signs,
-        group::channel_quant_storage(gate_input, 2 * columns, width), columns);
+        group::channel_quant_storage(gate_input, 2 * columns, width), columns,
+        float_encoding(weights.shared_encoding));
     return cudaGetLastError();
 }
 
+#endif  // part 2 (part 3 has only the gate/up kernels)
+#endif  // parts 2 and 3
+
+#if SHIFTER_MATERIALIZE_PART == 0
 cudaError_t prepare_routed_swiglu_a8(const void* both, const std::int8_t* signs, void* scratch,
                                      int count, cudaStream_t stream,bool swiglu,bool fragment) {
     const auto output = group::channel_quant_storage(scratch,count,512);
@@ -3029,6 +3571,7 @@ cudaError_t project_packed_bf16_vector(PackedRows bank, PackedRowEncoding encodi
         case PackedRowEncoding::SQ5: run.template operator()<PackedRowEncoding::SQ5>(); break;
         case PackedRowEncoding::SQ6: run.template operator()<PackedRowEncoding::SQ6>(); break;
         case PackedRowEncoding::SQ8: run.template operator()<PackedRowEncoding::SQ8>(); break;
+        case PackedRowEncoding::SQ9: run.template operator()<PackedRowEncoding::SQ9>(); break;
         case PackedRowEncoding::SIQ425: run.template operator()<PackedRowEncoding::SIQ425>(); break;
         case PackedRowEncoding::SIQ300: run.template operator()<PackedRowEncoding::SIQ300>(); break;
         case PackedRowEncoding::SIQ350: run.template operator()<PackedRowEncoding::SIQ350>(); break;
@@ -3047,7 +3590,7 @@ cudaError_t project_packed_a16_set(const PackedProjectionSet& set, PackedRowEnco
     const int blocks = (rows + threads / 32 - 1) / (threads / 32);
     const auto run = [&]<PackedRowEncoding Format>() {
         if (fuse_silu) {
-            if constexpr (Format == PackedRowEncoding::SQ8) {
+            if constexpr (Format == PackedRowEncoding::SQ8 || Format == PackedRowEncoding::SQ9) {
                 // A CTA cooperates on each wide row to shorten the serial dot product.
                 if (width >= 4096 && rows <= 512) {
                     packed_dot_set<Format, true, threads / 32><<<rows, threads, 0, stream>>>(
@@ -3064,6 +3607,7 @@ cudaError_t project_packed_a16_set(const PackedProjectionSet& set, PackedRowEnco
         case PackedRowEncoding::SQ5: run.template operator()<PackedRowEncoding::SQ5>(); break;
         case PackedRowEncoding::SQ6: run.template operator()<PackedRowEncoding::SQ6>(); break;
         case PackedRowEncoding::SQ8: run.template operator()<PackedRowEncoding::SQ8>(); break;
+        case PackedRowEncoding::SQ9: run.template operator()<PackedRowEncoding::SQ9>(); break;
         case PackedRowEncoding::SIQ425: run.template operator()<PackedRowEncoding::SIQ425>(); break;
         case PackedRowEncoding::SIQ300: run.template operator()<PackedRowEncoding::SIQ300>(); break;
         case PackedRowEncoding::SIQ350: run.template operator()<PackedRowEncoding::SIQ350>(); break;
@@ -3127,4 +3671,6 @@ cudaError_t prepare_sq8_channel_metadata(PackedRows source, int rows, int column
     return cudaGetLastError();
 }
 
+
+#endif  // part 0
 } // namespace shifter_native::ops

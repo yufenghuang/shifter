@@ -1,4 +1,8 @@
-"""Build the compact GitHub and PyPI artifacts inside the Ubuntu 22.04 release image."""
+"""Build the compact GitHub and PyPI artifacts inside the Ubuntu 22.04 release image.
+
+The CUDA backends are built here. The AMD and Intel ones come as wheels of the same revision, built in the same image with
+their vendor's compiler (docs/install.md), and join the CUDA wheel: `--hip-wheel HIP.whl --sycl-wheel SYCL.whl`. The ROCm runtime goes
+into the wheel. Those of NVIDIA and Intel are packages that it requires."""
 
 import argparse
 import base64
@@ -14,16 +18,23 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+from combine_backend_wheels import combine as combine_backends
 from combine_cuda_wheels import combine
-from verify_wheels import PLATFORM, RUNTIME_PYTHON, check_baseline, interpreter, verify
+from rocm_runtime import add_runtime
+from verify_wheels import PLATFORM, RUNTIME_PYTHON, SYSTEM_SOURCES, check_baseline, interpreter, sha256_file, verify
 
 OPS = "libshifter_native_ops.so"
+# Libraries that come with the machine: NVIDIA's from pip, AMD's with ROCm, Intel's with the oneAPI runtime.
+PROVIDED = ("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libcuda.so.1",
+            "libamdhip64.so.7", "libhsa-runtime64.so.1", "libhipblas.so.3", "libhipblaslt.so.1", "librocprofiler-sdk-roctx.so.1",
+            "libsycl.so.9", "libsvml.so", "libirng.so", "libimf.so", "libintlc.so.5")
 
 
 def run(args, **kwargs):
@@ -33,6 +44,11 @@ def run(args, **kwargs):
 def runpath(path):
     dynamic = subprocess.check_output(["readelf", "-d", path], text=True)
     return re.search(r"\(RUNPATH\).*?\[(.*?)\]", dynamic)[1]
+
+
+def any_rocm(value):
+    """The run path without the ROCm version of the build machine: every 7.x installation links itself to /opt/rocm."""
+    return re.sub(r"/opt/rocm-[0-9.]+/", "/opt/rocm/", value)
 
 
 def set_runpath(path, value):
@@ -200,16 +216,56 @@ def compact_wheel(source, target, libraries):
                 path = runpath(tmp)
                 shutil.copyfile(libraries[name], tmp)
                 set_runpath(tmp, path)
+            elif b"/opt/rocm-" in data and (path := runpath(tmp)) != any_rocm(path):
+                set_runpath(tmp, any_rocm(path))
             run(["strip", "--strip-unneeded", tmp])
             return name, tmp.read_bytes()
 
         rewrite_wheel(source, target, transform, compact=True)
 
 
+def package_system_sources(wheel, output, sources):
+    """Match the auditwheel inputs and include every file listed by Ubuntu's source descriptors."""
+    files = {sources / "packages.txt"}
+    packages = (sources / "packages.txt").read_text().splitlines()
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+    for binary, library in (("libelf1", "libelf"), ("libnuma1", "libnuma")):
+        package = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${source:Package}=${source:Version}", binary], text=True)
+        if package not in packages:
+            raise ValueError(f"missing matching source for {package}")
+        # auditwheel names each copy with the first eight digits of the original SHA-256.
+        paths = subprocess.check_output(["dpkg-query", "-L", binary], text=True).splitlines()
+        original, = (Path(p) for p in paths if Path(p).name == library + ".so.1")
+        # auditwheel can name the copy after the SONAME or the resolved file.
+        digest = sha256_file(original)[:8]
+        expected = set()
+        for filename in (original.name, original.resolve(strict=True).name):
+            stem, suffix = filename.split(".", 1)
+            expected.add(f"shifter_runtime.libs/{stem}-{digest}.{suffix}")
+        if not expected.intersection(names):
+            raise ValueError(f"wheel does not contain the expected {package} library: {sorted(expected)}")
+        name, version = package.split("=")
+        descriptor = sources / f"{name}_{version.split(':')[-1]}.dsc"
+        files.add(descriptor)
+        checksums = re.search(r"^Checksums-Sha256:\n((?: [^\n]+\n)+)", descriptor.read_text(), re.M)
+        if not checksums:
+            raise ValueError(f"missing source checksums in {descriptor}")
+        for row in checksums[1].splitlines():
+            digest, size, filename = row.split()
+            path = sources / filename
+            if path.name != filename or path.stat().st_size != int(size) or sha256_file(path) != digest:
+                raise ValueError(f"invalid source file: {filename}")
+            files.add(path)
+    with tarfile.open(output / SYSTEM_SOURCES, "w:gz") as archive:
+        for path in sorted(files):
+            archive.add(path, arcname=path.name)
+
+
 def package_runtime(source, args):
     with TemporaryDirectory(prefix="runtime-", dir=args.work) as directory:
         tmp = Path(directory)
-        exclusions = ("libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libcuda.so.1")
         env = dict(os.environ)
         audit_lib_dirs = [str(args.cuda_home / "lib64"), *args.audit_lib_dir]
         if env.get("LD_LIBRARY_PATH"):
@@ -218,24 +274,38 @@ def package_runtime(source, args):
         with (args.work / "audit-runtime.log").open("w") as log:
             run([sys.executable, "-m", "auditwheel", "repair", "--plat", PLATFORM, "--only-plat",
                  "-z", "1", "-w", tmp / "audited",
-                 *(word for soname in exclusions for word in ("--exclude", soname)), source],
+                 *(word for soname in PROVIDED for word in ("--exclude", soname)), source],
                 env=env, stdout=log, stderr=subprocess.STDOUT)
         audited, = (tmp / "audited").glob("*.whl")
+        package_system_sources(audited, args.output, args.system_sources)
         wheel = args.output / "runtime" / audited.name
         rewrite_wheel(audited, wheel, lambda name, data: (name, data), compact=True)
         print(f"Packaged {wheel.name} ({wheel.stat().st_size:,} bytes)", flush=True)
+
+
+def one_wheel(value):
+    path = Path(value).resolve()
+    found = list(path.glob("*.whl")) if path.is_dir() else [path]
+    if len(found) != 1 or not found[0].is_file():
+        raise argparse.ArgumentTypeError(f"expected one wheel at {path}")
+    return found[0]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--system-sources", type=Path, default=Path("/opt/shifter-system-sources"),
+                        help="Ubuntu source packages collected by the release Dockerfile")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 2))
     parser.add_argument("--python-root", type=Path, default=Path("/opt/python"))
     parser.add_argument("--cuda-home", type=Path, default=Path("/usr/local/cuda"))
     parser.add_argument("--cutlass-include", type=Path)
     parser.add_argument("--audit-lib-dir", action="append", default=[])
+    parser.add_argument("--hip-wheel", type=one_wheel, required=True, help="the wheel, or the folder that holds it")
+    parser.add_argument("--sycl-wheel", type=one_wheel, required=True)
+    parser.add_argument("--rocm-home", type=Path, default=Path("/opt/rocm"))
     args = parser.parse_args()
     check_baseline()
     if sys.version_info[:2] != (3, 12):
@@ -248,6 +318,8 @@ def main():
     args.work, args.output = args.work.resolve(), args.output.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
     (args.output / "runtime").mkdir(parents=True)
+    for name in ("combined-wheel", "hip-with-runtime", "all-backends"):         # of an earlier run; the native builds are reused
+        shutil.rmtree(args.work / name, ignore_errors=True)
     native_dirs = {"80": args.work / "general-native", "120a": args.work / "blackwell-native"}
     enable_compact_zip()
     with ThreadPoolExecutor(max_workers=min(args.jobs, 2)) as pool:
@@ -259,6 +331,11 @@ def main():
         jobs = {arch: pool.submit(compact_ops, arch, path, args.work / f"{arch}-compact")
                 for arch, path in native_dirs.items()}
         libraries = {paths[arch]: job.result() for arch, job in jobs.items()}
+    hip = args.hip_wheel
+    with zipfile.ZipFile(hip) as wheel:
+        if not any(name.startswith("shifter/_rocm/lib/") for name in wheel.namelist()):
+            hip = add_runtime(hip, args.rocm_home, args.work / "hip-with-runtime")
+    combined = combine_backends([combined, hip, args.sycl_wheel], args.work / "all-backends")
     compact = args.work / combined.name
     compact_wheel(combined, compact, libraries)
     package_runtime(compact, args)

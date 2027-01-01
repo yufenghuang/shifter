@@ -1,12 +1,12 @@
 # Shifter launcher
 
-The launcher runs on Python 3.11 or newer. For the Linux x86-64 CUDA release,
+The launcher runs on Python 3.10 or newer. For the Linux x86-64 release,
 it provisions its own Python 3.12 interpreter and installs the engine in a
 dedicated virtual environment.
 
 ```sh
 pip install shifter-launcher
-shifter serve hif1000/Qwen3.8-27B-SQ4-GGUF
+shifter serve hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL
 ```
 
 The first `shifter serve` sets up the runtime. To set it up in advance, run
