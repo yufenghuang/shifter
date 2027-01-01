@@ -81,3 +81,5 @@ and [Serving](../serving.md) for setup and API examples.
 | GPUs | Quant | Overall decode | Python | JSONL | SQL | CSV | Math | Prose | 7K prefill | 260K prefill |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 2× RTX 5070 Ti | SQ4_K_XL | 517.7 | 551.4 | 726.9 | 440.5 | 523.3 | 592.4 | 368.5 | 22,595 | 24,532 |
+| 1× RTX 3060 (12 GB) | SQ4_K_XL | 104.2 | 95.5 | 117.9 | 93.0 | 126.7 | 102.1 | 91.3 | 2,032 | 2,000 |
+| 1× RTX 3060 (12 GB) | SQ2_K_XL | 191.6 | 225.1 | 276.5 | 155.3 | 198.9 | 196.5 | 143.7 | 3,448 | 2,930 |
