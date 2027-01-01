@@ -35,10 +35,12 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
   -d '{
     "model": "hif1000/qwen4-35b-a3b-gguf:SQ3_K_XL",
     "messages": [{"role": "user", "content": "What is the capital of France?"}],
-    "max_tokens": 48,
-    "temperature": 0
+    "temperature": 0,
+    "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
+
+Qwen4 thinks before it answers by default. This request turns thinking off. If you leave it on, the thinking appears in `content` before `</think>`.
 
 ### Common flags
 
